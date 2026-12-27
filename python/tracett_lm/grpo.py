@@ -40,8 +40,11 @@ import tracett_core
 
 from tracett_lm.datagen import (
     BV_WIDTHS,
+    OOD_TEMPLATES,
+    bv_mask,
     fmt_bv,
     fmt_bv_type,
+    fmt_nat,
     sample_ood_problem,
     sample_problem,
 )
@@ -163,6 +166,7 @@ class TurnRecord:
     role: ActionRole
     reply_tokens: list[int]
     reply_text: str
+    temperature: float = 0.7  # exact per-turn sampling temperature for strict on-policy parity
 
 
 @dataclass
@@ -297,6 +301,7 @@ class _EpisodeTracker:
         packed_masks: list[bytes | None],
         *,
         emitted_nl: bool = True,
+        turn_temperature: float = 0.7,
         max_turns: int,
     ) -> None:
         focus_before = self.session.focus
@@ -444,6 +449,7 @@ class _EpisodeTracker:
                 role=role,
                 reply_tokens=rep_toks,
                 reply_text=rep_text,
+                temperature=float(turn_temperature),
             )
         )
         if self.session.terminated or len(self.turns) >= max_turns:
@@ -553,6 +559,25 @@ def _sample_from_masked_logits(
     return tok, float(log_probs[tok].item())
 
 
+def _resolve_rollout_temperatures(
+    group_size: int,
+    temperature: float,
+    rollout_temperatures: list[float] | None,
+) -> list[float]:
+    """Expand a per-rollout temperature ladder to exact length `group_size`."""
+    if not rollout_temperatures:
+        return [float(temperature)] * group_size
+    if len(rollout_temperatures) == group_size:
+        return [float(t) for t in rollout_temperatures]
+    # Split evenly across provided temperatures (e.g. [0.9, 1.25] -> half 0.9, half 1.25)
+    out: list[float] = []
+    n_t = len(rollout_temperatures)
+    for g in range(group_size):
+        bucket = min(n_t - 1, (g * n_t) // group_size)
+        out.append(float(rollout_temperatures[bucket]))
+    return out
+
+
 @torch.inference_mode()
 def collect_batched_rollouts(
     model: TraceTTLM,
@@ -563,6 +588,8 @@ def collect_batched_rollouts(
     max_turns: int = 16,
     max_cmd_tokens: int = 140,
     temperature: float = 0.7,
+    rollout_temperatures: list[float] | None = None,
+    post_ban_temperature: float | None = None,
     top_p: float = 0.95,
     use_mask: bool = True,
     strip_wit: bool = False,
@@ -573,7 +600,10 @@ def collect_batched_rollouts(
 ) -> list[list[EpisodeRollout]]:
     """Collect `group_size` rollouts per problem using batched left-padded KV-cache decoding.
 
-    Returns a list of groups (one list of `group_size` `EpisodeRollout`s per problem).
+    Supports mixed-temperature exploration within each group (`rollout_temperatures`)
+    and a `post_ban_temperature` boost on turns whose snapshot contains a `BAN` tombstone.
+    Every `TurnRecord` stores the exact per-turn temperature used so on-policy log-prob
+    evaluation matches strictly (`exp(new_lp - old_lp) == 1.0`).
     """
     device_obj = torch.device(device)
     device_type = "cuda" if device_obj.type == "cuda" else "cpu"
@@ -588,11 +618,14 @@ def collect_batched_rollouts(
     cpu_gen = torch.Generator(device="cpu")
     cpu_gen.manual_seed(int(seed))
 
+    group_temps = _resolve_rollout_temperatures(group_size, temperature, rollout_temperatures)
+
     # Initialize trackers for all (problem, rollout_idx) pairs
     trackers: list[_EpisodeTracker] = []
+    tracker_base_temps: list[float] = []
     for prob in problems:
         setup_cmds = prob["setup_cmds"]
-        for _ in range(group_size):
+        for g_idx in range(group_size):
             sess = tracett_core.Session(
                 max_turns=max(128, max_turns + len(setup_cmds) + 4),
                 smt_timeout_ms=smt_timeout_ms,
@@ -610,22 +643,31 @@ def collect_batched_rollouts(
                     flat_history=init_snap,
                 )
             )
+            tracker_base_temps.append(group_temps[g_idx])
 
     try:
         while True:
-            active = [tr for tr in trackers if not tr.done]
-            if not active:
+            active_indices = [i for i, tr in enumerate(trackers) if not tr.done]
+            if not active_indices:
                 break
+            active = [trackers[i] for i in active_indices]
 
             B = len(active)
             prompts: list[list[int]] = []
             zone3_empties: list[bool] = []
+            turn_temps: list[float] = []
             max_prompt_cap = max(1, max_seq_len - min(max_cmd_tokens, max_seq_len - 1) - 1)
 
-            for tr in active:
+            for idx_in_all, tr in zip(active_indices, active):
                 p_toks = tr.get_prompt_tokens(strip_wit=strip_wit, flat_cot=flat_cot)
                 raw_snap = tr.session.snapshot_tokens()
                 zone3_empties.append(bool(raw_snap and raw_snap[-1] == Z3_ID))
+                base_t = tracker_base_temps[idx_in_all]
+                if post_ban_temperature is not None and (BAN_ID in p_toks):
+                    t_eff = max(base_t, float(post_ban_temperature)) if base_t > 0.0 else float(post_ban_temperature)
+                else:
+                    t_eff = base_t
+                turn_temps.append(t_eff)
                 if len(p_toks) > max_prompt_cap:
                     p_toks = [BOS_ID] + p_toks[-(max_prompt_cap - 1) :]
                 prompts.append(p_toks)
@@ -676,6 +718,7 @@ def collect_batched_rollouts(
                 for bi, tr in enumerate(active):
                     if finished_cmd[bi]:
                         continue
+                    t_eff = turn_temps[bi]
                     mask: list[bool] | None = None
                     if use_mask:
                         mask = tr.session.logit_mask(cmd_prefixes[bi])
@@ -692,8 +735,8 @@ def collect_batched_rollouts(
                             nl_logits = next_logits_cpu[bi].masked_fill(
                                 ~torch.tensor(mask, dtype=torch.bool), float("-inf")
                             )
-                            if temperature > 0.0:
-                                nl_logits = nl_logits / float(temperature)
+                            if t_eff > 0.0:
+                                nl_logits = nl_logits / float(t_eff)
                             nl_logp = float(F.log_softmax(nl_logits, dim=-1)[NEWLINE_ID].item())
                             cmd_logprobs[bi].append(nl_logp)
                             cmd_masks[bi].append(_pack_bool_mask(mask))
@@ -704,7 +747,7 @@ def collect_batched_rollouts(
                     tok, lp = _sample_from_masked_logits(
                         next_logits_cpu[bi],
                         mask=mask,
-                        temperature=temperature,
+                        temperature=t_eff,
                         top_p=top_p,
                         generator=cpu_gen,
                     )
@@ -749,6 +792,7 @@ def collect_batched_rollouts(
                     old_logprobs=cmd_logprobs[bi],
                     packed_masks=cmd_masks[bi],
                     emitted_nl=emitted_nl[bi],
+                    turn_temperature=turn_temps[bi],
                     max_turns=max_turns,
                 )
     finally:
@@ -776,12 +820,16 @@ def compute_turn_policy_logprobs(
     turn: TurnRecord,
     *,
     device: torch.device,
-    temperature: float,
+    temperature: float | None = None,
     amp_dtype: torch.dtype,
     use_amp: bool,
     return_entropy: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact on-policy per-token log-probabilities (and optional entropy) for `turn.cmd_tokens`."""
+    """Compute exact on-policy per-token log-probabilities (and optional entropy) for `turn.cmd_tokens`.
+
+    When `temperature` is `None`, uses `turn.temperature` (exact per-turn sampling temperature).
+    """
+    eff_temp = turn.temperature if temperature is None else float(temperature)
     seq = turn.prompt_tokens + turn.cmd_tokens
     max_seq_len = int(getattr(model, "_orig_mod", model).config.max_seq_len)
     cmd_len = len(turn.cmd_tokens)
@@ -802,8 +850,8 @@ def compute_turn_policy_logprobs(
             m = _unpack_bool_mask(packed, device=device)
             masked_logits[t_idx] = masked_logits[t_idx].masked_fill(~m, float("-inf"))
 
-    if temperature > 0.0:
-        masked_logits = masked_logits / float(temperature)
+    if eff_temp > 0.0:
+        masked_logits = masked_logits / float(eff_temp)
     log_probs = F.log_softmax(masked_logits, dim=-1)
     selected = log_probs.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)
     if return_entropy:
@@ -848,7 +896,7 @@ def grpo_update_step(
     if not weighted_items:
         return {"pg_loss": 0.0, "kl": 0.0, "entropy": 0.0, "grad_norm": 0.0, "active_turns": 0, "active_tokens": 0}
 
-    # Precompute frozen reference log-probs once if kl_beta > 0
+    # Precompute frozen reference log-probs once if kl_beta > 0 (using each turn's exact sampling temp)
     ref_lps_list: list[torch.Tensor | None] = []
     if ref_model is not None and kl_beta > 0.0:
         ref_model.eval()
@@ -858,7 +906,7 @@ def grpo_update_step(
                     ref_model,
                     turn,
                     device=device,
-                    temperature=temperature,
+                    temperature=None,
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
@@ -886,7 +934,7 @@ def grpo_update_step(
                     model,
                     turn,
                     device=device,
-                    temperature=temperature,
+                    temperature=None,
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                     return_entropy=True,
@@ -898,7 +946,7 @@ def grpo_update_step(
                     model,
                     turn,
                     device=device,
-                    temperature=temperature,
+                    temperature=None,
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
@@ -1013,6 +1061,261 @@ def _propose_hard_hex_problem(rng: random.Random, idx: int) -> dict[str, Any]:
     }
 
 
+RUNG1_TEMPLATES: tuple[str, ...] = (
+    "ood_bithack_mask_compose",
+    "r1_sub_add_mul_pow2",
+    "r1_bor_bor_mul_pow2",
+    "r1_bxor_bxor_mul_pow2",
+    "r1_add_add_const_fold",
+    "r1_relu_sub_c",
+    "r1_div_pow2_add_add_fold",
+)
+
+RUNG2_TEMPLATES: tuple[str, ...] = OOD_TEMPLATES
+
+RUNG3_TEMPLATES: tuple[str, ...] = (
+    "r3_triple_shift_fold",
+    "r3_clet_add_fold",
+    "r3_mask_shift_xor_fold",
+    "r3_abs_plus_fold",
+)
+
+
+def _rand_nonzero_bv(rng: random.Random, w: int) -> int:
+    mask = bv_mask(w)
+    u = rng.random()
+    if u < 0.35:
+        return rng.randint(1, min(mask, 0xFF))
+    if u < 0.70:
+        return rng.randint(1, min(mask, 0xFFFF))
+    return rng.randint(1, mask)
+
+
+def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) -> dict[str, Any]:
+    """Rung 1: Bridging / 1-edit OOD variations where sft_v2 has non-zero pass@16 support."""
+    if kind is None:
+        kind = rng.choice(RUNG1_TEMPLATES)
+    if kind == "ood_bithack_mask_compose":
+        spec = sample_ood_problem(rng, "ood_bithack_mask_compose")
+        return {
+            "id": f"r1_bithack_mask_{idx:05d}",
+            "family": "ood_bithack_mask_compose",
+            "rung": 1,
+            "setup_cmds": list(spec.setup_cmds),
+        }
+
+    w = rng.choice(BV_WIDTHS)
+    bvt = fmt_bv_type(w)
+    mask = bv_mask(w)
+
+    if kind == "r1_sub_add_mul_pow2":
+        k = rng.randint(1, w - 1)
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while ((c1 - c2) & mask) == 0:
+            c2 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(sub (add (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 3
+    elif kind == "r1_bor_bor_mul_pow2":
+        k = rng.randint(1, w - 1)
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while (c1 | c2) == mask or (c1 | c2) == (c1 & c2):
+            c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        spec_expr = f"(bor (bor (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 3
+    elif kind == "r1_bxor_bxor_mul_pow2":
+        k = rng.randint(1, w - 1)
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while (c1 ^ c2) == 0:
+            c2 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(bxor (bxor (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 3
+    elif kind == "r1_add_add_const_fold":
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while ((c1 + c2) & mask) == 0:
+            c2 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(add (add ^0 {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 2
+    elif kind == "r1_div_pow2_add_add_fold":
+        k = rng.randint(1, w - 1)
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while ((c1 + c2) & mask) == 0:
+            c2 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(add (add (div ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 3
+    else:  # r1_relu_sub_c
+        c = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(sub (ite (sltb ^0 {fmt_bv(w, 0)}) {fmt_bv(w, 0)} ^0) {fmt_bv(w, c)})"
+        bound = 5
+
+    l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} {spec_expr})"
+    goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) {fmt_nat(bound)})))"
+    sess = tracett_core.Session()
+    assert sess.step_str(l0) == "OK", f"Invalid R1 L0: {l0}"
+    assert sess.step_str(goal) == "OK", f"Invalid R1 GOAL: {goal}"
+    return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 1, "setup_cmds": [l0, goal]}
+
+
+def sample_rung2_problem(rng: random.Random, idx: int, kind: str | None = None) -> dict[str, Any]:
+    """Rung 2: Target 2-step OOD compositions & chained EVAL folds."""
+    spec = sample_ood_problem(rng, kind)
+    return {
+        "id": f"r2_{spec.family}_{idx:05d}",
+        "family": spec.family,
+        "rung": 2,
+        "setup_cmds": list(spec.setup_cmds),
+    }
+
+
+def sample_rung3_problem(rng: random.Random, idx: int, kind: str | None = None) -> dict[str, Any]:
+    """Rung 3: Harder multi-stage compositions (3-op folds & c_let + constant-folding mixes)."""
+    if kind is None:
+        kind = rng.choice(RUNG3_TEMPLATES)
+    w = rng.choice(BV_WIDTHS)
+    bvt = fmt_bv_type(w)
+    mask = bv_mask(w)
+
+    if kind == "r3_triple_shift_fold":
+        k = rng.randint(1, w - 1)
+        c1, c2, c3 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while ((c1 - c2 + c3) & mask) == 0:
+            c3 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(add (sub (add (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)}) {fmt_bv(w, c3)})"
+        bound = 3
+    elif kind == "r3_clet_add_fold":
+        c1, c2, c3 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while ((c2 - c3) & mask) == 0:
+            c3 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(add (mul (add ^0 {fmt_bv(w, c1)}) (add ^0 {fmt_bv(w, c1)})) (sub {fmt_bv(w, c2)} {fmt_bv(w, c3)}))"
+        bound = 4
+    elif kind == "r3_mask_shift_xor_fold":
+        k = rng.randint(1, w - 1)
+        m = _rand_nonzero_bv(rng, w)
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while (c1 ^ c2) == 0:
+            c2 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(bxor (bxor (band (lshr ^0 {fmt_bv(w, k)}) {fmt_bv(w, m)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 4
+    else:  # r3_abs_plus_fold
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        while ((c1 + c2) & mask) == 0:
+            c2 = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(add (add (ite (sltb ^0 {fmt_bv(w, 0)}) (sub {fmt_bv(w, 0)} ^0) ^0) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        bound = 5
+
+    l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} {spec_expr})"
+    goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) {fmt_nat(bound)})))"
+    sess = tracett_core.Session()
+    assert sess.step_str(l0) == "OK", f"Invalid R3 L0: {l0}"
+    assert sess.step_str(goal) == "OK", f"Invalid R3 GOAL: {goal}"
+    return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 3, "setup_cmds": [l0, goal]}
+
+
+class GradualOODCurriculum:
+    """3-Rung Gradual Compositional Curriculum with dynamic AZR frontier advancement.
+
+    Tracks per-rung solve EMA and shifts probability mass upward:
+      - Stage 0 (init):         R1=0.55, R2=0.25, R3=0.05, ID=0.15
+      - Stage 1 (R1 EMA >= 0.55): R1=0.25, R2=0.50, R3=0.10, ID=0.15
+      - Stage 2 (R2 EMA >= 0.45): R1=0.15, R2=0.45, R3=0.25, ID=0.15
+    Maintains an AZR frontier replay buffer (`0 < pass_rate < 1`) and strictly excludes
+    all eval specs in `eval_exclude_keys`.
+    """
+
+    def __init__(
+        self,
+        *,
+        seed: int = 42,
+        replay_prob: float = 0.30,
+        max_buffer: int = 256,
+        ema_alpha: float = 0.25,
+        r1_advance_thresh: float = 0.55,
+        r2_advance_thresh: float = 0.45,
+        eval_exclude_keys: set[str] | None = None,
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.replay_prob = replay_prob
+        self.max_buffer = max_buffer
+        self.ema_alpha = ema_alpha
+        self.r1_advance_thresh = r1_advance_thresh
+        self.r2_advance_thresh = r2_advance_thresh
+        self.eval_exclude_keys = eval_exclude_keys or set()
+        self.frontier_buffer: list[dict[str, Any]] = []
+        self.rung_ema: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+        self.rung_seen: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self.stage: int = 0
+        self._counter = 0
+
+    @property
+    def rung_weights(self) -> tuple[float, float, float, float]:
+        """Return `(w_r1, w_r2, w_r3, w_id)` for the active curriculum stage."""
+        if self.stage == 0:
+            return (0.55, 0.25, 0.05, 0.15)
+        if self.stage == 1:
+            return (0.25, 0.50, 0.10, 0.15)
+        return (0.15, 0.45, 0.25, 0.15)
+
+    def _sample_fresh(self) -> dict[str, Any]:
+        w1, w2, w3, _ = self.rung_weights
+        for _ in range(32):
+            self._counter += 1
+            u = self.rng.random()
+            if u < w1:
+                prob = sample_rung1_problem(self.rng, self._counter)
+            elif u < w1 + w2:
+                prob = sample_rung2_problem(self.rng, self._counter)
+            elif u < w1 + w2 + w3:
+                prob = sample_rung3_problem(self.rng, self._counter)
+            else:
+                fam = self.rng.choice(["unary_bithack", "multi_arg_dag", "cross_width", "modular_cut"])
+                spec = sample_problem(fam, self.rng)
+                prob = {
+                    "id": f"id_{fam}_{self._counter:05d}",
+                    "family": fam,
+                    "rung": 0,
+                    "setup_cmds": list(spec.setup_cmds),
+                }
+            key = "\n".join(prob["setup_cmds"])
+            if key not in self.eval_exclude_keys:
+                return prob
+        raise RuntimeError("GradualOODCurriculum exhausted exclusion attempts")
+
+    def sample_batch(self, batch_size: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for _ in range(batch_size):
+            if self.frontier_buffer and self.rng.random() < self.replay_prob:
+                out.append(self.rng.choice(self.frontier_buffer))
+            else:
+                out.append(self._sample_fresh())
+        return out
+
+    def update_frontier(self, problems: list[dict[str, Any]], groups: list[list[EpisodeRollout]]) -> None:
+        for prob, group in zip(problems, groups):
+            solved = sum(1 for ep in group if ep.succeeded)
+            pass_rate = solved / float(max(1, len(group)))
+            rung = int(prob.get("rung", 0))
+            if rung in (1, 2, 3):
+                if self.rung_seen[rung] == 0:
+                    self.rung_ema[rung] = pass_rate
+                else:
+                    self.rung_ema[rung] = (
+                        (1.0 - self.ema_alpha) * self.rung_ema[rung] + self.ema_alpha * pass_rate
+                    )
+                self.rung_seen[rung] += 1
+            if 0 < solved < len(group):
+                if all(p["setup_cmds"] != prob["setup_cmds"] for p in self.frontier_buffer):
+                    self.frontier_buffer.append(prob)
+                    if len(self.frontier_buffer) > self.max_buffer:
+                        self.frontier_buffer.pop(0)
+
+        # Dynamic stage advancement with gentle hysteresis
+        if self.stage == 0 and self.rung_seen[1] >= 4 and self.rung_ema[1] >= self.r1_advance_thresh:
+            self.stage = 1
+        elif self.stage == 1 and self.rung_seen[2] >= 4 and self.rung_ema[2] >= self.r2_advance_thresh:
+            self.stage = 2
+        elif self.stage == 1 and self.rung_seen[1] >= 6 and self.rung_ema[1] < self.r1_advance_thresh - 0.20:
+            self.stage = 0
+
+
 class AZRCurriculum:
     """AZR-style Proposer-Solver curriculum with frontier replay buffer (0 < pass_rate < 1)."""
 
@@ -1097,10 +1400,13 @@ def train_grpo(
     clip_eps: float = 0.2,
     ppo_epochs: int = 1,
     temperature: float = 0.7,
+    rollout_temperatures: list[float] | None = None,
+    post_ban_temperature: float | None = None,
     top_p: float = 0.95,
     max_turns: int = 14,
     max_cmd_tokens: int = 140,
     rollback_mode: str = "sign_aware",
+    curriculum_mode: str = "azr",
     strip_wit: bool = False,
     flat_cot: bool = False,
     hard_prob: float = 0.70,
@@ -1145,12 +1451,18 @@ def train_grpo(
                         row = json.loads(line)
                         exclude_keys.add("\n".join(row["setup_cmds"]))
 
-    curriculum = AZRCurriculum(
-        seed=seed,
-        hard_prob=hard_prob,
-        ood_prob=ood_prob,
-        eval_exclude_keys=exclude_keys,
-    )
+    curriculum: AZRCurriculum | GradualOODCurriculum
+    if curriculum_mode == "gradual_ood":
+        curriculum = GradualOODCurriculum(seed=seed, eval_exclude_keys=exclude_keys)
+    elif curriculum_mode == "azr":
+        curriculum = AZRCurriculum(
+            seed=seed,
+            hard_prob=hard_prob,
+            ood_prob=ood_prob,
+            eval_exclude_keys=exclude_keys,
+        )
+    else:
+        raise ValueError(f"Unknown curriculum_mode: {curriculum_mode!r}")
 
     history: list[dict[str, Any]] = []
     t0 = time.time()
@@ -1166,6 +1478,8 @@ def train_grpo(
             max_turns=max_turns,
             max_cmd_tokens=max_cmd_tokens,
             temperature=temperature,
+            rollout_temperatures=rollout_temperatures,
+            post_ban_temperature=post_ban_temperature,
             top_p=top_p,
             use_mask=True,
             strip_wit=strip_wit,
@@ -1205,7 +1519,7 @@ def train_grpo(
             torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
         )
 
-        rec = {
+        rec: dict[str, Any] = {
             "step": step,
             "solve_rate": solve_rate,
             "mean_reward": mean_reward,
@@ -1218,12 +1532,21 @@ def train_grpo(
             "vram_gb": round(vram_gb, 2),
             **upd,
         }
+        stage_info = ""
+        if isinstance(curriculum, GradualOODCurriculum):
+            rec["curriculum_stage"] = curriculum.stage
+            rec["rung_ema"] = {str(k): round(v, 3) for k, v in curriculum.rung_ema.items()}
+            stage_info = (
+                f" | stg {curriculum.stage} "
+                f"(R1={curriculum.rung_ema[1]*100:.0f}% R2={curriculum.rung_ema[2]*100:.0f}% "
+                f"R3={curriculum.rung_ema[3]*100:.0f}%)"
+            )
         history.append(rec)
         print(
             f"[GRPO {rollback_mode}] step {step:>3}/{num_steps} | solve {solve_rate*100:5.1f}% "
             f"| R {mean_reward:+.3f} | back_rec {back_rec*100:5.1f}% ({len(back_eps)} eps) "
             f"| dup_ban {dup_bans} | pg {upd['pg_loss']:+.4f} | kl {upd['kl']:.4f} "
-            f"| gnorm {upd['grad_norm']:.2f} | {rec['dt_s']:.1f}s | vram {vram_gb:.2f}GB",
+            f"| gnorm {upd['grad_norm']:.2f}{stage_info} | {rec['dt_s']:.1f}s | vram {vram_gb:.2f}GB",
             flush=True,
         )
 
@@ -1268,10 +1591,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--clip-eps", type=float, default=0.2)
     p.add_argument("--ppo-epochs", type=int, default=1)
     p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument(
+        "--rollout-temps",
+        type=str,
+        default=None,
+        help="Comma-separated per-rollout temperature ladder inside each group (e.g. '0.9,1.25').",
+    )
+    p.add_argument(
+        "--post-ban-temp",
+        type=float,
+        default=None,
+        help="Temperature floor applied on turns when a BAN tombstone is present in the prompt.",
+    )
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--max-turns", type=int, default=14)
     p.add_argument("--max-cmd-tokens", type=int, default=140)
     p.add_argument("--rollback-mode", type=str, default="sign_aware", choices=["sign_aware", "naive"])
+    p.add_argument("--curriculum", type=str, default="azr", choices=["azr", "gradual_ood"])
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
     p.add_argument("--hard-prob", type=float, default=0.70)
@@ -1284,6 +1620,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = _build_arg_parser().parse_args()
+    rollout_temps = (
+        [float(x.strip()) for x in args.rollout_temps.split(",") if x.strip()]
+        if args.rollout_temps
+        else None
+    )
     model, _ = load_checkpoint(args.sft_checkpoint, device=args.device)
     summary = train_grpo(
         model,
@@ -1296,10 +1637,13 @@ def main() -> None:
         clip_eps=args.clip_eps,
         ppo_epochs=args.ppo_epochs,
         temperature=args.temperature,
+        rollout_temperatures=rollout_temps,
+        post_ban_temperature=args.post_ban_temp,
         top_p=args.top_p,
         max_turns=args.max_turns,
         max_cmd_tokens=args.max_cmd_tokens,
         rollback_mode=args.rollback_mode,
+        curriculum_mode=args.curriculum,
         strip_wit=args.strip_wit,
         flat_cot=args.flat_cot,
         hard_prob=args.hard_prob,

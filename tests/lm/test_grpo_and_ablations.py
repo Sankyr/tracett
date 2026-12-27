@@ -22,7 +22,12 @@ from tracett_lm.ablations import (
 from tracett_lm.grpo import (
     AZRCurriculum,
     ActionRole,
+    BAN_ID,
     EpisodeRollout,
+    GradualOODCurriculum,
+    RUNG1_TEMPLATES,
+    RUNG2_TEMPLATES,
+    RUNG3_TEMPLATES,
     TurnRecord,
     _EpisodeTracker,
     _propose_hard_hex_problem,
@@ -31,6 +36,9 @@ from tracett_lm.grpo import (
     compute_turn_policy_logprobs,
     compute_turn_weight,
     grpo_update_step,
+    sample_rung1_problem,
+    sample_rung2_problem,
+    sample_rung3_problem,
     strip_wit_from_tokens,
     train_grpo,
 )
@@ -326,3 +334,132 @@ def test_ablations_harness_smoke_cpu(tmp_path: Path) -> None:
         seed=1,
     )
     assert set(r_sign.keys()) == {"sft_baseline", "sign_aware", "naive"}
+
+
+# ============================================================================
+# 6. Milestone 4.5: Mixed-T, post-BAN boost on-policy parity & 3-rung curriculum
+# ============================================================================
+
+
+def test_mixed_temperature_and_post_ban_on_policy_parity() -> None:
+    """Verify exact on-policy logprob parity (max_diff < 1e-4) under mixed-T and post-BAN boost."""
+    model = _make_tiny_model(seed=31)
+    # Create a problem whose setup already includes a real BACK -> BAN tombstone in Zone 2!
+    prob_with_ban = {
+        "id": "ban_parity",
+        "family": "unary_bithack",
+        "setup_cmds": [
+            "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N3)))",
+            "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))",
+            "STEP @0 : (Code BV8 BV8) := (c_op add (c_var N0) (c_const (bv BV8 N2)))",
+            "BACK @0",
+        ],
+    }
+    prob_clean = _sample_simple_problems(1)[0]
+
+    groups = collect_batched_rollouts(
+        model,
+        [prob_clean, prob_with_ban],
+        group_size=4,
+        device="cpu",
+        max_turns=2,
+        max_cmd_tokens=18,
+        rollout_temperatures=[0.85, 1.20],
+        post_ban_temperature=1.35,
+        top_p=0.95,
+        use_mask=True,
+        seed=77,
+    )
+    assert len(groups) == 2
+
+    # Clean problem: first 2 rollouts at T=0.85, last 2 rollouts at T=1.20
+    clean_temps_turn0 = [ep.turns[0].temperature for ep in groups[0]]
+    assert clean_temps_turn0 == [0.85, 0.85, 1.20, 1.20]
+
+    # Pre-BAN problem: every rollout has BAN_ID in prompt -> boosted to 1.35!
+    for ep in groups[1]:
+        assert BAN_ID in ep.turns[0].prompt_tokens
+        assert ep.turns[0].temperature == pytest.approx(1.35)
+
+    # Exact on-policy parity across ALL turns (both mixed-T and post-BAN boosted turns!)
+    checked = 0
+    model.eval()
+    with torch.inference_mode():
+        for g in groups:
+            for ep in g:
+                for turn in ep.turns:
+                    if not turn.cmd_tokens:
+                        continue
+                    new_lp = compute_turn_policy_logprobs(
+                        model,
+                        turn,
+                        device=torch.device("cpu"),
+                        temperature=None,  # must use turn.temperature automatically
+                        amp_dtype=torch.float32,
+                        use_amp=False,
+                    )
+                    assert isinstance(new_lp, torch.Tensor)
+                    old_lp = torch.tensor(turn.old_logprobs, dtype=torch.float32)
+                    max_diff = float((new_lp - old_lp).abs().max().item())
+                    assert max_diff < 1e-4, f"Mixed-T / post-BAN parity mismatch: {max_diff}"
+                    checked += len(turn.cmd_tokens)
+    assert checked > 0
+
+
+def test_gradual_ood_curriculum_rungs_and_dynamic_advancement(tmp_path: Path) -> None:
+    """Verify all 3 rung generators, strict eval exclusion, stage transitions, and CPU GRPO smoke."""
+    rng = random.Random(42)
+    for k in RUNG1_TEMPLATES:
+        p = sample_rung1_problem(rng, 1, k)
+        assert p["rung"] == 1 and len(p["setup_cmds"]) == 2
+    for k in RUNG2_TEMPLATES:
+        p = sample_rung2_problem(rng, 2, k)
+        assert p["rung"] == 2 and len(p["setup_cmds"]) == 2
+    for k in RUNG3_TEMPLATES:
+        p = sample_rung3_problem(rng, 3, k)
+        assert p["rung"] == 3 and len(p["setup_cmds"]) == 2
+
+    # Verify exclusion & stage advancement 0 -> 1 -> 2
+    excluded_p = sample_rung1_problem(random.Random(10), 0, "r1_add_add_const_fold")
+    excl_key = "\n".join(excluded_p["setup_cmds"])
+    cur = GradualOODCurriculum(seed=10, replay_prob=0.0, eval_exclude_keys={excl_key})
+    assert cur.stage == 0
+    batch = cur.sample_batch(8)
+    assert all("\n".join(p["setup_cmds"]) != excl_key for p in batch)
+
+    ep_ok = EpisodeRollout("a", "f", [], True, True, False, False, 0, 0, 0, False, 0, 0, 10, 0)
+    ep_no = EpisodeRollout("a", "f", [], False, False, False, False, 0, 0, 0, False, 0, 0, 10, 0)
+
+    # Feed 4 Rung-1 problems with 75% pass rate -> advances to stage 1 & populates frontier
+    r1_probs = [sample_rung1_problem(rng, i) for i in range(4)]
+    cur.update_frontier(r1_probs, [[ep_ok, ep_ok, ep_ok, ep_no] for _ in range(4)])
+    assert cur.stage == 1
+    assert len(cur.frontier_buffer) == 4
+
+    # Feed 4 Rung-2 problems with 50% pass rate -> advances to stage 2
+    r2_probs = [sample_rung2_problem(rng, i) for i in range(4)]
+    cur.update_frontier(r2_probs, [[ep_ok, ep_ok, ep_no, ep_no] for _ in range(4)])
+    assert cur.stage == 2
+
+    # End-to-end CPU smoke of train_grpo with gradual_ood + mixed-T + post-BAN boost
+    model = _make_tiny_model(seed=41)
+    res = train_grpo(
+        model,
+        num_steps=1,
+        problems_per_step=1,
+        group_size=2,
+        lr=1e-4,
+        kl_beta=0.01,
+        entropy_coef=0.005,
+        rollout_temperatures=[0.9, 1.25],
+        post_ban_temperature=1.3,
+        curriculum_mode="gradual_ood",
+        max_turns=2,
+        max_cmd_tokens=16,
+        checkpoint_out=tmp_path / "grpo_v3_tiny.pt",
+        device="cpu",
+        seed=41,
+    )
+    assert res["num_steps"] == 1
+    assert "curriculum_stage" in res["history"][0]
+
