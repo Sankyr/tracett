@@ -19,6 +19,7 @@ from tracett_lm.ablations import (
     run_ablation_3zone_vs_flat,
     run_ablation_grpo_sign_vs_naive,
     run_ablation_wit,
+    slice_forced_recovery_depth,
     summarize_groups,
 )
 from tracett_lm.grpo import (
@@ -528,5 +529,21 @@ def test_forced_recovery_ablation_cpu(tmp_path: Path) -> None:
         model, items, entry="pre_back", condition="flat_cot", k=1, temperature=0.0, max_turns=2, device="cpu"
     )
     assert r_pre["num_problems"] == 2
+
+    # Multi-failure depth (n_failures=4) & slicing across k_fail in {0, 1, 2, 4}
+    items4 = build_forced_recovery_problems(
+        eval_file, n_problems=2, n_failures=4, family_targets={"unary_bithack": 2}, seed=42
+    )
+    assert len(items4) == 2
+    assert all(len(it["wrong_step_cmds"]) == 4 and len(set(it["wrong_step_cmds"])) == 4 for it in items4)
+    peaks = []
+    for depth in (0, 1, 2, 4):
+        sl = slice_forced_recovery_depth(items4, depth)
+        rep = evaluate_forced_recovery_condition(
+            model, sl, entry="post_back", condition="flat_cot", k=1, temperature=0.0, max_turns=1, device="cpu"
+        )
+        peaks.append(rep["avg_peak_prompt_tokens"])
+    assert peaks[0] < peaks[1] < peaks[2] < peaks[3]
+
 
 

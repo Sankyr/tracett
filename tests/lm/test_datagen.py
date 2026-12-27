@@ -464,3 +464,84 @@ def test_exclude_eval_and_ood_eval_generation(tmp_path: Path) -> None:
         assert len(segs) == 1
 
 
+def test_trace_formats_flat_cot_and_no_wit_exact_loss_parity(tmp_path: Path) -> None:
+    """Verify flat_cot & three_zone_no_wit match three_zone's exact positive-weight target tokens."""
+    from tracett_lm.datagen import TOK_WIT
+
+    # 1. Root-BACK + child-BACK traces
+    root_cmds = [
+        "LEARN L0 : (-> BV8 BV8) := (lam BV8 (ite (sltb ^0 (bv BV8 N0)) (bv BV8 N0) ^0))",
+        "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N4)))",
+        "STEP @0 : (Code BV8 BV8) := (c_op band (c_var N0) (c_op bnot (c_op lshr (c_var N0) (c_const (bv BV8 N7)))))",
+        "TRY ?0 := (pair @0 (pair ?1 ?2))",
+        "CALL _ := O_FUZZ ?1",
+        "BACK @0",
+        "STEP @0 : (Code BV8 BV8) := (c_op band (c_var N0) (c_op bnot (c_op ashr (c_var N0) (c_const (bv BV8 N7)))))",
+        "TRY ?0 := (pair @0 (pair ?1 ?2))",
+        "CALL ?1 := O_SMT",
+        "TRY ?2 := decide",
+        "QED",
+    ]
+    child_cmds = [
+        "LEARN L0 : (-> BV32 BV32) := (lam BV32 (add (mul ^0 (bv BV32 N4)) (bv BV32 N1)))",
+        "GOAL ?0 : (sig (Code BV32 BV32) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))",
+        "STEP @0 : (Code BV32 BV32) := ?1",
+        "TRY ?1 := (c_op add (c_app ?2 (c_var N0)) (c_const (bv BV32 N1)))",
+        "TRY ?2 := (c_op shl (c_var N0) (c_const (bv BV32 N1)))",
+        "TRY ?0 := (pair @0 (pair ?3 ?4))",
+        "CALL _ := O_FUZZ ?3",
+        "BACK ?2",
+        "TRY ?2 := (c_op shl (c_var N0) (c_const (bv BV32 N2)))",
+        "TRY ?0 := (pair @0 (pair ?3 ?4))",
+        "CALL ?3 := O_SMT",
+        "TRY ?4 := decide",
+        "QED",
+    ]
+
+    for cmds in (root_cmds, child_cmds):
+        s_3z = extract_sft_segments(cmds, rolled_back_weight=0.0, trace_format="three_zone")
+        s_nw = extract_sft_segments(cmds, rolled_back_weight=0.0, trace_format="three_zone_no_wit")
+        s_fc = extract_sft_segments(cmds, rolled_back_weight=0.0, trace_format="flat_cot")
+
+        assert len(s_3z) == 2 and len(s_nw) == 2 and len(s_fc) == 1
+        # three_zone_no_wit strips every WIT token
+        assert all(TOK_WIT not in seg_t for seg_t, _ in s_nw)
+        # flat_cot keeps BAN + full chronological tokens in one sequence
+        assert TOK_BAN in s_fc[0][0] and s_fc[0][0][0] == TOK_BOS and s_fc[0][0][-1] == TOK_EOS
+
+        pos_3z = [t for seg_t, seg_w in s_3z for t, w in zip(seg_t, seg_w) if w > 0.0]
+        pos_nw = [t for seg_t, seg_w in s_nw for t, w in zip(seg_t, seg_w) if w > 0.0]
+        pos_fc = [t for seg_t, seg_w in s_fc for t, w in zip(seg_t, seg_w) if w > 0.0]
+        assert pos_3z == pos_nw == pos_fc
+
+    # 2. Matched dataset generation across all 3 formats with same seed & --exclude-eval
+    excl_dir = tmp_path / "excl"
+    generate_dataset(out_dir=excl_dir, n_train=4, n_val=4, n_eval=4, seed=7)
+    excl_path = excl_dir / "eval_problems.jsonl"
+
+    metas = {}
+    for fmt in ("three_zone", "three_zone_no_wit", "flat_cot"):
+        res = generate_dataset(
+            out_dir=tmp_path / fmt,
+            n_train=12,
+            n_val=4,
+            n_eval=4,
+            seed=99,
+            exclude_eval_paths=[excl_path],
+            trace_format=fmt,
+        )
+        metas[fmt] = res
+        assert res["train"]["trace_format"] == fmt
+        assert res["excluded_eval_count"] == 4
+
+    # Exact same number of positive-weight target tokens across all 3 matched formats!
+    assert (
+        metas["three_zone"]["train"]["positive_weight_tokens"]
+        == metas["three_zone_no_wit"]["train"]["positive_weight_tokens"]
+        == metas["flat_cot"]["train"]["positive_weight_tokens"]
+    )
+    assert metas["flat_cot"]["train"]["num_segments"] == 12
+    assert metas["three_zone_no_wit"]["train"]["num_tokens"] < metas["three_zone"]["train"]["num_tokens"]
+
+
+

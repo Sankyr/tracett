@@ -11,6 +11,8 @@
 
 ## 1. Motivation & Experimental Protocol
 
+> **Scope Note (Format-Shift vs. Matched Training):** Experiment 05 evaluates **eval-time prompt perturbations** (`strip_wit=True` and `flat_cot=True`) on models trained natively on 3-Zone + `WIT`, measuring how strongly 3-zone-trained models rely on Zone-3 truncation and `WIT` at inference time. For the **matched-training comparison** (training fresh `12l_256d` checkpoints natively on `flat_cot` and `three_zone_no_wit` and scaling failure depth across `k_fail ∈ {0..4}`), see [Experiment 06](06_matched_3zone_vs_flat_cot.md).
+
 Clean 1-shot evaluations of `sft_v2` and `grpo_v3` solve `98%` of held-out problems on attempt 1, masking the causal contribution of TraceTT's **3-Zone transactional truncation (`BACK`/`BAN`)** and **counterexample witnesses (`WIT [...]`)**. Experiment 05 forces both 10M models off a realistic, kernel-verified wrong first attempt and measures self-correction directly:
 
 - **Benchmark (`100` stratified held-out problems from `data/sft_v1/eval_problems.jsonl`):**

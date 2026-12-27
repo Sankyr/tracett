@@ -32,6 +32,8 @@ TOK_BOS = 1
 TOK_EOS = 2
 TOK_Z2 = 3
 TOK_Z3 = 4
+TOK_LBRACK = 7
+TOK_RBRACK = 8
 TOK_NEWLINE = 14
 TOK_GOAL = 15
 TOK_STEP = 21
@@ -1805,17 +1807,57 @@ def _is_mid_branch_lemma_cmd(cmd_toks: Sequence[int]) -> bool:
     return False
 
 
+def _strip_wit_tokens_and_weights(
+    toks: list[int],
+    wts: list[float],
+) -> tuple[list[int], list[float]]:
+    """Strip `WIT [ ... ]` spans from `(toks, wts)` while preserving exact alignment."""
+    out_t: list[int] = []
+    out_w: list[float] = []
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i] == TOK_WIT and i + 1 < n and toks[i + 1] == TOK_LBRACK:
+            assert wts[i] == 0.0, "WIT token must always live in a weight-0 kernel reply"
+            depth = 0
+            i += 1
+            while i < n:
+                assert wts[i] == 0.0, "WIT payload must always have weight 0.0"
+                if toks[i] == TOK_LBRACK:
+                    depth += 1
+                elif toks[i] == TOK_RBRACK:
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            continue
+        out_t.append(toks[i])
+        out_w.append(wts[i])
+        i += 1
+    return out_t, out_w
+
+
+TRACE_FORMATS: tuple[str, ...] = ("three_zone", "three_zone_no_wit", "flat_cot")
+
+
 def extract_sft_segments(
     cmds: list[str],
     rolled_back_weight: float = 0.0,
+    trace_format: str = "three_zone",
 ) -> list[tuple[list[int], list[float]]]:
     """Replay `cmds` through a fresh `tracett_core.Session` and extract Stage-1 SFT segments.
 
     Verifies 100% logit-mask validity for every token (plus terminating `\\n`) of every
-    command, asserts `session.succeeded == True`, and splits into contiguous 3-zone
-    segments ONLY at `BACK` or mid-branch `LEARN`/`CALL Lk` mutations with exact
-    prefix-deduplicated loss masking (Spec Section 7).
+    command, asserts `session.succeeded == True`, and serializes according to `trace_format`:
+      - `three_zone`: splits at `BACK`/mid-branch `LEARN` mutations with exact prefix-dedup masking.
+      - `three_zone_no_wit`: identical to `three_zone`, stripping `WIT [ ... ]` from replies.
+      - `flat_cot`: single continuous chronological `<BOS> ... <EOS>` transcript with no Zone-3
+        truncation and identical per-command loss weights (`0.0` on framing/Z1/replies/rolled-back).
     """
+    if trace_format not in TRACE_FORMATS:
+        raise ValueError(f"Unknown trace_format: {trace_format!r}; expected one of {TRACE_FORMATS}")
+
     sess = tracett_core.Session()
     z1: list[_ZoneEntry] = []
     z2: list[_ZoneEntry] = []
@@ -1824,6 +1866,8 @@ def extract_sft_segments(
     goal_started = False
     next_eid = 0
     rolled_back_eids: set[int] = set()
+    # Chronological post-GOAL events for `flat_cot`: `(eid, kind, cmd_toks, rep_toks, is_diag, is_rec_back)`
+    chrono_post_goal: list[tuple[int, str, list[int], list[int], bool, bool]] = []
 
     # Pass 1: replay commands, verify logit mask + kernel snapshots, record segment boundaries.
     # Each recorded event is `(z1_snap, z2_snap, z3_snap, tail_cmd_toks | None, tail_weight, is_eos)`.
@@ -1874,6 +1918,7 @@ def extract_sft_segments(
             raw_segments.append(
                 (list(z1), list(z2), list(z3), list(cmd_toks), 1.0 if is_recovery else 0.0, False)
             )
+            chrono_post_goal.append((next_eid, "back", list(cmd_toks), list(rep_toks), False, is_recovery))
 
             # Determine exact cut_idx in z3 directly from snap_after
             z3_marker_pos = snap_after.index(TOK_Z3)
@@ -1916,6 +1961,7 @@ def extract_sft_segments(
         # Case 3: Mid-branch `LEARN` / `CALL Lk` mutation into Zone 2
         if _is_mid_branch_lemma_cmd(cmd_toks) and rep_toks and rep_toks[0] == TOK_OK:
             raw_segments.append((list(z1), list(z2), list(z3), list(cmd_toks), 1.0, False))
+            chrono_post_goal.append((next_eid, "learn", list(cmd_toks), list(rep_toks), False, False))
             z2.append(_ZoneEntry(next_eid, "turn", cmd_toks, rep_toks))
             next_eid += 1
             if snap_after != _build_snapshot(z1, z2, z3, include_eos=sess.succeeded):
@@ -1923,13 +1969,15 @@ def extract_sft_segments(
             continue
 
         # Case 4: Normal Zone-3 turn (STEP, TRY, CALL, EVAL, FOCUS, QED, or non-mutating FAIL)
+        is_diag = _is_diagnostic_cmd(cmd_toks)
+        chrono_post_goal.append((next_eid, "turn", list(cmd_toks), list(rep_toks), is_diag, False))
         z3.append(
             _ZoneEntry(
                 eid=next_eid,
                 kind="turn",
                 cmd_toks=cmd_toks,
                 rep_toks=rep_toks,
-                is_diagnostic=_is_diagnostic_cmd(cmd_toks),
+                is_diagnostic=is_diag,
             )
         )
         next_eid += 1
@@ -1940,6 +1988,45 @@ def extract_sft_segments(
 
     if not sess.succeeded:
         raise AssertionError(f"Trace did not succeed (terminated={sess.terminated}, focus={sess.focus})")
+
+    if trace_format == "flat_cot":
+        toks_fc: list[int] = [TOK_BOS]
+        wts_fc: list[float] = [0.0]
+        # Exact initial snapshot matching collect_batched_rollouts(flat_cot=True):
+        # <BOS> [Z1 setup] <Z2> <Z3> (all weight 0.0)
+        for e in z1:
+            et = _entry_tokens(e)
+            toks_fc.extend(et)
+            wts_fc.extend([0.0] * len(et))
+        toks_fc.extend([TOK_Z2, TOK_Z3])
+        wts_fc.extend([0.0, 0.0])
+
+        for eid, kind, c_toks, r_toks, is_diag, is_rec_back in chrono_post_goal:
+            if kind == "back":
+                cmd_w = 1.0 if is_rec_back else 0.0
+            elif kind == "learn":
+                cmd_w = 1.0
+            elif is_diag:
+                cmd_w = 1.0
+            elif eid in rolled_back_eids:
+                cmd_w = float(rolled_back_weight)
+            elif r_toks and r_toks[0] == TOK_FAIL:
+                cmd_w = float(rolled_back_weight)
+            else:
+                cmd_w = 1.0
+            cmd_part = c_toks + [TOK_NEWLINE]
+            rep_part = r_toks + [TOK_NEWLINE]
+            toks_fc.extend(cmd_part)
+            wts_fc.extend([cmd_w] * len(cmd_part))
+            toks_fc.extend(rep_part)
+            wts_fc.extend([0.0] * len(rep_part))
+
+        toks_fc.append(TOK_EOS)
+        wts_fc.append(1.0)
+        assert len(toks_fc) == len(wts_fc)
+        assert toks_fc[0] == TOK_BOS
+        assert all(0 <= t < tracett_core.USED_VOCAB_SIZE for t in toks_fc)
+        return [(toks_fc, wts_fc)]
 
     # Final segment ending with QED\nOK\n<EOS>
     raw_segments.append((list(z1), list(z2), list(z3), None, 0.0, True))
@@ -2004,6 +2091,9 @@ def extract_sft_segments(
         if is_eos:
             toks.append(TOK_EOS)
             wts.append(1.0)
+
+        if trace_format == "three_zone_no_wit":
+            toks, wts = _strip_wit_tokens_and_weights(toks, wts)
 
         assert len(toks) == len(wts)
         assert toks[0] == TOK_BOS
@@ -2242,6 +2332,7 @@ def _write_sft_shard(
     rolled_back_weight: float,
     smt_mistake_prob: float = 0.50,
     use_fold_eval: bool = True,
+    trace_format: str = "three_zone",
 ) -> dict:
     all_tokens: list[int] = []
     all_weights: list[float] = []
@@ -2258,8 +2349,12 @@ def _write_sft_shard(
             smt_mistake_prob=smt_mistake_prob,
             use_fold_eval=use_fold_eval,
         )
-        segs = extract_sft_segments(cmds, rolled_back_weight=rolled_back_weight)
-        if len(segs) > 1:
+        segs = extract_sft_segments(
+            cmds,
+            rolled_back_weight=rolled_back_weight,
+            trace_format=trace_format,
+        )
+        if any(c.startswith("BACK ") for c in cmds):
             num_mistake_traces += 1
         family_counts[spec.family] += 1
         for seg_toks, seg_wts in segs:
@@ -2272,6 +2367,7 @@ def _write_sft_shard(
     off_t = torch.tensor(offsets, dtype=torch.int64)
     meta = {
         "split": split_name,
+        "trace_format": trace_format,
         "num_problems": len(specs),
         "num_segments": len(offsets) - 1,
         "num_mistake_traces": num_mistake_traces,
@@ -2308,8 +2404,11 @@ def generate_dataset(
     use_fold_eval: bool = True,
     exclude_eval_paths: Sequence[str | Path] | None = None,
     n_ood_eval: int = 0,
+    trace_format: str = "three_zone",
 ) -> dict:
     """Generate strictly disjoint `train.pt`, `val.pt`, and `eval_problems.jsonl`."""
+    if trace_format not in TRACE_FORMATS:
+        raise ValueError(f"Unknown trace_format: {trace_format!r}")
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -2339,6 +2438,7 @@ def generate_dataset(
         rolled_back_weight=rolled_back_weight,
         smt_mistake_prob=smt_mistake_prob,
         use_fold_eval=use_fold_eval,
+        trace_format=trace_format,
     )
     val_meta = _write_sft_shard(
         out_path / "val.pt",
@@ -2350,6 +2450,7 @@ def generate_dataset(
         rolled_back_weight=rolled_back_weight,
         smt_mistake_prob=smt_mistake_prob,
         use_fold_eval=use_fold_eval,
+        trace_format=trace_format,
     )
 
     eval_path = out_path / "eval_problems.jsonl"
@@ -2424,6 +2525,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Disable deterministic EVAL constant-folding offloading before STEP @0.",
     )
     parser.add_argument(
+        "--trace-format",
+        type=str,
+        default="three_zone",
+        choices=list(TRACE_FORMATS),
+        help="Trace serialization format: three_zone (default), three_zone_no_wit, or flat_cot.",
+    )
+    parser.add_argument(
         "--rolled-back-weight",
         type=float,
         default=0.0,
@@ -2442,6 +2550,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         use_fold_eval=not args.no_fold_eval,
         exclude_eval_paths=args.exclude_eval or None,
         n_ood_eval=args.n_ood_eval,
+        trace_format=args.trace_format,
     )
     print(json.dumps(summary, indent=2))
 

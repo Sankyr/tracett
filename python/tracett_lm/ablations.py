@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import random
 import re
+import time
 from typing import Any
 
 import torch
@@ -173,6 +174,17 @@ _OP_SWAPS: tuple[tuple[str, str], ...] = (
     ("c_op zext", "c_op sext"),
     ("c_op sext", "c_op zext"),
     ("c_op mul", "c_op add"),
+    ("c_op mul", "c_op sub"),
+    ("c_op mul", "c_op bxor"),
+    ("c_op add", "c_op bxor"),
+    ("c_op sub", "c_op bxor"),
+    ("c_op bor", "c_op bxor"),
+    ("c_op band", "c_op bxor"),
+    ("c_op shl", "c_op lshr"),
+    ("c_op lshr", "c_op shl"),
+    ("c_op ashr", "c_op shl"),
+    ("c_op fst", "c_op snd"),
+    ("c_op snd", "c_op fst"),
 )
 
 _BV_CONST_RE = re.compile(r"\(bv (BV(?:8|16|32|64)) (N\d+|<[0-9A-F]+>)\)")
@@ -189,37 +201,53 @@ def _fmt_nat_tok(n: int) -> str:
 
 
 def _generate_candidate_wrong_steps(gold_step_cmd: str) -> list[str]:
-    """Produce realistic single-mutation variants of a gold `STEP` command."""
+    """Produce realistic single-mutation variants of a gold `STEP` command (enough for depth up to 4+)."""
     cands: list[str] = []
-    # 1. Semantic operator swaps (e.g., ashr <-> lshr, band <-> bor, add <-> sub)
+    # 1. Semantic operator swaps (across every occurrence for richer diversity)
     for src, dst in _OP_SWAPS:
-        if src in gold_step_cmd:
-            mutated = gold_step_cmd.replace(src, dst, 1)
+        start = 0
+        while True:
+            pos = gold_step_cmd.find(src, start)
+            if pos < 0:
+                break
+            mutated = gold_step_cmd[:pos] + dst + gold_step_cmd[pos + len(src) :]
             if mutated != gold_step_cmd and mutated not in cands:
                 cands.append(mutated)
-    # 2. Swap two extract slices (cross_width byte/halfword swap mistakes)
+            start = pos + len(src)
+    # 2. Swap extract slices (cross_width byte/halfword swap mistakes)
     ext_matches = list(re.finditer(r"\(c_op extract (?:N\d+|<[0-9A-F]+>) (?:N\d+|<[0-9A-F]+>)", gold_step_cmd))
     if len(ext_matches) >= 2:
-        a, b = ext_matches[0].group(0), ext_matches[1].group(0)
-        if a != b:
-            mutated = gold_step_cmd.replace(a, b, 1)
-            if mutated not in cands:
-                cands.append(mutated)
-    # 3. Off-by-1 / bit-flip mutation on a BV constant (shift amount or folded literal)
+        for i in range(len(ext_matches)):
+            for j in range(len(ext_matches)):
+                if i == j:
+                    continue
+                a, b = ext_matches[i].group(0), ext_matches[j].group(0)
+                if a != b:
+                    mutated = gold_step_cmd[: ext_matches[i].start()] + b + gold_step_cmd[ext_matches[i].end() :]
+                    if mutated not in cands:
+                        cands.append(mutated)
+    # 3. Off-by-k and bit-flip mutations on BV constants (shift amounts & folded literals)
     bv_widths = {"BV8": 8, "BV16": 16, "BV32": 32, "BV64": 64}
     for m in _BV_CONST_RE.finditer(gold_step_cmd):
         bvt, ntok = m.group(1), m.group(2)
         w = bv_widths[bvt]
         mask = (1 << w) - 1
         val = _parse_nat_tok(ntok)
-        for delta in (1, -1, 2):
-            nv = (val + delta) & mask
+        for nv in (
+            (val + 1) & mask,
+            (val - 1) & mask,
+            (val + 2) & mask,
+            (val - 2) & mask,
+            (val ^ 1) & mask,
+            (val ^ 2) & mask,
+            (val ^ 4) & mask,
+            (val + 3) & mask,
+        ):
             if nv != val:
                 rep = f"(bv {bvt} {_fmt_nat_tok(nv)})"
                 mutated = gold_step_cmd[: m.start()] + rep + gold_step_cmd[m.end() :]
                 if mutated not in cands:
                     cands.append(mutated)
-                    break
     return cands
 
 
@@ -227,15 +255,17 @@ def build_forced_recovery_problems(
     eval_jsonl_path: str | Path,
     *,
     n_problems: int = 100,
+    n_failures: int = 1,
     family_targets: dict[str, int] | None = None,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
     """Build stratified forced-recovery benchmark items from held-out `eval_problems.jsonl`.
 
-    Each item includes kernel-verified `pre_back_cmds` and `post_back_cmds` prefixes where
-    a realistic mutated first attempt triggers `O_FUZZ` (`FAIL E_TEST WIT [...]`, ~50%)
-    or `O_SMT` (`FAIL E_CONF WIT [...]`, ~50%).
+    Supports `n_failures >= 1` consecutive distinct kernel-verified wrong attempts
+    (`STEP -> TRY -> FAIL -> BACK`) per problem, alternating `O_FUZZ` (`E_TEST`) and
+    `O_SMT` (`E_CONF`) with verified `WIT [...]`.
     """
+    assert n_failures >= 1
     if family_targets is None:
         family_targets = {
             "unary_bithack": 40,
@@ -277,47 +307,122 @@ def build_forced_recovery_problems(
 
             wrong_cands = _generate_candidate_wrong_steps(gold_step)
             rng.shuffle(wrong_cands)
-            prefer_smt = (fail_mode_idx % 2) == 1
 
-            chosen = None
+            # Build `n_failures` consecutive distinct kernel-verified failure rounds on one live session!
+            sess = tracett_core.Session(max_turns=128)
+            setup_ok = True
+            for c in setup + prefix_before:
+                if sess.step_str(c).startswith("FAIL"):
+                    setup_ok = False
+                    break
+            if not setup_ok:
+                continue
+
+            wrong_steps_picked: list[str] = []
+            fail_kinds_picked: list[str] = []
+            rounds_cmds: list[list[str]] = []  # each round is [w_step, try_cmd, fail_cmd, back_cmd]
+            seen_bans: set[str] = set()
+
             for w_step in wrong_cands:
-                # Verify against real tracett_core.Session
+                if len(wrong_steps_picked) >= n_failures:
+                    break
+                prefer_smt = ((fail_mode_idx + len(wrong_steps_picked)) % 2) == 1
+                # Test on a fresh shadow session that already replayed prior rounds
                 for use_smt in ([True, False] if prefer_smt else [False, True]):
                     fail_cmd = "CALL ?1 := O_SMT" if use_smt else "CALL _ := O_FUZZ ?1"
                     expected_err = "FAIL E_CONF" if use_smt else "FAIL E_TEST"
-                    sess = tracett_core.Session()
+                    shadow = tracett_core.Session(max_turns=128)
                     ok = True
-                    for c in setup + prefix_before + [w_step, try_cmd]:
-                        if sess.step_str(c).startswith("FAIL"):
-                            ok = False
-                            break
+                    for c in setup + prefix_before:
+                        shadow.step_str(c)
+                    for prev_r in rounds_cmds:
+                        for c in prev_r:
+                            shadow.step_str(c)
+                    if shadow.step_str(w_step).startswith("FAIL"):
+                        ok = False
+                    elif shadow.step_str(try_cmd).startswith("FAIL"):
+                        ok = False
                     if not ok:
                         continue
-                    rep = sess.step_str(fail_cmd)
+                    rep = shadow.step_str(fail_cmd)
                     if rep.startswith(expected_err) and "WIT [" in rep:
-                        ban_rep = sess.step_str(back_cmd)
-                        if ban_rep.startswith("BAN") and "WIT [" in ban_rep:
-                            chosen = {
-                                "id": row["id"],
-                                "family": fam,
-                                "setup_cmds": setup,
-                                "wrong_step_cmd": w_step,
-                                "gold_step_cmd": gold_step,
-                                "back_cmd": back_cmd,
-                                "fail_kind": "E_CONF" if use_smt else "E_TEST",
-                                "pre_back_cmds": prefix_before + [w_step, try_cmd, fail_cmd],
-                                "post_back_cmds": prefix_before + [w_step, try_cmd, fail_cmd, back_cmd],
-                            }
+                        ban_rep = shadow.step_str(back_cmd)
+                        if ban_rep.startswith("BAN") and "WIT [" in ban_rep and ban_rep not in seen_bans:
+                            seen_bans.add(ban_rep)
+                            wrong_steps_picked.append(w_step)
+                            fail_kinds_picked.append("E_CONF" if use_smt else "E_TEST")
+                            rounds_cmds.append([w_step, try_cmd, fail_cmd, back_cmd])
                             break
-                if chosen is not None:
-                    break
 
-            if chosen is not None:
-                items.append(chosen)
+            if len(wrong_steps_picked) == n_failures:
+                post_back_cmds = list(prefix_before)
+                for r in rounds_cmds:
+                    post_back_cmds.extend(r)
+                pre_back_cmds = list(prefix_before)
+                for r in rounds_cmds[:-1]:
+                    pre_back_cmds.extend(r)
+                pre_back_cmds.extend(rounds_cmds[-1][:-1])  # stop right before final BACK
+
+                items.append(
+                    {
+                        "id": row["id"],
+                        "family": fam,
+                        "setup_cmds": setup,
+                        "wrong_step_cmd": wrong_steps_picked[0],
+                        "wrong_step_cmds": wrong_steps_picked,
+                        "gold_step_cmd": gold_step,
+                        "back_cmd": back_cmd,
+                        "n_failures": n_failures,
+                        "fail_kind": fail_kinds_picked[0],
+                        "fail_kinds": fail_kinds_picked,
+                        "pre_back_cmds": pre_back_cmds,
+                        "post_back_cmds": post_back_cmds,
+                        "prefix_before": prefix_before,
+                        "rounds_cmds": rounds_cmds,
+                    }
+                )
                 fail_mode_idx += 1
                 got += 1
 
     return items[:n_problems]
+
+
+def slice_forced_recovery_depth(items: list[dict[str, Any]], k_fail: int) -> list[dict[str, Any]]:
+    """Slice a max-depth forced-recovery item list to exact failure depth `k_fail >= 0`."""
+    sliced: list[dict[str, Any]] = []
+    for it in items:
+        if k_fail == 0:
+            sliced.append(
+                {
+                    **it,
+                    "n_failures": 0,
+                    "wrong_step_cmds": [],
+                    "pre_back_cmds": [],
+                    "post_back_cmds": [],
+                }
+            )
+            continue
+        rounds = it["rounds_cmds"][:k_fail]
+        prefix_before = it.get("prefix_before", [])
+        post_cmds = list(prefix_before)
+        for r in rounds:
+            post_cmds.extend(r)
+        pre_cmds = list(prefix_before)
+        for r in rounds[:-1]:
+            pre_cmds.extend(r)
+        pre_cmds.extend(rounds[-1][:-1])
+        sliced.append(
+            {
+                **it,
+                "n_failures": k_fail,
+                "wrong_step_cmd": it["wrong_step_cmds"][0],
+                "wrong_step_cmds": it["wrong_step_cmds"][:k_fail],
+                "fail_kinds": it["fail_kinds"][:k_fail],
+                "pre_back_cmds": pre_cmds,
+                "post_back_cmds": post_cmds,
+            }
+        )
+    return sliced
 
 
 def evaluate_forced_recovery_condition(
@@ -334,7 +439,7 @@ def evaluate_forced_recovery_condition(
     device: str | torch.device = "cuda",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run one (entry × condition) arm of Experiment 05 Forced-Recovery Ablation."""
+    """Run one (entry × condition) arm of Experiment 05/06 Forced-Recovery Ablation."""
     assert entry in ("post_back", "pre_back")
     assert condition in ("three_zone_wit", "three_zone_no_wit", "flat_cot")
 
@@ -351,6 +456,11 @@ def evaluate_forced_recovery_condition(
         }
         for it in items
     ]
+
+    device_obj = torch.device(device)
+    if device_obj.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device_obj)
+    t0 = time.time()
 
     all_groups: list[list[EpisodeRollout]] = []
     by_family: dict[str, list[list[EpisodeRollout]]] = {}
@@ -379,21 +489,31 @@ def evaluate_forced_recovery_condition(
         for it, g in zip(chunk_it, groups):
             all_groups.append(g)
             by_family.setdefault(it["family"], []).append(g)
-            wrong_norm = tracett_core.py_detokenize(
-                list(tracett_core.py_tokenize(it["wrong_step_cmd"]))
-            ).strip()
+            wrong_list = it.get("wrong_step_cmds")
+            if wrong_list is None:
+                wrong_list = [it["wrong_step_cmd"]] if it.get("wrong_step_cmd") else []
+            wrong_norms = {
+                tracett_core.py_detokenize(list(tracett_core.py_tokenize(ws))).strip()
+                for ws in wrong_list
+            }
             for ep in g:
                 total_eps += 1
                 if ep.had_back:
                     emitted_back_eps += 1
                 reproposed = False
-                for turn in ep.turns:
-                    cmd_txt = tracett_core.py_detokenize(turn.cmd_tokens).strip()
-                    if cmd_txt == wrong_norm:
-                        reproposed = True
-                        break
+                if wrong_norms:
+                    for turn in ep.turns:
+                        cmd_txt = tracett_core.py_detokenize(turn.cmd_tokens).strip()
+                        if cmd_txt in wrong_norms:
+                            reproposed = True
+                            break
                 if reproposed:
                     reproposed_wrong_eps += 1
+
+    elapsed_s = time.time() - t0
+    peak_vram_gb = (
+        torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
+    )
 
     report = summarize_groups(all_groups)
     report["entry"] = entry
@@ -404,6 +524,9 @@ def evaluate_forced_recovery_condition(
     report["reproposed_wrong_rate"] = reproposed_wrong_eps / float(max(1, total_eps))
     report["reproposed_wrong_eps"] = reproposed_wrong_eps
     report["emitted_back_rate"] = emitted_back_eps / float(max(1, total_eps))
+    report["elapsed_s"] = round(elapsed_s, 2)
+    report["episodes_per_sec"] = round(total_eps / max(1e-6, elapsed_s), 2)
+    report["peak_vram_gb"] = round(peak_vram_gb, 3)
     report["per_family"] = {fam: summarize_groups(gs) for fam, gs in sorted(by_family.items())}
     return report
 
