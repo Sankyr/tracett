@@ -43,7 +43,7 @@ TraceTT/
 ├── pyproject.toml                      # Python package + maturin Rust extension config
 ├── docs/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
-│   └── archive/                        # Historical v2–v10 design specs (read-only)
+│   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── crates/
 │   ├── tracett-core/                   # Pure-Rust v1.0-alpha Track-A kernel
 │   │   ├── src/
@@ -70,8 +70,7 @@ TraceTT/
 │       ├── optim.py                    # FastMuon (Newton-Schulz) + AdamW split + WSD schedule
 │       ├── datagen.py                  # Procedural BV superopt traces + prefix-dedup SFT shards
 │       ├── sft.py                      # Packed masked Stage-1 SFT trainer (fp16/CUDA/compile)
-│       ├── eval_bench.py               # KV-cached logit-masked rollout solver & benchmark
-│       └── model_template.py           # Original WikiText-103 reference template
+│       └── eval_bench.py               # KV-cached logit-masked rollout solver & benchmark
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Examples 6.1, 6.4, 6.5, 6.8)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
@@ -311,8 +310,8 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 
 ### What Was Built
 
-1. **[`python/tracett_lm/model.py`](python/tracett_lm/model.py) — ~10M `TraceTTLM` Decoder (Reorganized from `model_template.py`)**
-   - Adapts the tuned WikiText-103 architecture from [`model_template.py`](python/tracett_lm/model_template.py) for TraceTT's 256-token 1-byte vocabulary and 4K context:
+1. **[`python/tracett_lm/model.py`](python/tracett_lm/model.py) — ~10M `TraceTTLM` Decoder (Reorganized from `docs/archive/model_template.py`)**
+   - Adapts the tuned WikiText-103 architecture archived in [`docs/archive/model_template.py`](docs/archive/model_template.py) for TraceTT's 256-token 1-byte vocabulary and 4K context:
      - **`RMSNorm`** (fp32 variance for fp16 stability on Turing GPUs), **per-head QK-Norm**, **RoPE (`RotaryEmbedding`)**, **SwiGLU FFN**, and **tied 256-token embeddings** (`< 0.7%` of parameters).
      - **MUDD Connections (`MUDDConnection`, Xiao et al., 2025)** (`use_mudd=True`, toggleable for ablations): multiway dynamic dense cross-layer connections producing decoupled Q/K/V/R streams across all prior layer states.
      - **Exclusive Self-Attention (`use_xsa=True`, toggleable)**: per-head projection removing self-value leakage.

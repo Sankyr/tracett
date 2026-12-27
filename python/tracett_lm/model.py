@@ -1,6 +1,6 @@
 """TraceTT ~10M-parameter decoder-only transformer architecture.
 
-Adapted from ``model_template.py`` with RMSNorm, MUDD cross-layer dynamic
+Adapted from ``docs/archive/model_template.py`` with RMSNorm, MUDD cross-layer dynamic
 connections, per-head QK-Norm, RoPE, XSA, SwiGLU, tied 256-token embeddings,
 document-packed causal masking, and exact incremental KV-caching.
 """
