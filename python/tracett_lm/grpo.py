@@ -1,0 +1,1263 @@
+"""Stage-2 Sign-Aware Rollback GRPO & AZR-Style Proposer-Solver Self-Play (Milestone 4).
+
+Implements Spec Section 7 & PROJECT_HANDOFF Section 4/6:
+- Batched KV-cached rollout collection across `G` parallel episodes on GPU or CPU.
+- Exact turn-level on-policy rollout buffer storing `(3-zone snapshot, sampled_cmd_tokens,
+  old_logprobs, token_masks, action_role)` across every `BACK` / mid-branch `LEARN`
+  mutation so GRPO log-probs stay 100% on-policy across Zone-3 truncations.
+- Sign-aware rollback credit assignment (`rollback_mode="sign_aware"` vs `"naive"`):
+    * advantage > 0: weight=1.0 on SURVIVING, DIAGNOSTIC (O_FUZZ/EVAL), RECOVERY_BACK;
+                     weight=0.0 on ROLLED_BACK_ATTEMPT, UNFORCED_BACK, FAILING_TAIL.
+    * advantage < 0: weight=1.0 on ROLLED_BACK_ATTEMPT, UNFORCED_BACK, FAILING_TAIL, SURVIVING;
+                     weight=0.0 on RECOVERY_BACK, DIAGNOSTIC.
+- Domain-aware verifiable reward: +1.0 for kernel-verified QED, zero O_SMT penalty on
+  opaque BV leaf goals, small brevity bonus on solved traces, and anti-repeat-BAN
+  shaping on failed traces.
+- AZR-style Proposer-Solver curriculum targeting hard unary_bithack hex-folding,
+  composed multi-step bit-hacks, and frontier learnability replay (0 < pass_rate < 1).
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import dataclasses
+from dataclasses import dataclass, field
+from enum import Enum
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+from typing import Any
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import torch
+import torch.nn.functional as F
+import tracett_core
+
+from tracett_lm.datagen import (
+    BV_WIDTHS,
+    fmt_bv,
+    fmt_bv_type,
+    sample_problem,
+)
+from tracett_lm.model import ModelConfig, TraceTTLM
+from tracett_lm.sft import load_checkpoint
+
+# Frozen TraceTT v11 token IDs (crates/tracett-core/src/vocab.rs)
+PAD_ID: int = 0
+BOS_ID: int = 1
+EOS_ID: int = 2
+Z2_ID: int = 3
+Z3_ID: int = 4
+NEWLINE_ID: int = 14
+FOCUS_ID: int = 16
+INTRO_ID: int = 17
+STEP_ID: int = 21
+TRY_ID: int = 22
+EVAL_ID: int = 23
+CALL_ID: int = 24
+LEARN_ID: int = 25
+BACK_ID: int = 26
+QED_ID: int = 27
+UNDERSCORE_ID: int = 28
+OK_ID: int = 29
+RES_ID: int = 30
+FAIL_ID: int = 31
+WIT_ID: int = 32
+BAN_ID: int = 33
+E_TERM_ID: int = 36
+LBRACK_ID: int = 7
+RBRACK_ID: int = 8
+ASSIGN_ID: int = 12
+SLOT0_ID: int = 65
+HOLE0_ID: int = 105
+SLOT_PLUS_ID: int = 170
+HOLE_PLUS_ID: int = 173
+O_FUZZ_ID: int = 251
+
+
+class ActionRole(str, Enum):
+    SURVIVING = "surviving"
+    DIAGNOSTIC = "diagnostic"
+    RECOVERY_BACK = "recovery_back"
+    UNFORCED_BACK = "unforced_back"
+    ROLLED_BACK_ATTEMPT = "rolled_back_attempt"
+    FAILING_TAIL = "failing_tail"
+
+
+def compute_turn_weight(
+    role: ActionRole,
+    advantage: float,
+    rollback_mode: str = "sign_aware",
+) -> float:
+    """Compute sign-aware (or naive) GRPO policy-gradient weight for a single LLM turn."""
+    if advantage == 0.0:
+        return 0.0
+    if rollback_mode == "naive":
+        return 1.0
+    if rollback_mode != "sign_aware":
+        raise ValueError(f"Unknown rollback_mode: {rollback_mode!r}")
+
+    if advantage > 0.0:
+        if role in (ActionRole.SURVIVING, ActionRole.DIAGNOSTIC, ActionRole.RECOVERY_BACK):
+            return 1.0
+        return 0.0
+    else:
+        if role in (ActionRole.RECOVERY_BACK, ActionRole.DIAGNOSTIC):
+            return 0.0
+        return 1.0
+
+
+def strip_wit_from_tokens(tokens: list[int]) -> list[int]:
+    """Strip `WIT [ ... ]` clauses from a token snapshot (for Ablation (b))."""
+    out: list[int] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if tokens[i] == WIT_ID and i + 1 < n and tokens[i + 1] == LBRACK_ID:
+            depth = 0
+            i += 1
+            while i < n:
+                if tokens[i] == LBRACK_ID:
+                    depth += 1
+                elif tokens[i] == RBRACK_ID:
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
+def _pack_bool_mask(mask: list[bool]) -> bytes:
+    """Pack a 256-entry boolean mask into 32 bytes for compact rollout storage."""
+    buf = bytearray(32)
+    for idx, allowed in enumerate(mask):
+        if allowed:
+            buf[idx >> 3] |= 1 << (idx & 7)
+    return bytes(buf)
+
+
+def _unpack_bool_mask(packed: bytes, device: torch.device) -> torch.Tensor:
+    """Unpack 32 bytes back into a `(256,)` bool tensor."""
+    vals = [bool((packed[i >> 3] >> (i & 7)) & 1) for i in range(256)]
+    return torch.tensor(vals, dtype=torch.bool, device=device)
+
+
+@dataclass
+class TurnRecord:
+    """One on-policy LLM command turn captured before any subsequent Zone-3 mutation."""
+
+    prompt_tokens: list[int]
+    cmd_tokens: list[int]  # includes terminating NEWLINE_ID
+    old_logprobs: list[float]  # exact sampling log-prob per token in cmd_tokens
+    packed_masks: list[bytes | None]  # packed 32-byte logit mask per token (or None if unmasked)
+    role: ActionRole
+    reply_tokens: list[int]
+    reply_text: str
+
+
+@dataclass
+class EpisodeRollout:
+    problem_id: str
+    family: str
+    turns: list[TurnRecord]
+    succeeded: bool
+    terminated: bool
+    had_fail: bool
+    had_back: bool
+    back_count: int
+    recovery_back_count: int
+    unforced_back_count: int
+    recovered_after_back: bool
+    e_term_count: int
+    dup_ban_count: int
+    peak_prompt_tokens: int
+    tracked_axiom_count: int
+    reward: float = 0.0
+    advantage: float = 0.0
+    final_snapshot: str = ""
+
+
+def _parse_addr_after(tokens: list[int], start: int) -> tuple[str | None, int | None]:
+    """Parse Slot (@k) or Hole (?h) ID starting at `tokens[start]`."""
+    if start >= len(tokens):
+        return None, None
+    t = tokens[start]
+    if SLOT0_ID <= t < SLOT0_ID + 16:
+        return "slot", t - SLOT0_ID
+    if HOLE0_ID <= t < HOLE0_ID + 16:
+        return "hole", t - HOLE0_ID
+    if t in (SLOT_PLUS_ID, HOLE_PLUS_ID):
+        kind = "slot" if t == SLOT_PLUS_ID else "hole"
+        # Parse <HEX>
+        if start + 1 < len(tokens) and tokens[start + 1] == 9:  # LAngle
+            val = 0
+            j = start + 2
+            while j < len(tokens) and tokens[j] != 10:  # RAngle
+                d = tokens[j] - 153  # Hex0 = 153
+                if 0 <= d < 16:
+                    val = (val << 4) | d
+                j += 1
+            return kind, val
+    return None, None
+
+
+def _is_diagnostic_cmd(cmd_prefix: list[int]) -> bool:
+    if not cmd_prefix:
+        return False
+    if cmd_prefix[0] == EVAL_ID:
+        return True
+    if cmd_prefix[0] == CALL_ID and len(cmd_prefix) >= 4:
+        if cmd_prefix[1] == UNDERSCORE_ID and cmd_prefix[2] == ASSIGN_ID:
+            return True
+    return False
+
+
+def _is_mid_branch_learn(cmd_prefix: list[int]) -> bool:
+    if not cmd_prefix:
+        return False
+    if cmd_prefix[0] == LEARN_ID:
+        return True
+    if cmd_prefix[0] == CALL_ID and len(cmd_prefix) >= 2:
+        t = cmd_prefix[1]
+        if (121 <= t < 137) or t == 174:  # L0..L15 or L+
+            return True
+    return False
+
+
+def _detect_step_cut_hole(cmd_prefix: list[int]) -> int | None:
+    """Return cut hole ID if `cmd_prefix` is `STEP @k : T := ?h`, else None."""
+    if not cmd_prefix or cmd_prefix[0] != STEP_ID:
+        return None
+    # Find top-level `:=`
+    depth = 0
+    for i, t in enumerate(cmd_prefix):
+        if t == 5:  # (
+            depth += 1
+        elif t == 6:  # )
+            depth = max(0, depth - 1)
+        elif depth == 0 and t == ASSIGN_ID:
+            kind, hid = _parse_addr_after(cmd_prefix, i + 1)
+            if kind == "hole" and hid is not None:
+                return hid
+            return None
+    return None
+
+
+@dataclass
+class _EpisodeTracker:
+    """Mutable per-episode state during batched rollout collection."""
+
+    problem_id: str
+    family: str
+    session: Any
+    turns: list[TurnRecord] = field(default_factory=list)
+    z3_mirror: list[dict[str, Any]] = field(default_factory=list)
+    flat_history: list[int] = field(default_factory=list)
+    seen_bans: set[str] = field(default_factory=set)
+    dup_ban_count: int = 0
+    had_fail: bool = False
+    had_back: bool = False
+    back_count: int = 0
+    recovery_back_count: int = 0
+    unforced_back_count: int = 0
+    e_term_count: int = 0
+    peak_prompt_tokens: int = 0
+    done: bool = False
+
+    def get_prompt_tokens(
+        self,
+        *,
+        strip_wit: bool = False,
+        flat_cot: bool = False,
+    ) -> list[int]:
+        if flat_cot:
+            toks = list(self.flat_history)
+        else:
+            toks = list(self.session.snapshot_tokens())
+        if strip_wit:
+            toks = strip_wit_from_tokens(toks)
+        self.peak_prompt_tokens = max(self.peak_prompt_tokens, len(toks))
+        return toks
+
+    def record_turn(
+        self,
+        prompt_tokens: list[int],
+        cmd_prefix: list[int],
+        old_logprobs: list[float],
+        packed_masks: list[bytes | None],
+        *,
+        emitted_nl: bool = True,
+        max_turns: int,
+    ) -> None:
+        focus_before = self.session.focus
+        rep_toks_raw, rep_text = self.session.step_tokens(cmd_prefix)
+        rep_toks = list(rep_toks_raw)
+        cmd_with_nl = list(cmd_prefix) + [NEWLINE_ID]
+        sampled_cmd_tokens = list(cmd_prefix) + ([NEWLINE_ID] if emitted_nl else [])
+
+        # Append to flat chronological history for flat_cot ablation
+        self.flat_history.extend(cmd_with_nl)
+        self.flat_history.extend(rep_toks)
+        self.flat_history.append(NEWLINE_ID)
+
+        turn_idx = len(self.turns)
+        is_diag = _is_diagnostic_cmd(cmd_prefix)
+        is_back = bool(cmd_prefix and cmd_prefix[0] == BACK_ID)
+        is_fail = bool(rep_toks and rep_toks[0] == FAIL_ID)
+        is_ban = bool(rep_toks and rep_toks[0] == BAN_ID)
+
+        if is_fail:
+            self.had_fail = True
+            if (len(rep_toks) >= 2 and rep_toks[1] == E_TERM_ID) or rep_text.startswith("FAIL E_TERM"):
+                self.e_term_count += 1
+
+        role = ActionRole.SURVIVING
+        if is_back and is_ban:
+            self.had_back = True
+            self.back_count += 1
+            if rep_text in self.seen_bans:
+                self.dup_ban_count += 1
+            else:
+                self.seen_bans.add(rep_text)
+
+            # Locate cut_idx on z3_mirror matching machine.rs BACK semantics
+            target_kind, target_id = _parse_addr_after(cmd_prefix, 1)
+            cut_idx = self._find_back_cut_idx(target_kind, target_id)
+            if cut_idx is not None:
+                suffix = self.z3_mirror[cut_idx:]
+                has_fail = any(entry["is_fail"] for entry in suffix)
+                role = ActionRole.RECOVERY_BACK if has_fail else ActionRole.UNFORCED_BACK
+                if has_fail:
+                    self.recovery_back_count += 1
+                else:
+                    self.unforced_back_count += 1
+                # Relabel committed attempts in the truncated suffix as ROLLED_BACK_ATTEMPT
+                for entry in suffix:
+                    if entry["committed"] and entry["turn_idx"] is not None:
+                        self.turns[entry["turn_idx"]].role = ActionRole.ROLLED_BACK_ATTEMPT
+                # Truncate z3_mirror with root-emptying rule
+                has_prior_commit = any(e["committed"] for e in self.z3_mirror[:cut_idx])
+                if not has_prior_commit:
+                    self.z3_mirror.clear()
+                else:
+                    self.z3_mirror = self.z3_mirror[:cut_idx]
+                    self.z3_mirror.append(
+                        {"turn_idx": None, "committed": False, "is_fail": False, "kind": "ban"}
+                    )
+            else:
+                # Fallback if mirror missed mark
+                role = ActionRole.RECOVERY_BACK if self.had_fail else ActionRole.UNFORCED_BACK
+                if role == ActionRole.RECOVERY_BACK:
+                    self.recovery_back_count += 1
+                else:
+                    self.unforced_back_count += 1
+        elif is_diag:
+            role = ActionRole.DIAGNOSTIC
+            self.z3_mirror.append(
+                {"turn_idx": turn_idx, "committed": False, "is_fail": is_fail, "kind": "diag"}
+            )
+        elif is_fail:
+            role = ActionRole.FAILING_TAIL
+            self.z3_mirror.append(
+                {"turn_idx": turn_idx, "committed": False, "is_fail": True, "kind": "fail"}
+            )
+        elif _is_mid_branch_learn(cmd_prefix):
+            role = ActionRole.SURVIVING
+        elif cmd_prefix and cmd_prefix[0] == QED_ID:
+            role = ActionRole.SURVIVING
+        elif cmd_prefix and cmd_prefix[0] == FOCUS_ID:
+            role = ActionRole.DIAGNOSTIC
+            self.z3_mirror.append(
+                {"turn_idx": turn_idx, "committed": False, "is_fail": False, "kind": "focus"}
+            )
+        else:
+            # Committed STEP / TRY / INTRO / CALL ?h / CALL @k
+            role = ActionRole.SURVIVING
+            op = cmd_prefix[0] if cmd_prefix else -1
+            if op == STEP_ID:
+                _, slot_id = _parse_addr_after(cmd_prefix, 1)
+                cut_hole = _detect_step_cut_hole(cmd_prefix)
+                self.z3_mirror.append(
+                    {
+                        "turn_idx": turn_idx,
+                        "committed": True,
+                        "is_fail": False,
+                        "kind": "slot",
+                        "owner_hole": focus_before,
+                        "slot": slot_id,
+                        "cut_hole": cut_hole,
+                    }
+                )
+            elif op == CALL_ID:
+                kind, target_id = _parse_addr_after(cmd_prefix, 1)
+                if kind == "slot":
+                    self.z3_mirror.append(
+                        {
+                            "turn_idx": turn_idx,
+                            "committed": True,
+                            "is_fail": False,
+                            "kind": "slot",
+                            "owner_hole": focus_before,
+                            "slot": target_id,
+                            "cut_hole": None,
+                        }
+                    )
+                else:
+                    self.z3_mirror.append(
+                        {
+                            "turn_idx": turn_idx,
+                            "committed": True,
+                            "is_fail": False,
+                            "kind": "try",
+                            "hole": target_id if target_id is not None else focus_before,
+                        }
+                    )
+            else:
+                # TRY / INTRO
+                _, hid = _parse_addr_after(cmd_prefix, 1)
+                self.z3_mirror.append(
+                    {
+                        "turn_idx": turn_idx,
+                        "committed": True,
+                        "is_fail": False,
+                        "kind": "try",
+                        "hole": hid if hid is not None else focus_before,
+                    }
+                )
+
+        self.turns.append(
+            TurnRecord(
+                prompt_tokens=prompt_tokens,
+                cmd_tokens=sampled_cmd_tokens,
+                old_logprobs=old_logprobs,
+                packed_masks=packed_masks,
+                role=role,
+                reply_tokens=rep_toks,
+                reply_text=rep_text,
+            )
+        )
+        if self.session.terminated or len(self.turns) >= max_turns:
+            self.done = True
+
+    def _find_back_cut_idx(self, target_kind: str | None, target_id: int | None) -> int | None:
+        if target_kind == "slot" and target_id is not None:
+            for idx in range(len(self.z3_mirror) - 1, -1, -1):
+                e = self.z3_mirror[idx]
+                if e.get("kind") == "slot" and e.get("slot") == target_id:
+                    return idx
+        elif target_kind == "hole" and target_id is not None:
+            # Phase 1: mark_try(?h)
+            for idx in range(len(self.z3_mirror) - 1, -1, -1):
+                e = self.z3_mirror[idx]
+                if e.get("kind") == "try" and e.get("hole") == target_id:
+                    return idx
+            # Phase 2: mark_step(?h)
+            for idx in range(len(self.z3_mirror) - 1, -1, -1):
+                e = self.z3_mirror[idx]
+                if e.get("kind") == "slot" and e.get("owner_hole") == target_id:
+                    return idx
+            # Phase 3: mark_cut(?h)
+            for idx in range(len(self.z3_mirror) - 1, -1, -1):
+                e = self.z3_mirror[idx]
+                if e.get("kind") == "slot" and e.get("cut_hole") == target_id:
+                    return idx
+        return None
+
+    def finalize(self, *, max_turns: int) -> EpisodeRollout:
+        succeeded = bool(self.session.succeeded)
+        ep = EpisodeRollout(
+            problem_id=self.problem_id,
+            family=self.family,
+            turns=self.turns,
+            succeeded=succeeded,
+            terminated=bool(self.session.terminated),
+            had_fail=self.had_fail,
+            had_back=self.had_back,
+            back_count=self.back_count,
+            recovery_back_count=self.recovery_back_count,
+            unforced_back_count=self.unforced_back_count,
+            recovered_after_back=bool(succeeded and self.had_back),
+            e_term_count=self.e_term_count,
+            dup_ban_count=self.dup_ban_count,
+            peak_prompt_tokens=self.peak_prompt_tokens,
+            tracked_axiom_count=int(self.session.tracked_axiom_count),
+            final_snapshot=self.session.snapshot_text(),
+        )
+        ep.reward = compute_episode_reward(ep, max_turns=max_turns)
+        return ep
+
+
+def compute_episode_reward(ep: EpisodeRollout, *, max_turns: int = 24) -> float:
+    """Domain-aware verifiable reward (Spec Section 7).
+
+    Zero O_SMT penalty on opaque BV leaf goals (sole v1.0 prover).
+    Clean solves always earn >= recovered solves (preventing fake-mistake hacking),
+    while failed episodes penalize repeated identical BANs and unforced BACK thrashing.
+    """
+    if ep.succeeded:
+        brevity = 0.10 * max(0.0, 1.0 - max(0, len(ep.turns) - 4) / float(max(1, max_turns)))
+        return 1.0 + brevity
+    # Failed episode shaping: penalize repeating banned proposals & unforced rollbacks
+    penalty = 0.05 * min(ep.dup_ban_count, 4) + 0.02 * min(ep.unforced_back_count, 4)
+    return -penalty
+
+
+def _sample_from_masked_logits(
+    logits_1d: torch.Tensor,  # CPU float32 tensor of shape (256,)
+    *,
+    mask: list[bool] | None,
+    temperature: float,
+    top_p: float,
+    generator: torch.Generator,
+) -> tuple[int, float]:
+    """Sample one token and return `(token_id, exact_masked_logprob)`."""
+    work = logits_1d.clone()
+    if mask is not None:
+        mask_t = torch.tensor(mask, dtype=torch.bool)
+        work = work.masked_fill(~mask_t, float("-inf"))
+
+    if temperature <= 0.0:
+        log_probs = F.log_softmax(work, dim=-1)
+        tok = int(torch.argmax(work).item())
+        return tok, float(log_probs[tok].item())
+
+    scaled = work / float(temperature)
+    log_probs = F.log_softmax(scaled, dim=-1)
+    probs = log_probs.exp()
+
+    if 0.0 < top_p < 1.0:
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cum = torch.cumsum(sorted_probs, dim=-1)
+        keep = (cum - sorted_probs) < top_p
+        keep[0] = True
+        filtered = sorted_probs.masked_fill(~keep, 0.0)
+        denom = float(filtered.sum().item())
+        if denom > 0.0:
+            filtered = filtered / denom
+        pos = int(torch.multinomial(filtered, num_samples=1, generator=generator).item())
+        tok = int(sorted_idx[pos].item())
+        # Store un-truncated temperature-scaled masked logprob (matches policy gradient step)
+        return tok, float(log_probs[tok].item())
+
+    tok = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+    return tok, float(log_probs[tok].item())
+
+
+@torch.inference_mode()
+def collect_batched_rollouts(
+    model: TraceTTLM,
+    problems: list[dict[str, Any]],
+    *,
+    group_size: int = 4,
+    device: str | torch.device = "cpu",
+    max_turns: int = 16,
+    max_cmd_tokens: int = 140,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    use_mask: bool = True,
+    strip_wit: bool = False,
+    flat_cot: bool = False,
+    disable_back: bool = False,
+    seed: int = 0,
+    smt_timeout_ms: int = 3000,
+) -> list[list[EpisodeRollout]]:
+    """Collect `group_size` rollouts per problem using batched left-padded KV-cache decoding.
+
+    Returns a list of groups (one list of `group_size` `EpisodeRollout`s per problem).
+    """
+    device_obj = torch.device(device)
+    device_type = "cuda" if device_obj.type == "cuda" else "cpu"
+    use_amp = device_type == "cuda"
+    amp_dtype = torch.float16 if use_amp else torch.float32
+
+    raw_model: TraceTTLM = getattr(model, "_orig_mod", model)
+    was_training = raw_model.training
+    raw_model.eval()
+    max_seq_len = int(raw_model.config.max_seq_len)
+
+    cpu_gen = torch.Generator(device="cpu")
+    cpu_gen.manual_seed(int(seed))
+
+    # Initialize trackers for all (problem, rollout_idx) pairs
+    trackers: list[_EpisodeTracker] = []
+    for prob in problems:
+        setup_cmds = prob["setup_cmds"]
+        for _ in range(group_size):
+            sess = tracett_core.Session(
+                max_turns=max(128, max_turns + len(setup_cmds) + 4),
+                smt_timeout_ms=smt_timeout_ms,
+            )
+            for cmd in setup_cmds:
+                rep = sess.step_str(cmd)
+                if rep.startswith("FAIL"):
+                    raise ValueError(f"Setup command failed for {prob['id']}: {cmd!r} -> {rep!r}")
+            init_snap = list(sess.snapshot_tokens())
+            trackers.append(
+                _EpisodeTracker(
+                    problem_id=prob["id"],
+                    family=prob["family"],
+                    session=sess,
+                    flat_history=init_snap,
+                )
+            )
+
+    try:
+        while True:
+            active = [tr for tr in trackers if not tr.done]
+            if not active:
+                break
+
+            B = len(active)
+            prompts: list[list[int]] = []
+            zone3_empties: list[bool] = []
+            max_prompt_cap = max(1, max_seq_len - min(max_cmd_tokens, max_seq_len - 1) - 1)
+
+            for tr in active:
+                p_toks = tr.get_prompt_tokens(strip_wit=strip_wit, flat_cot=flat_cot)
+                raw_snap = tr.session.snapshot_tokens()
+                zone3_empties.append(bool(raw_snap and raw_snap[-1] == Z3_ID))
+                if len(p_toks) > max_prompt_cap:
+                    p_toks = [BOS_ID] + p_toks[-(max_prompt_cap - 1) :]
+                prompts.append(p_toks)
+
+            lens = [len(p) for p in prompts]
+            max_len = max(lens)
+            pad_lens = [max_len - l for l in lens]
+            step_budget = min(max_cmd_tokens, max_seq_len - max_len - 1)
+
+            # Build left-padded prefill batch, position_ids, and attention mask
+            input_ids = torch.full((B, max_len), PAD_ID, dtype=torch.long, device=device_obj)
+            pos_ids = torch.zeros((B, max_len), dtype=torch.long, device=device_obj)
+            prefill_mask = torch.zeros((B, 1, max_len, max_len), dtype=torch.bool, device=device_obj)
+            causal = torch.tril(torch.ones((max_len, max_len), dtype=torch.bool, device=device_obj))
+
+            for bi, p_toks in enumerate(prompts):
+                pl = pad_lens[bi]
+                l = lens[bi]
+                input_ids[bi, pl:] = torch.tensor(p_toks, dtype=torch.long, device=device_obj)
+                pos_ids[bi, pl:] = torch.arange(l, dtype=torch.long, device=device_obj)
+                valid_k = torch.arange(max_len, device=device_obj) >= pl
+                row_mask = causal & valid_k.unsqueeze(0)
+                # Ensure pad query rows attend to themselves (prevents NaN in SDPA)
+                if pl > 0:
+                    eye_idx = torch.arange(pl, device=device_obj)
+                    row_mask[eye_idx, eye_idx] = True
+                prefill_mask[bi, 0] = row_mask
+
+            with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
+                logits, kv_cache = raw_model(
+                    input_ids,
+                    position_ids=pos_ids,
+                    attn_mask=prefill_mask,
+                    use_cache=True,
+                )
+            next_logits_cpu = logits[:, -1, :].float().cpu()  # (B, 256)
+
+            cmd_prefixes: list[list[int]] = [[] for _ in range(B)]
+            cmd_logprobs: list[list[float]] = [[] for _ in range(B)]
+            cmd_masks: list[list[bytes | None]] = [[] for _ in range(B)]
+            finished_cmd = [False] * B
+            emitted_nl = [False] * B
+
+            for step_idx in range(step_budget):
+                next_toks_batch = [PAD_ID] * B
+                any_still_open = False
+
+                for bi, tr in enumerate(active):
+                    if finished_cmd[bi]:
+                        continue
+                    mask: list[bool] | None = None
+                    if use_mask:
+                        mask = tr.session.logit_mask(cmd_prefixes[bi])
+                        if not cmd_prefixes[bi]:
+                            if mask[FOCUS_ID] and not any(tr.session.logit_mask([FOCUS_ID])):
+                                mask[FOCUS_ID] = False
+                            if mask[BACK_ID] and (zone3_empties[bi] or disable_back or flat_cot):
+                                mask[BACK_ID] = False
+                        if not any(mask):
+                            finished_cmd[bi] = True
+                            continue
+                        if step_idx == step_budget - 1 and mask[NEWLINE_ID]:
+                            # Force clean newline close on last allowed token
+                            nl_logits = next_logits_cpu[bi].masked_fill(
+                                ~torch.tensor(mask, dtype=torch.bool), float("-inf")
+                            )
+                            if temperature > 0.0:
+                                nl_logits = nl_logits / float(temperature)
+                            nl_logp = float(F.log_softmax(nl_logits, dim=-1)[NEWLINE_ID].item())
+                            cmd_logprobs[bi].append(nl_logp)
+                            cmd_masks[bi].append(_pack_bool_mask(mask))
+                            finished_cmd[bi] = True
+                            emitted_nl[bi] = True
+                            continue
+
+                    tok, lp = _sample_from_masked_logits(
+                        next_logits_cpu[bi],
+                        mask=mask,
+                        temperature=temperature,
+                        top_p=top_p,
+                        generator=cpu_gen,
+                    )
+                    cmd_logprobs[bi].append(lp)
+                    cmd_masks[bi].append(_pack_bool_mask(mask) if mask is not None else None)
+                    if tok == NEWLINE_ID:
+                        finished_cmd[bi] = True
+                        emitted_nl[bi] = True
+                    else:
+                        cmd_prefixes[bi].append(tok)
+                        next_toks_batch[bi] = tok
+                        any_still_open = True
+
+                if not any_still_open or step_idx + 1 >= step_budget:
+                    break
+
+                # Batched 1-token incremental KV-cache step on GPU/CPU
+                tok_t = torch.tensor(next_toks_batch, dtype=torch.long, device=device_obj).unsqueeze(1)
+                cur_pos = torch.tensor(
+                    [lens[bi] + step_idx for bi in range(B)], dtype=torch.long, device=device_obj
+                ).unsqueeze(1)
+                total_k = max_len + step_idx + 1
+                k_arange = torch.arange(total_k, device=device_obj).unsqueeze(0)
+                pad_t = torch.tensor(pad_lens, dtype=torch.long, device=device_obj).unsqueeze(1)
+                step_mask = (k_arange >= pad_t).unsqueeze(1).unsqueeze(2)  # (B, 1, 1, total_k)
+
+                with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
+                    step_logits, kv_cache = raw_model(
+                        tok_t,
+                        position_ids=cur_pos,
+                        attn_mask=step_mask,
+                        kv_cache=kv_cache,
+                        use_cache=True,
+                    )
+                next_logits_cpu = step_logits[:, -1, :].float().cpu()
+
+            # Step each active session with its sampled command
+            for bi, tr in enumerate(active):
+                tr.record_turn(
+                    prompt_tokens=prompts[bi],
+                    cmd_prefix=cmd_prefixes[bi],
+                    old_logprobs=cmd_logprobs[bi],
+                    packed_masks=cmd_masks[bi],
+                    emitted_nl=emitted_nl[bi],
+                    max_turns=max_turns,
+                )
+    finally:
+        raw_model.train(was_training)
+
+    # Finalize and group by problem
+    groups: list[list[EpisodeRollout]] = []
+    idx = 0
+    for _ in problems:
+        group = [trackers[idx + g].finalize(max_turns=max_turns) for g in range(group_size)]
+        idx += group_size
+        # Compute group-normalized advantages
+        rewards = [ep.reward for ep in group]
+        mean_r = sum(rewards) / len(rewards)
+        var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
+        std_r = math.sqrt(var_r)
+        for ep in group:
+            ep.advantage = (ep.reward - mean_r) / (std_r + 1e-6) if std_r > 1e-8 else 0.0
+        groups.append(group)
+    return groups
+
+
+def compute_turn_policy_logprobs(
+    model: TraceTTLM,
+    turn: TurnRecord,
+    *,
+    device: torch.device,
+    temperature: float,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> torch.Tensor:
+    """Compute exact on-policy per-token log-probabilities for `turn.cmd_tokens`."""
+    seq = turn.prompt_tokens + turn.cmd_tokens
+    max_seq_len = int(getattr(model, "_orig_mod", model).config.max_seq_len)
+    cmd_len = len(turn.cmd_tokens)
+    if len(seq) > max_seq_len + 1:
+        seq = [BOS_ID] + seq[-(max_seq_len):]
+    inp = torch.tensor([seq[:-1]], dtype=torch.long, device=device)
+    tgt = torch.tensor(seq[-cmd_len:], dtype=torch.long, device=device)
+
+    device_type = "cuda" if device.type == "cuda" else "cpu"
+    with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
+        logits = model(inp)
+    cmd_logits = logits[0, -cmd_len:, :].float()  # (cmd_len, 256)
+
+    # Apply the exact sampling logit masks so ratio = exp(new_lp - old_lp) is 100% on-policy!
+    masked_logits = cmd_logits.clone()
+    for t_idx, packed in enumerate(turn.packed_masks[:cmd_len]):
+        if packed is not None:
+            m = _unpack_bool_mask(packed, device=device)
+            masked_logits[t_idx] = masked_logits[t_idx].masked_fill(~m, float("-inf"))
+
+    if temperature > 0.0:
+        masked_logits = masked_logits / float(temperature)
+    log_probs = F.log_softmax(masked_logits, dim=-1)
+    selected = log_probs.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)
+    return selected
+
+
+def grpo_update_step(
+    model: TraceTTLM,
+    ref_model: TraceTTLM | None,
+    optimizer: torch.optim.Optimizer,
+    groups: list[list[EpisodeRollout]],
+    *,
+    device: torch.device,
+    temperature: float = 0.7,
+    clip_eps: float = 0.2,
+    kl_beta: float = 0.02,
+    rollback_mode: str = "sign_aware",
+    grad_clip: float = 1.0,
+    ppo_epochs: int = 1,
+) -> dict[str, float]:
+    """Perform `ppo_epochs` of sign-aware (or naive) clipped GRPO updates on collected groups."""
+    device_type = "cuda" if device.type == "cuda" else "cpu"
+    use_amp = device_type == "cuda"
+    amp_dtype = torch.float16 if use_amp else torch.float32
+
+    # Gather all weighted `(turn, advantage, weight)` items
+    weighted_items: list[tuple[TurnRecord, float, float]] = []
+    for group in groups:
+        for ep in group:
+            if ep.advantage == 0.0:
+                continue
+            for turn in ep.turns:
+                w = compute_turn_weight(turn.role, ep.advantage, rollback_mode=rollback_mode)
+                if w > 0.0 and len(turn.cmd_tokens) > 0:
+                    weighted_items.append((turn, ep.advantage, w))
+
+    if not weighted_items:
+        return {"pg_loss": 0.0, "kl": 0.0, "grad_norm": 0.0, "active_turns": 0, "active_tokens": 0}
+
+    # Precompute frozen reference log-probs once if kl_beta > 0
+    ref_lps_list: list[torch.Tensor | None] = []
+    if ref_model is not None and kl_beta > 0.0:
+        ref_model.eval()
+        with torch.inference_mode():
+            for turn, _, _ in weighted_items:
+                rlp = compute_turn_policy_logprobs(
+                    ref_model,
+                    turn,
+                    device=device,
+                    temperature=temperature,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                )
+                ref_lps_list.append(rlp.detach())
+    else:
+        ref_lps_list = [None] * len(weighted_items)
+
+    total_tokens = sum(len(t.cmd_tokens) for t, _, _ in weighted_items)
+    total_pg_loss = 0.0
+    total_kl = 0.0
+    last_grad_norm = 0.0
+
+    model.train()
+    for _ in range(ppo_epochs):
+        optimizer.zero_grad(set_to_none=True)
+        epoch_pg = 0.0
+        epoch_kl = 0.0
+
+        for (turn, adv, w), ref_lp in zip(weighted_items, ref_lps_list):
+            new_lp = compute_turn_policy_logprobs(
+                model,
+                turn,
+                device=device,
+                temperature=temperature,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+            )
+            old_lp = torch.tensor(turn.old_logprobs[: len(turn.cmd_tokens)], dtype=torch.float32, device=device)
+
+            # Clamp log-ratio for fp16/numerical safety
+            log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
+            ratio = log_ratio.exp()
+            adv_t = float(adv)
+            surr1 = ratio * adv_t
+            surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+            pg_vec = -torch.minimum(surr1, surr2) * float(w)
+
+            if ref_lp is not None and kl_beta > 0.0:
+                # Non-negative Schulman k3 KL estimator: exp(ref - new) - (ref - new) - 1
+                delta = (ref_lp - new_lp).clamp(-10.0, 10.0)
+                kl_vec = (delta.exp() - delta - 1.0) * float(w)
+                loss_sum = (pg_vec + kl_beta * kl_vec).sum()
+                epoch_kl += float(kl_vec.sum().item())
+            else:
+                loss_sum = pg_vec.sum()
+
+            epoch_pg += float(pg_vec.sum().item())
+            scaled = loss_sum / float(max(1, total_tokens))
+            scaled.backward()
+
+        grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        last_grad_norm = float(grad_norm_t.item())
+        if math.isfinite(last_grad_norm):
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        total_pg_loss = epoch_pg / float(max(1, total_tokens))
+        total_kl = epoch_kl / float(max(1, total_tokens))
+
+    return {
+        "pg_loss": total_pg_loss,
+        "kl": total_kl,
+        "grad_norm": last_grad_norm,
+        "active_turns": len(weighted_items),
+        "active_tokens": total_tokens,
+    }
+
+
+# ============================================================================
+# AZR-Style Hard Curriculum & Proposer-Solver Problem Generator
+# ============================================================================
+
+
+def _propose_hard_hex_problem(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Propose hard constant-folding & composed BV bit-hacks (AZR frontier tasks)."""
+    width = rng.choice(BV_WIDTHS)
+    bvt = fmt_bv_type(width)
+    mask_all = (1 << width) - 1
+    kind = rng.choice(["add_sub_fold", "mask_or_mask", "double_div_pow2", "double_mul_pow2", "xor_mask_fold"])
+
+    if kind == "add_sub_fold":
+        a = rng.randint(16, min(mask_all, 0xFFFF))
+        b = rng.randint(1, min(a - 1, 0xFF))
+        l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} (sub (add ^0 {fmt_bv(width, a)}) {fmt_bv(width, b)}))"
+        goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))"
+    elif kind == "mask_or_mask":
+        m1 = rng.randint(0x10, min(mask_all, 0xFFFF))
+        c1 = rng.randint(1, min(mask_all, 0xFF))
+        m2 = rng.randint(0x10, min(mask_all, 0xFF))
+        l0 = (
+            f"LEARN L0 : (-> {bvt} {bvt}) := "
+            f"(lam {bvt} (band (bor (band ^0 {fmt_bv(width, m1)}) {fmt_bv(width, c1)}) {fmt_bv(width, m2)}))"
+        )
+        goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))"
+    elif kind == "double_div_pow2":
+        s1 = rng.randint(1, max(1, width // 2 - 1))
+        s2 = rng.randint(1, max(1, width - s1 - 1))
+        l0 = (
+            f"LEARN L0 : (-> {bvt} {bvt}) := "
+            f"(lam {bvt} (div (div ^0 {fmt_bv(width, 1 << s1)}) {fmt_bv(width, 1 << s2)}))"
+        )
+        goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))"
+    elif kind == "double_mul_pow2":
+        s1 = rng.randint(1, max(1, width // 2 - 1))
+        s2 = rng.randint(1, max(1, width - s1 - 1))
+        l0 = (
+            f"LEARN L0 : (-> {bvt} {bvt}) := "
+            f"(lam {bvt} (mul (mul ^0 {fmt_bv(width, 1 << s1)}) {fmt_bv(width, 1 << s2)}))"
+        )
+        goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))"
+    else:
+        c1 = rng.randint(16, min(mask_all, 0xFF))
+        c2 = rng.randint(1, min(mask_all, 0xFF))
+        l0 = (
+            f"LEARN L0 : (-> {bvt} {bvt}) := "
+            f"(lam {bvt} (bxor (bxor ^0 {fmt_bv(width, c1)}) {fmt_bv(width, c2)}))"
+        )
+        goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))"
+
+    # Kernel-verify setup commands before accepting into AZR curriculum
+    sess = tracett_core.Session()
+    assert sess.step_str(l0) == "OK", f"Invalid proposed L0: {l0}"
+    assert sess.step_str(goal) == "OK", f"Invalid proposed GOAL: {goal}"
+    return {
+        "id": f"azr_{kind}_{idx:05d}",
+        "family": "unary_bithack",
+        "setup_cmds": [l0, goal],
+    }
+
+
+class AZRCurriculum:
+    """AZR-style Proposer-Solver curriculum with frontier replay buffer (0 < pass_rate < 1)."""
+
+    def __init__(
+        self,
+        *,
+        seed: int = 42,
+        hard_prob: float = 0.65,
+        replay_prob: float = 0.25,
+        max_buffer: int = 256,
+        eval_exclude_keys: set[str] | None = None,
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.hard_prob = hard_prob
+        self.replay_prob = replay_prob
+        self.max_buffer = max_buffer
+        self.eval_exclude_keys = eval_exclude_keys or set()
+        self.frontier_buffer: list[dict[str, Any]] = []
+        self._counter = 0
+
+    def sample_batch(self, batch_size: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for _ in range(batch_size):
+            if self.frontier_buffer and self.rng.random() < self.replay_prob:
+                out.append(self.rng.choice(self.frontier_buffer))
+                continue
+            for _attempt in range(32):
+                self._counter += 1
+                u = self.rng.random()
+                if u < self.hard_prob * 0.5:
+                    prob = _propose_hard_hex_problem(self.rng, self._counter)
+                elif u < self.hard_prob:
+                    spec = sample_problem("unary_bithack", self.rng)
+                    prob = {
+                        "id": f"cur_unary_bithack_{self._counter:05d}",
+                        "family": "unary_bithack",
+                        "setup_cmds": list(spec.setup_cmds),
+                    }
+                else:
+                    fam = self.rng.choice(["multi_arg_dag", "cross_width", "modular_cut"])
+                    spec = sample_problem(fam, self.rng)
+                    prob = {
+                        "id": f"cur_{fam}_{self._counter:05d}",
+                        "family": fam,
+                        "setup_cmds": list(spec.setup_cmds),
+                    }
+                key = "\n".join(prob["setup_cmds"])
+                if key not in self.eval_exclude_keys:
+                    out.append(prob)
+                    break
+        return out
+
+    def update_frontier(self, problems: list[dict[str, Any]], groups: list[list[EpisodeRollout]]) -> None:
+        """Retain problems in the AZR learnability sweet spot (`0 < pass_rate < 1`)."""
+        for prob, group in zip(problems, groups):
+            solved = sum(1 for ep in group if ep.succeeded)
+            if 0 < solved < len(group):
+                if all(p["setup_cmds"] != prob["setup_cmds"] for p in self.frontier_buffer):
+                    self.frontier_buffer.append(prob)
+                    if len(self.frontier_buffer) > self.max_buffer:
+                        self.frontier_buffer.pop(0)
+
+
+def train_grpo(
+    model: TraceTTLM,
+    *,
+    num_steps: int = 30,
+    problems_per_step: int = 4,
+    group_size: int = 4,
+    lr: float = 3e-5,
+    kl_beta: float = 0.02,
+    clip_eps: float = 0.2,
+    ppo_epochs: int = 1,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    max_turns: int = 14,
+    max_cmd_tokens: int = 140,
+    rollback_mode: str = "sign_aware",
+    strip_wit: bool = False,
+    flat_cot: bool = False,
+    hard_prob: float = 0.70,
+    eval_exclude_jsonl: str | Path | None = None,
+    checkpoint_out: str | Path | None = None,
+    device: str | torch.device = "cuda",
+    seed: int = 42,
+    smt_timeout_ms: int = 3000,
+) -> dict[str, Any]:
+    """Run Stage-2 Sign-Aware (or Naive) GRPO self-play starting from `model`."""
+    device_obj = torch.device(device)
+    model.to(device_obj)
+
+    ref_model: TraceTTLM | None = None
+    if kl_beta > 0.0:
+        ref_model = copy.deepcopy(model).to(device_obj)
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=lr,
+        betas=(0.9, 0.95),
+        weight_decay=0.0,
+    )
+
+    exclude_keys: set[str] = set()
+    if eval_exclude_jsonl is not None and Path(eval_exclude_jsonl).exists():
+        with Path(eval_exclude_jsonl).open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    row = json.loads(line)
+                    exclude_keys.add("\n".join(row["setup_cmds"]))
+
+    curriculum = AZRCurriculum(
+        seed=seed,
+        hard_prob=hard_prob,
+        eval_exclude_keys=exclude_keys,
+    )
+
+    history: list[dict[str, Any]] = []
+    t0 = time.time()
+
+    for step in range(1, num_steps + 1):
+        step_t0 = time.time()
+        batch_probs = curriculum.sample_batch(problems_per_step)
+        groups = collect_batched_rollouts(
+            model,
+            batch_probs,
+            group_size=group_size,
+            device=device_obj,
+            max_turns=max_turns,
+            max_cmd_tokens=max_cmd_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            use_mask=True,
+            strip_wit=strip_wit,
+            flat_cot=flat_cot,
+            seed=seed + step * 1009,
+            smt_timeout_ms=smt_timeout_ms,
+        )
+        curriculum.update_frontier(batch_probs, groups)
+
+        upd = grpo_update_step(
+            model,
+            ref_model,
+            optimizer,
+            groups,
+            device=device_obj,
+            temperature=temperature,
+            clip_eps=clip_eps,
+            kl_beta=kl_beta,
+            rollback_mode=rollback_mode,
+            ppo_epochs=ppo_epochs,
+        )
+
+        flat_eps = [ep for g in groups for ep in g]
+        n_ep = max(1, len(flat_eps))
+        solve_rate = sum(1 for ep in flat_eps if ep.succeeded) / n_ep
+        mean_reward = sum(ep.reward for ep in flat_eps) / n_ep
+        back_eps = [ep for ep in flat_eps if ep.had_back]
+        back_rec = (
+            sum(1 for ep in back_eps if ep.recovered_after_back) / len(back_eps)
+            if back_eps
+            else 0.0
+        )
+        dup_bans = sum(ep.dup_ban_count for ep in flat_eps)
+        e_terms = sum(ep.e_term_count for ep in flat_eps)
+        vram_gb = (
+            torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
+        )
+
+        rec = {
+            "step": step,
+            "solve_rate": solve_rate,
+            "mean_reward": mean_reward,
+            "back_episodes": len(back_eps),
+            "back_recovery_rate": back_rec,
+            "dup_bans": dup_bans,
+            "e_terms": e_terms,
+            "frontier_size": len(curriculum.frontier_buffer),
+            "dt_s": round(time.time() - step_t0, 2),
+            "vram_gb": round(vram_gb, 2),
+            **upd,
+        }
+        history.append(rec)
+        print(
+            f"[GRPO {rollback_mode}] step {step:>3}/{num_steps} | solve {solve_rate*100:5.1f}% "
+            f"| R {mean_reward:+.3f} | back_rec {back_rec*100:5.1f}% ({len(back_eps)} eps) "
+            f"| dup_ban {dup_bans} | pg {upd['pg_loss']:+.4f} | kl {upd['kl']:.4f} "
+            f"| gnorm {upd['grad_norm']:.2f} | {rec['dt_s']:.1f}s | vram {vram_gb:.2f}GB",
+            flush=True,
+        )
+
+    if checkpoint_out is not None:
+        out_p = Path(checkpoint_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        raw_model = getattr(model, "_orig_mod", model)
+        torch.save(
+            {
+                "model_config": dataclasses.asdict(raw_model.config),
+                "model_state_dict": raw_model.state_dict(),
+                "grpo_step": num_steps,
+                "rollback_mode": rollback_mode,
+                "history": history,
+            },
+            out_p,
+        )
+
+    return {
+        "rollback_mode": rollback_mode,
+        "num_steps": num_steps,
+        "elapsed_s": round(time.time() - t0, 2),
+        "final_solve_rate": history[-1]["solve_rate"] if history else 0.0,
+        "mean_solve_rate": sum(h["solve_rate"] for h in history) / max(1, len(history)),
+        "total_dup_bans": sum(h["dup_bans"] for h in history),
+        "history": history,
+        "checkpoint": str(checkpoint_out) if checkpoint_out else None,
+    }
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Stage-2 Sign-Aware GRPO for TraceTT-LM")
+    p.add_argument("--sft-checkpoint", type=str, required=True, help="Starting Stage-1 SFT .pt checkpoint")
+    p.add_argument("--out", type=str, required=True, help="Output GRPO .pt checkpoint path")
+    p.add_argument("--eval-exclude", type=str, default=None, help="eval_problems.jsonl to exclude from curriculum")
+    p.add_argument("--steps", type=int, default=30)
+    p.add_argument("--problems-per-step", type=int, default=4)
+    p.add_argument("--group-size", type=int, default=4)
+    p.add_argument("--lr", type=float, default=3e-5)
+    p.add_argument("--kl-beta", type=float, default=0.02)
+    p.add_argument("--clip-eps", type=float, default=0.2)
+    p.add_argument("--ppo-epochs", type=int, default=1)
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--top-p", type=float, default=0.95)
+    p.add_argument("--max-turns", type=int, default=14)
+    p.add_argument("--max-cmd-tokens", type=int, default=140)
+    p.add_argument("--rollback-mode", type=str, default="sign_aware", choices=["sign_aware", "naive"])
+    p.add_argument("--strip-wit", action="store_true")
+    p.add_argument("--flat-cot", action="store_true")
+    p.add_argument("--hard-prob", type=float, default=0.70)
+    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out-json", type=str, default=None)
+    return p
+
+
+def main() -> None:
+    args = _build_arg_parser().parse_args()
+    model, _ = load_checkpoint(args.sft_checkpoint, device=args.device)
+    summary = train_grpo(
+        model,
+        num_steps=args.steps,
+        problems_per_step=args.problems_per_step,
+        group_size=args.group_size,
+        lr=args.lr,
+        kl_beta=args.kl_beta,
+        clip_eps=args.clip_eps,
+        ppo_epochs=args.ppo_epochs,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        max_turns=args.max_turns,
+        max_cmd_tokens=args.max_cmd_tokens,
+        rollback_mode=args.rollback_mode,
+        strip_wit=args.strip_wit,
+        flat_cot=args.flat_cot,
+        hard_prob=args.hard_prob,
+        eval_exclude_jsonl=args.eval_exclude,
+        checkpoint_out=args.out,
+        device=args.device,
+        seed=args.seed,
+    )
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_json).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
