@@ -289,19 +289,20 @@ enum TermCtx {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
     Empty,
-    Type,
-    BvWidthOnly,
-    BvLit { width_done: bool },
-    ZextSext { width_done: bool },
-    Extract { nats_done: u8 },
-    IntLit,
-    Binder { count: usize },
-    CodeCVar,
-    CodeCConst,
+    Type { done: bool },
+    BvWidthOnly { done: bool },
+    BvLit { count: u8 },
+    ZextSext { count: u8 },
+    Extract { count: u8 },
+    IntLit { done: bool },
+    Binder { expected: usize, bind_after: usize, count: usize },
+    FixedArgs { expected: usize, count: usize },
+    CodeCVar { done: bool },
+    CodeCConst { done: bool },
     CodeCLet { count: usize },
     CodeCOpHead,
-    CodeCOpZextSext { width_done: bool },
-    CodeCOpExtract { nats_done: u8 },
+    CodeCOpZextSext { count: u8 },
+    CodeCOpExtract { count: u8 },
     CodeCOpArgs { expected: usize, count: usize },
     CodeCApp { count: usize },
     App { count: usize },
@@ -337,11 +338,15 @@ fn mask_term_position(
         }
         if t == Token::RParen {
             if let Some(popped) = stack.pop() {
-                if matches!(popped, FrameKind::Binder { .. }) && local_depth > 0 {
-                    local_depth -= 1;
+                if let FrameKind::Binder { bind_after, count, .. } = popped {
+                    if count >= bind_after && local_depth > 0 {
+                        local_depth -= 1;
+                    }
                 }
-                if matches!(popped, FrameKind::CodeCLet { .. }) && code_let_depth > 0 {
-                    code_let_depth -= 1;
+                if let FrameKind::CodeCLet { count } = popped {
+                    if count >= 1 && code_let_depth > 0 {
+                        code_let_depth -= 1;
+                    }
                 }
                 advance_parent_frame(&mut stack, &mut local_depth, &mut code_let_depth);
             }
@@ -383,16 +388,30 @@ fn mask_term_position(
         // First token right after `(`
         if let Some(FrameKind::Empty) = stack.last() {
             let new_frame = match t {
-                Token::Type => FrameKind::Type,
-                Token::BV => FrameKind::BvWidthOnly,
-                Token::Bv => FrameKind::BvLit { width_done: false },
-                Token::Zext | Token::Sext => FrameKind::ZextSext { width_done: false },
-                Token::Extract => FrameKind::Extract { nats_done: 0 },
-                Token::IntLit => FrameKind::IntLit,
-                Token::Lam | Token::Pi | Token::Sig | Token::Ex => FrameKind::Binder { count: 0 },
-                Token::Let => FrameKind::Binder { count: 0 },
-                Token::CVar => FrameKind::CodeCVar,
-                Token::CConst => FrameKind::CodeCConst,
+                Token::Type => FrameKind::Type { done: false },
+                Token::BV => FrameKind::BvWidthOnly { done: false },
+                Token::Bv => FrameKind::BvLit { count: 0 },
+                Token::Zext | Token::Sext => FrameKind::ZextSext { count: 0 },
+                Token::Extract => FrameKind::Extract { count: 0 },
+                Token::IntLit => FrameKind::IntLit { done: false },
+                Token::Lam | Token::Pi | Token::Sig | Token::Ex => {
+                    FrameKind::Binder { expected: 2, bind_after: 1, count: 0 }
+                }
+                Token::Let => FrameKind::Binder { expected: 3, bind_after: 2, count: 0 },
+                Token::Fst | Token::Snd | Token::Inl | Token::Inr | Token::Dne
+                | Token::Not | Token::Bnot | Token::Cost | Token::Sym | Token::Succ
+                | Token::Ipos | Token::Ineg => FrameKind::FixedArgs { expected: 1, count: 0 },
+                Token::Arrow | Token::Pair | Token::Absurd | Token::And | Token::Or
+                | Token::Iff | Token::Code | Token::Lt | Token::Le | Token::SLt | Token::SLe
+                | Token::Eqb | Token::Concat | Token::Cong | Token::Trans => {
+                    FrameKind::FixedArgs { expected: 2, count: 0 }
+                }
+                Token::Ite | Token::Eq | Token::Subst => {
+                    FrameKind::FixedArgs { expected: 3, count: 0 }
+                }
+                Token::Eqv => FrameKind::FixedArgs { expected: 4, count: 0 },
+                Token::CVar => FrameKind::CodeCVar { done: false },
+                Token::CConst => FrameKind::CodeCConst { done: false },
                 Token::CLet => FrameKind::CodeCLet { count: 0 },
                 Token::COp => FrameKind::CodeCOpHead,
                 Token::CApp => FrameKind::CodeCApp { count: 0 },
@@ -404,8 +423,8 @@ fn mask_term_position(
         }
         if let Some(FrameKind::CodeCOpHead) = stack.last() {
             let new_frame = match t {
-                Token::Zext | Token::Sext => FrameKind::CodeCOpZextSext { width_done: false },
-                Token::Extract => FrameKind::CodeCOpExtract { nats_done: 0 },
+                Token::Zext | Token::Sext => FrameKind::CodeCOpZextSext { count: 0 },
+                Token::Extract => FrameKind::CodeCOpExtract { count: 0 },
                 _ => {
                     let ar = token_to_code_op(t).map_or(2, |op| op.arity());
                     FrameKind::CodeCOpArgs { expected: ar, count: 0 }
@@ -441,45 +460,65 @@ fn mask_term_position(
             mask[Token::Refl as usize] = false;
             mask[Token::Decide as usize] = false;
         }
-        Some(FrameKind::Type) => {
-            for u in 0..15 {
-                mask[Token::N0 as usize + u] = true;
+        Some(FrameKind::Type { done }) => {
+            if done {
+                mask[Token::RParen as usize] = true;
+            } else {
+                for u in 0..15 {
+                    mask[Token::N0 as usize + u] = true;
+                }
             }
         }
-        Some(FrameKind::BvWidthOnly) => {
-            allow_nonstd_bv_width_start(mask);
-        }
-        Some(FrameKind::BvLit { width_done: false })
-        | Some(FrameKind::ZextSext { width_done: false })
-        | Some(FrameKind::CodeCOpZextSext { width_done: false }) => {
-            allow_bv_width_start(mask);
-        }
-        Some(FrameKind::BvLit { width_done: true }) => {
-            allow_nat_lit_start(mask);
-            mask[Token::RParen as usize] = true;
-        }
-        Some(FrameKind::Extract { nats_done }) | Some(FrameKind::CodeCOpExtract { nats_done }) if nats_done < 2 => {
-            allow_nat_lit_start(mask);
-        }
-        Some(FrameKind::IntLit) => {
-            allow_nat_lit_start(mask);
-            mask[Token::RParen as usize] = true;
-        }
-        Some(FrameKind::CodeCVar) => {
-            for k in 0..=code_let_depth.min(15) {
-                mask[Token::N0 as usize + k] = true;
+        Some(FrameKind::BvWidthOnly { done }) => {
+            if done {
+                mask[Token::RParen as usize] = true;
+            } else {
+                allow_nonstd_bv_width_start(mask);
             }
-            if code_let_depth >= 16 {
-                mask[Token::LAngle as usize] = true;
-            }
-            mask[Token::RParen as usize] = true;
         }
-        Some(FrameKind::CodeCConst) => {
-            mask[Token::True as usize] = true;
-            mask[Token::False as usize] = true;
-            mask[Token::LParen as usize] = true;
-            allow_nat_lit_start(mask);
-            mask[Token::RParen as usize] = true;
+        Some(FrameKind::BvLit { count }) => match count {
+            0 => allow_bv_width_start(mask),
+            1 => allow_nat_lit_start(mask),
+            _ => { mask[Token::RParen as usize] = true; }
+        },
+        Some(FrameKind::ZextSext { count }) => match count {
+            0 => allow_bv_width_start(mask),
+            1 => allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask),
+            _ => { mask[Token::RParen as usize] = true; }
+        },
+        Some(FrameKind::Extract { count }) => match count {
+            0 | 1 => allow_nat_lit_start(mask),
+            2 => allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask),
+            _ => { mask[Token::RParen as usize] = true; }
+        },
+        Some(FrameKind::IntLit { done }) => {
+            if done {
+                mask[Token::RParen as usize] = true;
+            } else {
+                allow_nat_lit_start(mask);
+            }
+        }
+        Some(FrameKind::CodeCVar { done }) => {
+            if done {
+                mask[Token::RParen as usize] = true;
+            } else {
+                for k in 0..=code_let_depth.min(15) {
+                    mask[Token::N0 as usize + k] = true;
+                }
+                if code_let_depth >= 16 {
+                    mask[Token::LAngle as usize] = true;
+                }
+            }
+        }
+        Some(FrameKind::CodeCConst { done }) => {
+            if done {
+                mask[Token::RParen as usize] = true;
+            } else {
+                mask[Token::True as usize] = true;
+                mask[Token::False as usize] = true;
+                mask[Token::LParen as usize] = true;
+                allow_nat_lit_start(mask);
+            }
         }
         Some(FrameKind::CodeCOpHead) => {
             for tok in [
@@ -507,11 +546,16 @@ fn mask_term_position(
                 mask[Token::LParen as usize] = true;
             }
         }
-        Some(FrameKind::CodeCOpZextSext { width_done: true })
-        | Some(FrameKind::CodeCOpExtract { nats_done: 2 }) => {
-            mask[Token::LParen as usize] = true;
-            mask[Token::RParen as usize] = true;
-        }
+        Some(FrameKind::CodeCOpZextSext { count }) => match count {
+            0 => allow_bv_width_start(mask),
+            1 => { mask[Token::LParen as usize] = true; }
+            _ => { mask[Token::RParen as usize] = true; }
+        },
+        Some(FrameKind::CodeCOpExtract { count }) => match count {
+            0 | 1 => allow_nat_lit_start(mask),
+            2 => { mask[Token::LParen as usize] = true; }
+            _ => { mask[Token::RParen as usize] = true; }
+        },
         Some(FrameKind::CodeCApp { count }) => {
             if count == 0 {
                 allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask);
@@ -521,9 +565,19 @@ fn mask_term_position(
                 mask[Token::RParen as usize] = true;
             }
         }
-        Some(_) => {
+        Some(FrameKind::Binder { expected, count, .. })
+        | Some(FrameKind::FixedArgs { expected, count }) => {
+            if count >= expected {
+                mask[Token::RParen as usize] = true;
+            } else {
+                allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask);
+            }
+        }
+        Some(FrameKind::App { count }) => {
             allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask);
-            mask[Token::RParen as usize] = true;
+            if count >= 2 {
+                mask[Token::RParen as usize] = true;
+            }
         }
     }
 }
@@ -531,19 +585,23 @@ fn mask_term_position(
 fn advance_parent_frame(stack: &mut [FrameKind], local_depth: &mut usize, code_let_depth: &mut usize) {
     if let Some(top) = stack.last_mut() {
         match top {
-            FrameKind::BvLit { width_done }
-            | FrameKind::ZextSext { width_done }
-            | FrameKind::CodeCOpZextSext { width_done } => {
-                *width_done = true;
+            FrameKind::Type { done }
+            | FrameKind::BvWidthOnly { done }
+            | FrameKind::IntLit { done }
+            | FrameKind::CodeCVar { done }
+            | FrameKind::CodeCConst { done } => {
+                *done = true;
             }
-            FrameKind::Extract { nats_done } | FrameKind::CodeCOpExtract { nats_done } => {
-                if *nats_done < 3 {
-                    *nats_done += 1;
-                }
+            FrameKind::BvLit { count }
+            | FrameKind::ZextSext { count }
+            | FrameKind::CodeCOpZextSext { count }
+            | FrameKind::Extract { count }
+            | FrameKind::CodeCOpExtract { count } => {
+                *count = count.saturating_add(1);
             }
-            FrameKind::Binder { count } => {
+            FrameKind::Binder { bind_after, count, .. } => {
                 *count += 1;
-                if *count == 1 {
+                if *count == *bind_after {
                     *local_depth += 1;
                 }
             }
@@ -553,7 +611,8 @@ fn advance_parent_frame(stack: &mut [FrameKind], local_depth: &mut usize, code_l
                     *code_let_depth += 1;
                 }
             }
-            FrameKind::CodeCOpArgs { count, .. }
+            FrameKind::FixedArgs { count, .. }
+            | FrameKind::CodeCOpArgs { count, .. }
             | FrameKind::CodeCApp { count }
             | FrameKind::App { count } => {
                 *count += 1;

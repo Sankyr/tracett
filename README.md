@@ -22,8 +22,15 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the Python PyO3 & regression test suite (5 tests, ~0.6s)
-.venv/bin/pytest -v
+# 4. Run the full Python test suite on CPU (41 tests, ~6.5s)
+CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
+
+# 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
+.venv/bin/python -m tracett_lm.datagen --out-dir data/sft_v1 --n-train 20000 --n-val 1000 --n-eval 500 --seed 42
+.venv/bin/python -m tracett_lm.sft --data-dir data/sft_v1 --out checkpoints/sft_12l_256d.pt \
+  --arch 12l_256d --epochs 5 --batch-size 16 --grad-accum 2 --block-size 1024 --compile --device cuda
+.venv/bin/python -m tracett_lm.eval_bench --checkpoint checkpoints/sft_12l_256d.pt \
+  --eval-file data/sft_v1/eval_problems.jsonl --k 4 --temperature 0.6 --device cuda
 ```
 
 ### Directory Layout
@@ -58,10 +65,17 @@ TraceTT/
 │   └── tracett-py/
 │       └── src/lib.rs                  # PyO3 Python bindings (`import tracett_core`)
 ├── python/
-│   └── tracett_lm/                     # ~10M PyTorch/Triton LM, SFT, & GRPO (Milestones 3–4)
+│   └── tracett_lm/                     # ~10M PyTorch/Triton LM, SFT, & eval (Milestones 3–4)
+│       ├── model.py                    # TraceTTLM (MUDD, XSA, QK-Norm, RoPE, SwiGLU, KV-cache)
+│       ├── optim.py                    # FastMuon (Newton-Schulz) + AdamW split + WSD schedule
+│       ├── datagen.py                  # Procedural BV superopt traces + prefix-dedup SFT shards
+│       ├── sft.py                      # Packed masked Stage-1 SFT trainer (fp16/CUDA/compile)
+│       ├── eval_bench.py               # KV-cached logit-masked rollout solver & benchmark
+│       └── model_template.py           # Original WikiText-103 reference template
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Examples 6.1, 6.4, 6.5, 6.8)
-    └── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
+    ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
+    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, & eval (36 tests)
 ```
 
 ---
@@ -248,7 +262,7 @@ During neural decoding, `compute_logit_mask(machine, prefix_tokens) -> [bool; 25
 - Spare slots `252..255`, framing tokens, and kernel-reply tokens;
 - Illegal opcodes for the current phase (pre-`GOAL`, active `focus`, or all-holes-closed);
 - Malformed `<...>` hex literals (leading zeros, single-digit `<F>`, `-` outside `(int ...)`), non-canonical widths (`N8`), and `(Type >= N15)`;
-- Out-of-scope `$j`, `^k` (tracking `local_depth` across `lam`/`pi`/`let`/`sig`/`ex` without shifting on `->`), wrong `c_op` arities, out-of-range `(c_var k)`, already-live `@k` at binding sites, non-`?cur` holes at command targets, and non-monotonic `?h` inside `TRY`/`STEP`.
+- Out-of-scope `$j`, `^k` (tracking `local_depth` across `lam`/`pi`/`let`/`sig`/`ex` without shifting on `->`), exact fixed arities on core/stdlib forms (`sig`, `pair`, `bv`, `lam`, `pi`, `->`, `let`, `ite`, `Eq`, `Eqv`, `zext`/`sext`/`extract`, `c_op`, `c_var`, `c_const`), out-of-range `(c_var k)`, already-live `@k` at binding sites, non-`?cur` holes at command targets, and non-monotonic `?h` inside `TRY`/`STEP`.
 
 #### 12. [`crates/tracett-py/src/lib.rs`](crates/tracett-py/src/lib.rs) — PyO3 Python Bindings
 Wraps `SearchMachine` into a Python class `tracett_core.Session` (`step_str`, `step_tokens`, `snapshot_tokens`, `snapshot_text`, `logit_mask`, `succeeded`, `terminated`, `tracked_axiom_count`) plus `py_tokenize` and `py_detokenize`.
@@ -291,17 +305,54 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 
 ---
 
-## Milestone 3 — Track-A Synthetic Pretraining / Stage 1 SFT *(Planned / Next)*
+## Milestone 3 — Track-A Synthetic Pretraining / Stage 1 SFT *(Complete)*
 
-**Goal:** Train the **~9.7M-parameter** decoder transformer from scratch on synthetic bitvector superoptimization search traces (under `python/tracett_lm/`).
+**Goal:** Build the complete **~10M-parameter** transformer, optimizer, procedural Track-A BV search-trace generator, Stage-1 mutation-boundary prefix-deduplicated SFT pipeline, and logit-masked evaluation harness—and verify the entire pipeline end-to-end on the local **RTX 2070 SUPER (8 GB)**.
 
-- `model.py`: 12-layer Llama-style decoder (RoPE, RMSNorm, SwiGLU, `d_model = 256`, `n_heads = 8`, `d_ff = 704`, tied 256-token embeddings).
-- `datagen.py`: Procedural `BV` superoptimization problem + search-trace generator (branchless bit-hacks, multi-arg `sig` DAGs, cross-width `BV16`/`BV32` byte ops, local cuts via `c_app`, plus realistic mistakes → `O_FUZZ` → `WIT` → `BACK` → `BAN` → fix → `O_SMT` → `QED`).
-- `sft.py`: Stage-1 supervised fine-tuning with **mutation-boundary prefix-deduplicated loss masking** (`weight = 0` on kernel replies, framing tokens, already-trained surviving Zone-3 prefixes, and rolled-back mistakes).
+### What Was Built
+
+1. **[`python/tracett_lm/model.py`](python/tracett_lm/model.py) — ~10M `TraceTTLM` Decoder (Reorganized from `model_template.py`)**
+   - Adapts the tuned WikiText-103 architecture from [`model_template.py`](python/tracett_lm/model_template.py) for TraceTT's 256-token 1-byte vocabulary and 4K context:
+     - **`RMSNorm`** (fp32 variance for fp16 stability on Turing GPUs), **per-head QK-Norm**, **RoPE (`RotaryEmbedding`)**, **SwiGLU FFN**, and **tied 256-token embeddings** (`< 0.7%` of parameters).
+     - **MUDD Connections (`MUDDConnection`, Xiao et al., 2025)** (`use_mudd=True`, toggleable for ablations): multiway dynamic dense cross-layer connections producing decoupled Q/K/V/R streams across all prior layer states.
+     - **Exclusive Self-Attention (`use_xsa=True`, toggleable)**: per-head projection removing self-value leakage.
+     - **Document Packing (`build_doc_positions_and_mask(inputs, bos_id=1)`)**: resets `position_ids` at every TraceTT `<BOS>` (`1`) and applies a block-diagonal causal mask so packed SFT segments never leak attention across episodes.
+     - **Incremental KV-Cache (`use_cache=True`)**: supports prefill + single-token/multi-token cached decoding (works cleanly with both `use_mudd=True` and `use_mudd=False` since MUDD mixes per-token across layers).
+   - **Presets (`ModelConfig.preset(...)`):** `12l_256d` (**9,999,694 params**), `8l_320d` (**10,402,670 params**, wider-residual ablation), and `tiny_test` (`101,206` params for fast CPU unit tests).
+
+2. **[`python/tracett_lm/optim.py`](python/tracett_lm/optim.py) — `FastMuon` + `AdamW` Hybrid Optimizer**
+   - **`FastMuon`**: Newton-Schulz orthogonalized momentum optimizer (`adjust_lr_fn="match_rms_adamw"`) with eager fp32 execution on CPU (for fast unit tests) and lazily `torch.compile`d fp16/bf16 execution on CUDA.
+   - **`split_muon_and_adamw_params`**: routes 2D hidden weights to `FastMuon`, and embeddings, 1D norms, and `MUDDConnection` weights to `AdamW`.
+   - **`wsd_lr_scale`**: Warmup → Stable → Square-Root Decay LR schedule paired with Muon momentum ramp (`0.85 → 0.95`).
+
+3. **[`python/tracett_lm/datagen.py`](python/tracett_lm/datagen.py) — Procedural Track-A BV Superopt Traces & Prefix-Dedup SFT Shards**
+   - Generates canonical v11 problems across **4 families** over `BV8`/`BV16`/`BV32`/`BV64`:
+     1. **`unary_bithack`**: branchless ReLU/abs, power-of-2 strength reductions (`mul→shl`, `div→lshr`, `mod→band`), masks, De Morgan & XOR identities.
+     2. **`multi_arg_dag`**: 2-arg and 3-arg `sig` DAGs with 1- and 2-level `c_let` sharing and algebraic factoring.
+     3. **`cross_width`**: byte/half-word/word swaps and `extract`/`concat`/`zext`/`sext` compositions.
+     4. **`modular_cut`**: local cuts (`STEP @0 : ... := ?1`) and modular `c_app` sub-circuit synthesis.
+   - **Realistic search + backtracking traces (`mistake_prob=0.55`)**: injects 1–2 kernel-verified `O_FUZZ` `FAIL E_TEST` mistakes before the fix (root `BACK @0`, cut-abort `BACK ?1`, and child `BACK` preserving earlier Zone-3 `STEP`s), plus clean solves and occasional `EVAL` checks.
+   - **Exact Stage-1 Mutation-Boundary Prefix-Deduplicated Masking (`extract_sft_segments`)**: replays every command through `tracett_core.Session` asserting **100% `logit_mask` validity** and `succeeded == True`, splits contiguous 3-zone segments strictly at `BACK` / mid-branch `LEARN` mutations, and writes exact per-token loss weights (`0.0` on framing, Zone-1 setup, kernel replies, rolled-back attempts, and surviving pre-mutation Zone-3 commands already trained in an earlier segment; `1.0` strictly on newly-seen surviving commands, `O_FUZZ`/`EVAL`, recovery `BACK`s, and `<EOS>`).
+   - Writes strictly disjoint `train.pt`, `val.pt`, and held-out `eval_problems.jsonl`.
+
+4. **[`python/tracett_lm/sft.py`](python/tracett_lm/sft.py) & [`python/tracett_lm/eval_bench.py`](python/tracett_lm/eval_bench.py) — Stage-1 SFT Trainer & Rollout Evaluator**
+   - **`PackedSegmentDataset`**: Worst-Fit Decreasing bin-packing of `<BOS>`-prefixed segments into `block_size + 1` blocks (~93.4% packing efficiency) with `<PAD>=0` / `weight=0.0` padding.
+   - **`masked_cross_entropy` & `train_sft`**: trains strictly on `weight > 0` tokens with `FastMuon` + `AdamW`, fp16 `GradScaler` on CUDA, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, optional `--compile`, and best-validation checkpoint saving.
+   - **`solve_problem` & `evaluate_benchmark`**: runs interactive KV-cached `tracett_core.Session` rollouts with `session.logit_mask(...)` constrained decoding, reporting `pass@1`, `pass@k`, `e_term_rate`, `back_count`, `back_recovery_rate`, `avg_turns_solved`, and per-family breakdowns.
+
+5. **Logit-Mask Hardening Caught by Live Rollouts ([`crates/tracett-core/src/mask.rs`](crates/tracett-core/src/mask.rs))**
+   - Running the 100-step GPU smoke checkpoint on held-out `eval_0001` revealed that `mask.rs` had been allowing `)` prematurely inside fixed-arity forms like `(sig A B)`, `(pair a b)`, and `(bv w val)`. Tightened `mask.rs` to enforce exact arities on all core/stdlib fixed-arity forms and rebuilt `tracett_core`.
+
+### Verification & GPU Smoke Results
+- **Unit & Integration Tests:** **20/20 Rust tests** (0.30s) + **41/41 Python tests** across `tests/lm/`, `tests/worked_examples/`, and `tests/diff_fuzz/` (6.56s CPU-only).
+- **Sequential RTX 2070 SUPER GPU Smoke Run (`12l_256d`, 9,999,694 params, `--compile`, 100 steps on 600 train / 80 val problems):**
+  - Peak VRAM: **1.67 GB / 8 GB** (headroom for `block_size=1024–2048` and larger batches).
+  - Masked validation loss dropped to **0.1934** (`val_ppl = 1.21`), with smooth `grad_norm = 0.70–0.85`.
+  - On held-out `eval_0000`, even the 100-step smoke checkpoint proposed a branchless `BV8` ReLU circuit, ran `TRY`, triggered `FAIL E_CONF WIT [ ^0 := (bv BV8 <88>) ; ]`, and emitted **`BACK @0`** placing the diagnostic `BAN` into `<Z2>`.
 
 ---
 
-## Milestone 4 — Stage-2 Sign-Aware GRPO & Scientific Ablations *(Planned)*
+## Milestone 4 — Stage-2 Sign-Aware GRPO & Scientific Ablations *(Planned / Next)*
 
 **Goal:** Validate verifiable self-play RL on held-out and harder cost-bounded `BV` synthesis tasks.
 
@@ -334,3 +385,8 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 | **Logit Masking** | Setting neural-network probabilities of grammar/scope-illegal next tokens to zero before sampling. | [`mask.rs`](crates/tracett-core/src/mask.rs) |
 | **Differential Fuzzing** | Generating thousands of random formulas and asserting two independent evaluators (Rust `EVAL`/brute-force vs. Z3 `O_SMT`) always agree. | [`bin/diff_fuzz.rs`](crates/tracett-core/src/bin/diff_fuzz.rs) |
 | **`rlimit` (Resource Limit)** | Deterministic Z3 tick budget (`(set-option :rlimit 1000000)`) that cleanly aborts hard quantified queries with `E_FUEL` so workers never hang. | [`smt.rs`](crates/tracett-core/src/smt.rs) |
+| **MUDD Connection** | Multiway Dynamic Dense cross-layer residual connection producing token-dependent Q/K/V/R streams from all prior layer states. | [`model.py`](python/tracett_lm/model.py) |
+| **XSA** | *Exclusive Self-Attention*: subtracts the current token's normalized value projection from attention output to reduce self-copying. | [`model.py`](python/tracett_lm/model.py) |
+| **FastMuon** | Momentum optimizer that orthogonalizes 2D weight updates via 5 Newton-Schulz iterations (paired with `AdamW` for embeddings/1D norms). | [`optim.py`](python/tracett_lm/optim.py) |
+| **Prefix-Dedup Loss Masking** | Zeroing SFT loss on kernel replies, framing tokens, rolled-back attempts, and surviving Zone-3 commands already trained in earlier segments. | [`datagen.py`](python/tracett_lm/datagen.py), [`sft.py`](python/tracett_lm/sft.py) |
+| **KV-Cache** | Caching past attention keys/values during autoregressive decoding so each generated byte only computes the new position. | [`model.py`](python/tracett_lm/model.py), [`eval_bench.py`](python/tracett_lm/eval_bench.py) |
