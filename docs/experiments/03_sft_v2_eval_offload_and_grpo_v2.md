@@ -1,4 +1,4 @@
-# Experiment 02 — Fresh Stage-1 `sft_v2` (`EVAL` Constant-Folding Offload + `O_SMT` `E_CONF` Recovery) & Stage-2 Sign-Aware GRPO (`v2`)
+# Experiment 03 — Fresh Stage-1 `sft_v2` (`EVAL` Constant-Folding Offload + `O_SMT` `E_CONF` Recovery) & Stage-2 Sign-Aware GRPO (`v2`)
 
 - **Date:** 2026-12-27
 - **Hardware:** NVIDIA GeForce RTX 2070 SUPER (8 GB VRAM, WSL2 Ubuntu 26.04, PyTorch `2.16.0+cu132`, Triton `3.9.0`)

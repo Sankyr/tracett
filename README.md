@@ -50,6 +50,7 @@ TraceTT/
 ├── pyproject.toml                      # Python package + maturin Rust extension config
 ├── docs/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
+│   ├── experiments/                    # Experiment & ablation reports (01–03)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── crates/
 │   ├── tracett-core/                   # Pure-Rust v1.0-alpha Track-A kernel
@@ -381,52 +382,16 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 2. **[`python/tracett_lm/ablations.py`](python/tracett_lm/ablations.py) — Unified 4-Ablation Evaluation Harness**
    - Implements `evaluate_policy_batched`, `run_ablation_3zone_vs_flat` (Ablation a), `run_ablation_wit` (`strip_wit_from_tokens`, Ablation b), `run_ablation_arch` (`12l_256d` vs. `8l_320d`, Ablation c), and `run_ablation_grpo_sign_vs_naive` (Ablation d).
 
-3. **[`tests/lm/test_grpo_and_ablations.py`](tests/lm/test_grpo_and_ablations.py) — Milestone 4 CPU Unit Tests (`9` tests; `50/50` repo total)**
+3. **[`tests/lm/test_grpo_and_ablations.py`](tests/lm/test_grpo_and_ablations.py) — Milestone 4 CPU Unit Tests (`9` tests; `52/52` repo total)**
    - Verifies the full 6-role × 3-sign credit-assignment truth table, `WIT` stripping, `_EpisodeTracker` `RECOVERY_BACK` vs. `UNFORCED_BACK` relabeling on live `tracett_core.Session` traces, reward monotonicity, **exact on-policy log-prob parity (`max_diff < 1e-4`)** between left-padded KV-cached rollouts and full forward passes, AZR exclusion/frontier replay, and end-to-end CPU smoke runs of `train_grpo` and `ablations.py`.
 
-### Empirical Results on RTX 2070 SUPER (8 GB)
+### Experiment Reports (RTX 2070 SUPER)
 
-#### Ablation (d) — Sign-Aware vs. Naive Rollback GRPO (40 steps / 640 live episodes from Stage-1 SFT, identical seed `42`, `~0.80 GB` VRAM)
+Detailed tables, training curves, and repro commands live under [`docs/experiments/`](docs/experiments/):
 
-| Policy | Greedy 100 `pass@1` | Greedy 100 `E_TERM` | Greedy 100 `BACK` eps | `unary40 (k=4)` `pass@1` / `pass@4` | `unary40` `BACK` eps | `unary40` `dup_ban` |
-|---|---:|---:|---:|---:|---:|---:|
-| **Stage-1 SFT (`12l_256d`)** | **89.0%** | **0.00%** | 8 | 56.9% / **72.5%** | 49 | 34 |
-| **Stage-2 Sign-Aware GRPO** | **89.0%** | 0.15% | **7** (preserved) | 55.0% / 62.5% | **34** (preserved) | **21** (-38%) |
-| **Stage-2 Naive Rollback GRPO** | 88.0% | 0.61% (4× worse) | **0** (**collapsed**) | 57.5% / 67.5% | **12** (4× collapse) | 0 |
-
-- **Direct empirical confirmation of Spec Section 7:** Naive Rollback GRPO punishes `RECOVERY_BACK` turns whenever a rollout fails, collapsing `BACK` usage completely on greedy 100 (`8 -> 0`) and 4× on `unary40 (k=4)` (`49 -> 12`), while dropping `unary_bithack` greedy `pass@1` (`57.7% -> 53.8%`) and quadrupling `E_TERM` (`0.15% -> 0.61%`). Sign-Aware GRPO preserves `BACK` (`7` on greedy 100, `34` on `unary40`), cuts duplicate `BAN` loops by 38% (`34 -> 21`), shortens solved `modular_cut` proofs (`6.67 -> 6.30` turns), and keeps `100%` on `cross_width`, `modular_cut`, and `multi_arg_dag`.
-- **Diagnostic insight for scaling:** Because Stage-1 SFT begins at `2.0%` post-`BACK` recovery on multi-byte hex folding, 40 RL steps surfaced too few recovered episodes to teach multi-byte hex arithmetic from scratch while tightening sampling entropy (`pass@4`: `72.5% -> 62.5%`). Adding `EVAL`-assisted hex-folding SFT demonstrations + entropy preservation is a clean lever for larger RL runs.
-
-#### Ablations (a) & (b) — 3-Zone vs. Flat CoT & `WIT` Enabled vs. Stripped (`grpo_sign_aware`, 40 held-out `unary_bithack`, `k=4`, `T=0.6`)
-
-| Mode | `pass@1` | `pass@4` | `E_TERM` rate | `BACK` eps | Avg peak prompt tokens |
-|---|---:|---:|---:|---:|---:|
-| **3-Zone + `WIT` (default)** | 55.0% | 62.5% | **1.51%** | **34** | 311.7 |
-| **Flat CoT (no `BACK`, chronological)** | 55.0% | 62.5% | **3.24%** (2.1× worse) | 0 | 313.3 |
-| **`WIT` stripped (`WIT [...]` removed)** | 55.0% | 62.5% | 1.79% | **14** (2.4× drop) | 254.8 |
-
-- Disabling Zone-3 truncation (**Flat CoT**) more than doubled `E_TERM` syntax errors (`1.51% -> 3.24%`) on post-failure continuations; stripping **`WIT [...]`** reduced `BACK` triggering by 2.4× (`34 -> 14`), confirming the policy conditions rollback decisions directly on the counterexample witness span.
-
-#### Ablation (c) — Architecture Depth vs. Width (`12l_256d` vs. `8l_320d`, matched 300 SFT steps on `data/sft_v1`, `--compile`)
-
-| Preset | Params | Best `val_loss` / `val_ppl` | Greedy 100 `pass@1` | `E_TERM` | `cross_width` | `modular_cut` | `multi_arg_dag` | `unary_bithack` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`12l_256d` (deeper)** | **9,999,694** | **0.0404** / **1.04** | **77.0%** | **0.00%** | **100.0%** | **77.8%** | 96.2% | 38.5% |
-| **`8l_320d` (wider)** | 10,402,670 | 0.0406 / 1.04 | 73.0% | 0.11% | 90.5% | 70.4% | 96.2% | 38.5% |
-
-- **With 403K fewer parameters** and virtually identical token-level `val_loss`, the deeper **`12l_256d`** architecture outperformed the wider `8l_320d` by **+4.0% end-to-end `pass@1`** (`+9.5%` on `cross_width`, `+7.4%` on `modular_cut`) with `0.00%` `E_TERM`, validating the depth-over-width hypothesis for symbolic reasoning.
-
-#### Experiment 02 — Fresh `sft_v2` (`EVAL` Constant-Folding Offload + `O_SMT` `E_CONF` Recovery) & Entropy-Regularized `grpo_v2`
-See [`docs/experiments/02_sft_v2_eval_offload_and_grpo_v2.md`](docs/experiments/02_sft_v2_eval_offload_and_grpo_v2.md) for the full writeup.
-
-| Checkpoint | Frozen `v1` Greedy 100 `pass@1` | Frozen `v1` `unary_bithack` `pass@1` | Frozen `v1` `unary40 (k=4)` `pass@1` / `pass@4` | `unary40` `dup_ban` | OOD 60 Greedy `E_TERM` | OOD 60 (`k=4`) `dup_ban` |
-|---|---:|---:|---:|---:|---:|---:|
-| **Stage-1 `sft_v1`** | 89.0% | 57.7% | 56.9% / 72.5% | 34 | — | — |
-| **Stage-1 `sft_v2` (`EVAL` offload)** | **98.0%** | **92.3%** (+34.6%) | 95.6% / **97.5%** | 14 | 4.65% | 333 |
-| **Stage-2 `grpo_v2_sign_aware`** | **98.0%** | **92.3%** | **96.2%** / **97.5%** | **6 (-57%)** | **2.23% (-52%)** | **197 (-41%)** |
-
-- Offloading multi-byte hex folding to `EVAL` cut Stage-1 masked validation loss by 23% (`0.0252 -> 0.0194`, `val_ppl = 1.02`) and jumped frozen held-out greedy `pass@1` from **89.0% → 98.0%** (`0.00%` `E_TERM`, `100%` on 3 families, `92.3%` on `unary_bithack`).
-- Adding `--entropy-coef 0.005` in `grpo_v2_sign_aware` prevented `pass@4` entropy collapse (`97.5%` held, `pass@1` improved to `96.2%`), cut duplicate `BAN` loops by **57%** on ID and **41%** on OOD, and cut OOD `E_TERM` errors in half (`4.65% -> 2.23%`) while preserving `BACK` (`184 -> 188` eps).
+- **[Experiment 01 — Stage-1 SFT (`sft_v1`, `12l_256d`)](docs/experiments/01_stage1_sft_12l_256d.md):** `89.0%` greedy `pass@1` (`100%` on 3 families, `57.7%` on `unary_bithack`), `0.00%` `E_TERM`, failure analysis identifying mental hex arithmetic as the sole bottleneck.
+- **[Experiment 02 — Milestone 4 Core Scientific Ablations](docs/experiments/02_milestone4_core_ablations.md):** Full results for all 4 ablations — (d) Sign-Aware vs. Naive Rollback GRPO (confirming `BACK` collapse `8 -> 0` under naive GRPO), (a) 3-Zone vs. Flat CoT (`2.1×` fewer `E_TERM` errors), (b) `WIT` enabled vs. stripped (`2.4×` drop in `BACK` triggering without `WIT`), and (c) `12l_256d` vs. `8l_320d` (`+4.0%` `pass@1` with 403K fewer params).
+- **[Experiment 03 — Fresh `sft_v2` (`EVAL` Constant-Folding Offload) & Entropy-Regularized `grpo_v2`](docs/experiments/03_sft_v2_eval_offload_and_grpo_v2.md):** Jumps frozen held-out greedy `pass@1` from `89.0%` → **`98.0%`** (`92.3%` on `unary_bithack`, `97.5%` `pass@4`, `0.00%` `E_TERM`), and `grpo_v2_sign_aware` cuts duplicate `BAN` loops by `57%` (ID) / `41%` (OOD) and halves OOD `E_TERM` (`4.65% -> 2.23%`) with zero entropy collapse.
 
 ---
 
