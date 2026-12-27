@@ -415,3 +415,52 @@ def test_cli_entrypoint(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert (tmp_path / "val.pt").is_file()
     assert (tmp_path / "eval_problems.jsonl").is_file()
 
+
+def test_fold_eval_and_smt_e_conf_recovery_traces() -> None:
+    """Verify EVAL constant-folding and O_SMT FAIL E_CONF -> BACK @0 -> recovery traces."""
+    rng = random.Random(99)
+    saw_fold_eval = False
+    saw_smt_e_conf_back = False
+    for _ in range(40):
+        spec = sample_problem("unary_bithack", rng)
+        cmds = build_trace(spec, rng, with_mistake=True, smt_mistake_prob=1.0, use_fold_eval=True)
+        segs = extract_sft_segments(cmds, rolled_back_weight=0.0)
+        if spec.fold_eval_cmds:
+            assert any(c in cmds for c in spec.fold_eval_cmds)
+            saw_fold_eval = True
+        if len(segs) >= 2 and "CALL ?1 := O_SMT" in cmds and "BACK @0" in cmds:
+            saw_smt_e_conf_back = True
+            # Verify Segment 2 has BAN ... FAIL E_CONF in Zone 2!
+            decoded = tracett_core.py_detokenize(segs[1][0])
+            assert "BAN @0" in decoded and "E_CONF" in decoded
+    assert saw_fold_eval
+    assert saw_smt_e_conf_back
+
+
+def test_exclude_eval_and_ood_eval_generation(tmp_path: Path) -> None:
+    """Verify --exclude-eval prevents leakage and OOD eval JSONL generates & verifies cleanly."""
+    v1_dir = tmp_path / "v1"
+    v2_dir = tmp_path / "v2"
+    generate_dataset(out_dir=v1_dir, n_train=8, n_val=4, n_eval=8, seed=11)
+    v1_eval_path = v1_dir / "eval_problems.jsonl"
+
+    summary = generate_dataset(
+        out_dir=v2_dir,
+        n_train=12,
+        n_val=4,
+        n_eval=4,
+        seed=11,
+        exclude_eval_paths=[v1_eval_path],
+        n_ood_eval=12,
+    )
+    assert summary["excluded_eval_count"] == 8
+    assert summary["ood_eval"]["num_problems"] == 12
+    ood_path = v2_dir / "ood_eval_problems.jsonl"
+    assert ood_path.is_file()
+    ood_rows = [json.loads(l) for l in ood_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(ood_rows) == 12
+    for row in ood_rows:
+        segs = extract_sft_segments(row["setup_cmds"] + row["gold_cmds"])
+        assert len(segs) == 1
+
+

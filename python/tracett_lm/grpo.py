@@ -42,6 +42,7 @@ from tracett_lm.datagen import (
     BV_WIDTHS,
     fmt_bv,
     fmt_bv_type,
+    sample_ood_problem,
     sample_problem,
 )
 from tracett_lm.model import ModelConfig, TraceTTLM
@@ -778,8 +779,9 @@ def compute_turn_policy_logprobs(
     temperature: float,
     amp_dtype: torch.dtype,
     use_amp: bool,
-) -> torch.Tensor:
-    """Compute exact on-policy per-token log-probabilities for `turn.cmd_tokens`."""
+    return_entropy: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact on-policy per-token log-probabilities (and optional entropy) for `turn.cmd_tokens`."""
     seq = turn.prompt_tokens + turn.cmd_tokens
     max_seq_len = int(getattr(model, "_orig_mod", model).config.max_seq_len)
     cmd_len = len(turn.cmd_tokens)
@@ -804,6 +806,11 @@ def compute_turn_policy_logprobs(
         masked_logits = masked_logits / float(temperature)
     log_probs = F.log_softmax(masked_logits, dim=-1)
     selected = log_probs.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)
+    if return_entropy:
+        probs = log_probs.exp()
+        safe_lp = torch.where(probs > 0.0, log_probs, torch.zeros_like(log_probs))
+        entropy = -(probs * safe_lp).sum(dim=-1)
+        return selected, entropy
     return selected
 
 
@@ -817,6 +824,7 @@ def grpo_update_step(
     temperature: float = 0.7,
     clip_eps: float = 0.2,
     kl_beta: float = 0.02,
+    entropy_coef: float = 0.0,
     rollback_mode: str = "sign_aware",
     grad_clip: float = 1.0,
     ppo_epochs: int = 1,
@@ -838,7 +846,7 @@ def grpo_update_step(
                     weighted_items.append((turn, ep.advantage, w))
 
     if not weighted_items:
-        return {"pg_loss": 0.0, "kl": 0.0, "grad_norm": 0.0, "active_turns": 0, "active_tokens": 0}
+        return {"pg_loss": 0.0, "kl": 0.0, "entropy": 0.0, "grad_norm": 0.0, "active_turns": 0, "active_tokens": 0}
 
     # Precompute frozen reference log-probs once if kl_beta > 0
     ref_lps_list: list[torch.Tensor | None] = []
@@ -854,6 +862,7 @@ def grpo_update_step(
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
+                assert isinstance(rlp, torch.Tensor)
                 ref_lps_list.append(rlp.detach())
     else:
         ref_lps_list = [None] * len(weighted_items)
@@ -861,6 +870,7 @@ def grpo_update_step(
     total_tokens = sum(len(t.cmd_tokens) for t, _, _ in weighted_items)
     total_pg_loss = 0.0
     total_kl = 0.0
+    total_ent = 0.0
     last_grad_norm = 0.0
 
     model.train()
@@ -868,16 +878,33 @@ def grpo_update_step(
         optimizer.zero_grad(set_to_none=True)
         epoch_pg = 0.0
         epoch_kl = 0.0
+        epoch_ent = 0.0
 
         for (turn, adv, w), ref_lp in zip(weighted_items, ref_lps_list):
-            new_lp = compute_turn_policy_logprobs(
-                model,
-                turn,
-                device=device,
-                temperature=temperature,
-                amp_dtype=amp_dtype,
-                use_amp=use_amp,
-            )
+            if entropy_coef > 0.0:
+                out_lp_ent = compute_turn_policy_logprobs(
+                    model,
+                    turn,
+                    device=device,
+                    temperature=temperature,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    return_entropy=True,
+                )
+                assert isinstance(out_lp_ent, tuple)
+                new_lp, ent_vec = out_lp_ent
+            else:
+                new_lp_only = compute_turn_policy_logprobs(
+                    model,
+                    turn,
+                    device=device,
+                    temperature=temperature,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                )
+                assert isinstance(new_lp_only, torch.Tensor)
+                new_lp = new_lp_only
+                ent_vec = None
             old_lp = torch.tensor(turn.old_logprobs[: len(turn.cmd_tokens)], dtype=torch.float32, device=device)
 
             # Clamp log-ratio for fp16/numerical safety
@@ -887,18 +914,21 @@ def grpo_update_step(
             surr1 = ratio * adv_t
             surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_t
             pg_vec = -torch.minimum(surr1, surr2) * float(w)
+            loss_vec = pg_vec
 
             if ref_lp is not None and kl_beta > 0.0:
                 # Non-negative Schulman k3 KL estimator: exp(ref - new) - (ref - new) - 1
                 delta = (ref_lp - new_lp).clamp(-10.0, 10.0)
                 kl_vec = (delta.exp() - delta - 1.0) * float(w)
-                loss_sum = (pg_vec + kl_beta * kl_vec).sum()
+                loss_vec = loss_vec + kl_beta * kl_vec
                 epoch_kl += float(kl_vec.sum().item())
-            else:
-                loss_sum = pg_vec.sum()
+
+            if ent_vec is not None and entropy_coef > 0.0:
+                loss_vec = loss_vec - entropy_coef * ent_vec * float(w)
+                epoch_ent += float((ent_vec * float(w)).sum().item())
 
             epoch_pg += float(pg_vec.sum().item())
-            scaled = loss_sum / float(max(1, total_tokens))
+            scaled = loss_vec.sum() / float(max(1, total_tokens))
             scaled.backward()
 
         grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -909,10 +939,12 @@ def grpo_update_step(
 
         total_pg_loss = epoch_pg / float(max(1, total_tokens))
         total_kl = epoch_kl / float(max(1, total_tokens))
+        total_ent = epoch_ent / float(max(1, total_tokens))
 
     return {
         "pg_loss": total_pg_loss,
         "kl": total_kl,
+        "entropy": total_ent,
         "grad_norm": last_grad_norm,
         "active_turns": len(weighted_items),
         "active_tokens": total_tokens,
@@ -989,12 +1021,14 @@ class AZRCurriculum:
         *,
         seed: int = 42,
         hard_prob: float = 0.65,
+        ood_prob: float = 0.0,
         replay_prob: float = 0.25,
         max_buffer: int = 256,
         eval_exclude_keys: set[str] | None = None,
     ) -> None:
         self.rng = random.Random(seed)
         self.hard_prob = hard_prob
+        self.ood_prob = ood_prob
         self.replay_prob = replay_prob
         self.max_buffer = max_buffer
         self.eval_exclude_keys = eval_exclude_keys or set()
@@ -1010,9 +1044,16 @@ class AZRCurriculum:
             for _attempt in range(32):
                 self._counter += 1
                 u = self.rng.random()
-                if u < self.hard_prob * 0.5:
+                if u < self.ood_prob:
+                    spec = sample_ood_problem(self.rng)
+                    prob = {
+                        "id": f"cur_{spec.family}_{self._counter:05d}",
+                        "family": spec.family,
+                        "setup_cmds": list(spec.setup_cmds),
+                    }
+                elif u < self.ood_prob + self.hard_prob * 0.5:
                     prob = _propose_hard_hex_problem(self.rng, self._counter)
-                elif u < self.hard_prob:
+                elif u < self.ood_prob + self.hard_prob:
                     spec = sample_problem("unary_bithack", self.rng)
                     prob = {
                         "id": f"cur_unary_bithack_{self._counter:05d}",
@@ -1052,6 +1093,7 @@ def train_grpo(
     group_size: int = 4,
     lr: float = 3e-5,
     kl_beta: float = 0.02,
+    entropy_coef: float = 0.0,
     clip_eps: float = 0.2,
     ppo_epochs: int = 1,
     temperature: float = 0.7,
@@ -1062,7 +1104,8 @@ def train_grpo(
     strip_wit: bool = False,
     flat_cot: bool = False,
     hard_prob: float = 0.70,
-    eval_exclude_jsonl: str | Path | None = None,
+    ood_prob: float = 0.0,
+    eval_exclude_jsonl: str | Path | list[str | Path] | None = None,
     checkpoint_out: str | Path | None = None,
     device: str | torch.device = "cuda",
     seed: int = 42,
@@ -1087,17 +1130,25 @@ def train_grpo(
     )
 
     exclude_keys: set[str] = set()
-    if eval_exclude_jsonl is not None and Path(eval_exclude_jsonl).exists():
-        with Path(eval_exclude_jsonl).open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    row = json.loads(line)
-                    exclude_keys.add("\n".join(row["setup_cmds"]))
+    excl_paths = (
+        [eval_exclude_jsonl]
+        if isinstance(eval_exclude_jsonl, (str, Path))
+        else list(eval_exclude_jsonl or [])
+    )
+    for ep_path in excl_paths:
+        p_obj = Path(ep_path)
+        if p_obj.exists():
+            with p_obj.open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        row = json.loads(line)
+                        exclude_keys.add("\n".join(row["setup_cmds"]))
 
     curriculum = AZRCurriculum(
         seed=seed,
         hard_prob=hard_prob,
+        ood_prob=ood_prob,
         eval_exclude_keys=exclude_keys,
     )
 
@@ -1133,6 +1184,7 @@ def train_grpo(
             temperature=temperature,
             clip_eps=clip_eps,
             kl_beta=kl_beta,
+            entropy_coef=entropy_coef,
             rollback_mode=rollback_mode,
             ppo_epochs=ppo_epochs,
         )
@@ -1206,12 +1258,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Stage-2 Sign-Aware GRPO for TraceTT-LM")
     p.add_argument("--sft-checkpoint", type=str, required=True, help="Starting Stage-1 SFT .pt checkpoint")
     p.add_argument("--out", type=str, required=True, help="Output GRPO .pt checkpoint path")
-    p.add_argument("--eval-exclude", type=str, default=None, help="eval_problems.jsonl to exclude from curriculum")
+    p.add_argument("--eval-exclude", action="append", default=[], help="eval JSONL path(s) to exclude from curriculum")
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--problems-per-step", type=int, default=4)
     p.add_argument("--group-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--kl-beta", type=float, default=0.02)
+    p.add_argument("--entropy-coef", type=float, default=0.0)
     p.add_argument("--clip-eps", type=float, default=0.2)
     p.add_argument("--ppo-epochs", type=int, default=1)
     p.add_argument("--temperature", type=float, default=0.7)
@@ -1222,6 +1275,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
     p.add_argument("--hard-prob", type=float, default=0.70)
+    p.add_argument("--ood-prob", type=float, default=0.0)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out-json", type=str, default=None)
@@ -1238,6 +1292,7 @@ def main() -> None:
         group_size=args.group_size,
         lr=args.lr,
         kl_beta=args.kl_beta,
+        entropy_coef=args.entropy_coef,
         clip_eps=args.clip_eps,
         ppo_epochs=args.ppo_epochs,
         temperature=args.temperature,
@@ -1248,7 +1303,8 @@ def main() -> None:
         strip_wit=args.strip_wit,
         flat_cot=args.flat_cot,
         hard_prob=args.hard_prob,
-        eval_exclude_jsonl=args.eval_exclude,
+        ood_prob=args.ood_prob,
+        eval_exclude_jsonl=args.eval_exclude or None,
         checkpoint_out=args.out,
         device=args.device,
         seed=args.seed,

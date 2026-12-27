@@ -202,6 +202,8 @@ class ProblemSpec:
     cut_outer_slot_good: str | None = None
     cut_outer_slot_mistakes: list[str] = field(default_factory=list)
     false_cut_prop: str | None = None
+    # Optional deterministic EVAL constant-folding commands (offloads hex arithmetic to kernel)
+    fold_eval_cmds: list[str] = field(default_factory=list)
 
     @property
     def setup_cmds(self) -> list[str]:
@@ -259,6 +261,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         "turn_off_lsb",
         "masked_xor_fold",
     ])
+    fold_eval_cmds: list[str] = []
 
     if kind == "relu":
         spec = f"(ite (sltb ^0 {fmt_bv(w, 0)}) {fmt_bv(w, 0)} ^0)"
@@ -384,6 +387,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         folded = (c1 + c2) & mask
         spec = f"(add (add (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
         gold = f"(c_op add (c_op shl (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (add {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
         mistakes = [
             f"(c_op add (c_op shl (c_var N0) {c_const_bv(w, _mutate_shift(w, k))}) {c_const_bv(w, folded)})",
             f"(c_op add (c_op shl (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, _mutate_const(rng, w, folded))})",
@@ -397,6 +401,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         ktot = k1 + k2
         spec = f"(div (div ^0 {fmt_bv(w, 1 << k1)}) {fmt_bv(w, 1 << k2)})"
         gold = f"(c_op lshr (c_var N0) {c_const_bv(w, ktot)})"
+        fold_eval_cmds = [f"EVAL (mul {fmt_bv(w, 1 << k1)} {fmt_bv(w, 1 << k2)})"]
         mistakes = [
             f"(c_op ashr (c_var N0) {c_const_bv(w, ktot)})",
             f"(c_op lshr (c_var N0) {c_const_bv(w, _mutate_shift(w, ktot))})",
@@ -412,6 +417,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         op = rng.choice(["bxor", "add"])
         spec = f"({op} (div (div ^0 {fmt_bv(w, 1 << k1)}) {fmt_bv(w, 1 << k2)}) {fmt_bv(w, c)})"
         gold = f"(c_op {op} (c_op lshr (c_var N0) {c_const_bv(w, ktot)}) {c_const_bv(w, c)})"
+        fold_eval_cmds = [f"EVAL (mul {fmt_bv(w, 1 << k1)} {fmt_bv(w, 1 << k2)})"]
         mistakes = [
             f"(c_op {op} (c_op ashr (c_var N0) {c_const_bv(w, ktot)}) {c_const_bv(w, c)})",
             f"(c_op {op} (c_op lshr (c_var N0) {c_const_bv(w, _mutate_shift(w, ktot))}) {c_const_bv(w, c)})",
@@ -425,6 +431,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         m = (1 << k2) - 1
         spec = f"(mod (mod ^0 {fmt_bv(w, 1 << k1)}) {fmt_bv(w, 1 << k2)})"
         gold = f"(c_op band (c_var N0) {c_const_bv(w, m)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, 1 << k2)} {fmt_bv(w, 1)})"]
         mistakes = [
             f"(c_op band (c_var N0) {c_const_bv(w, 1 << k2)})",
             f"(c_op bor (c_var N0) {c_const_bv(w, m)})",
@@ -440,6 +447,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         op = rng.choice(["bor", "bxor", "add"])
         spec = f"({op} (mod (mod ^0 {fmt_bv(w, 1 << k1)}) {fmt_bv(w, 1 << k2)}) {fmt_bv(w, c)})"
         gold = f"(c_op {op} (c_op band (c_var N0) {c_const_bv(w, m)}) {c_const_bv(w, c)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, 1 << k2)} {fmt_bv(w, 1)})"]
         mistakes = [
             f"(c_op {op} (c_op band (c_var N0) {c_const_bv(w, 1 << k2)}) {c_const_bv(w, c)})",
             f"(c_op {op} (c_op band (c_var N0) {c_const_bv(w, m)}) {c_const_bv(w, _mutate_const(rng, w, c))})",
@@ -451,6 +459,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         k = _rand_shift(rng, w, 1, w - 1)
         p = 1 << k
         m = mask ^ (p - 1)
+        fold_eval_cmds = [f"EVAL (bnot (sub {fmt_bv(w, p)} {fmt_bv(w, 1)}))"]
         c = _rand_const(rng, w, nonzero=False)
         if c == 0:
             spec = f"(mul (div ^0 {fmt_bv(w, p)}) {fmt_bv(w, p)})"
@@ -489,6 +498,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         folded = (c1 - c2) & mask
         spec = f"(sub (add ^0 {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
         gold = f"(c_op add (c_var N0) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
         mistakes = [
             f"(c_op add (c_var N0) {c_const_bv(w, (c1 + c2) & mask)})",
             f"(c_op sub (c_var N0) {c_const_bv(w, folded)})",
@@ -504,6 +514,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         folded = (c1 - c2) & mask
         spec = f"(sub {fmt_bv(w, c1)} (sub {fmt_bv(w, c2)} ^0))"
         gold = f"(c_op add (c_var N0) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
         mistakes = [
             f"(c_op sub (c_var N0) {c_const_bv(w, folded)})",
             f"(c_op sub {c_const_bv(w, folded)} (c_var N0))",
@@ -518,6 +529,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         folded = (c1 * a + c2) & mask
         spec = f"(add (mul (add ^0 {fmt_bv(w, c1)}) {fmt_bv(w, a)}) {fmt_bv(w, c2)})"
         gold = f"(c_op add (c_op mul (c_var N0) {c_const_bv(w, a)}) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (add (mul {fmt_bv(w, c1)} {fmt_bv(w, a)}) {fmt_bv(w, c2)})"]
         mistakes = [
             f"(c_op add (c_op mul (c_var N0) {c_const_bv(w, a)}) {c_const_bv(w, (c1 + c2) & mask)})",
             f"(c_op add (c_op mul (c_var N0) {c_const_bv(w, _mutate_const(rng, w, a))}) {c_const_bv(w, folded)})",
@@ -534,6 +546,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         m = m1 & m2
         spec = f"(band (band ^0 {fmt_bv(w, m1)}) {fmt_bv(w, m2)})"
         gold = f"(c_op band (c_var N0) {c_const_bv(w, m)})"
+        fold_eval_cmds = [f"EVAL (band {fmt_bv(w, m1)} {fmt_bv(w, m2)})"]
         mistakes = [
             f"(c_op band (c_var N0) {c_const_bv(w, m1 | m2)})",
             f"(c_op bor (c_var N0) {c_const_bv(w, m)})",
@@ -550,6 +563,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         m = m1 | m2
         spec = f"(bor (bor ^0 {fmt_bv(w, m1)}) {fmt_bv(w, m2)})"
         gold = f"(c_op bor (c_var N0) {c_const_bv(w, m)})"
+        fold_eval_cmds = [f"EVAL (bor {fmt_bv(w, m1)} {fmt_bv(w, m2)})"]
         mistakes = [
             f"(c_op bor (c_var N0) {c_const_bv(w, m1 & m2)})",
             f"(c_op bxor (c_var N0) {c_const_bv(w, m)})",
@@ -566,6 +580,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         m = m1 ^ m2
         spec = f"(bxor (bxor ^0 {fmt_bv(w, m1)}) {fmt_bv(w, m2)})"
         gold = f"(c_op bxor (c_var N0) {c_const_bv(w, m)})"
+        fold_eval_cmds = [f"EVAL (bxor {fmt_bv(w, m1)} {fmt_bv(w, m2)})"]
         mistakes = [
             f"(c_op bxor (c_var N0) {c_const_bv(w, m1 | m2)})",
             f"(c_op bor (c_var N0) {c_const_bv(w, m)})",
@@ -620,6 +635,10 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
             m3 = _rand_const(rng, w)
         spec = f"(band (bor (band ^0 {fmt_bv(w, m1)}) {fmt_bv(w, m2)}) {fmt_bv(w, m3)})"
         gold = f"(c_op bor (c_op band (c_var N0) {c_const_bv(w, m1 & m3)}) {c_const_bv(w, m2 & m3)})"
+        fold_eval_cmds = [
+            f"EVAL (band {fmt_bv(w, m1)} {fmt_bv(w, m3)})",
+            f"EVAL (band {fmt_bv(w, m2)} {fmt_bv(w, m3)})",
+        ]
         mistakes = [
             f"(c_op bor (c_op band (c_var N0) {c_const_bv(w, m1)}) {c_const_bv(w, m2 & m3)})",
             f"(c_op bxor (c_op band (c_var N0) {c_const_bv(w, m1 & m3)}) {c_const_bv(w, m2 & m3)})",
@@ -637,6 +656,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         mf = (m1 >> k) & m2
         spec = f"(band (lshr (band ^0 {fmt_bv(w, m1)}) {fmt_bv(w, k)}) {fmt_bv(w, m2)})"
         gold = f"(c_op band (c_op lshr (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, mf)})"
+        fold_eval_cmds = [f"EVAL (band (lshr {fmt_bv(w, m1)} {fmt_bv(w, k)}) {fmt_bv(w, m2)})"]
         mistakes = [
             f"(c_op band (c_op ashr (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, mf)})",
             f"(c_op band (c_op lshr (c_var N0) {c_const_bv(w, _mutate_shift(w, k))}) {c_const_bv(w, mf)})",
@@ -673,6 +693,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         cf = c1 ^ c2
         spec = f"(bxor (bxor (band ^0 {fmt_bv(w, m)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
         gold = f"(c_op bxor (c_op band (c_var N0) {c_const_bv(w, m)}) {c_const_bv(w, cf)})"
+        fold_eval_cmds = [f"EVAL (bxor {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
         mistakes = [
             f"(c_op bxor (c_op band (c_var N0) {c_const_bv(w, m)}) {c_const_bv(w, c1 | c2)})",
             f"(c_op bor (c_op band (c_var N0) {c_const_bv(w, m)}) {c_const_bv(w, cf)})",
@@ -692,6 +713,7 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         gold_code=gold,
         mistake_codes=mistakes,
         eval_sample_input=sample_in,
+        fold_eval_cmds=fold_eval_cmds,
     )
 
 
@@ -1433,6 +1455,30 @@ def sample_problem(family: str, rng: random.Random) -> ProblemSpec:
 # Trace Builders (Clean, Mistake/O_FUZZ/BACK, Child-BACK, EVAL)
 # ---------------------------------------------------------------------------
 
+def _smt_fails_on_candidate(
+    setup_cmds: Sequence[str],
+    prefix_cmds: Sequence[str],
+    test_cmds: Sequence[str],
+    smt_cmd: str,
+) -> bool:
+    """Quickly verify that `smt_cmd` produces a real `FAIL E_CONF` in tracett_core."""
+    sess = tracett_core.Session()
+    for c in setup_cmds:
+        rep = sess.step_str(c)
+        if rep.startswith("FAIL"):
+            return False
+    for c in prefix_cmds:
+        rep = sess.step_str(c)
+        if rep.startswith("FAIL"):
+            return False
+    for c in test_cmds:
+        rep = sess.step_str(c)
+        if rep.startswith("FAIL"):
+            return False
+    rep = sess.step_str(smt_cmd)
+    return rep.startswith("FAIL E_CONF")
+
+
 def _fuzz_fails_on_candidate(
     setup_cmds: Sequence[str],
     prefix_cmds: Sequence[str],
@@ -1503,6 +1549,8 @@ def build_trace(
     with_mistake: bool,
     eval_prob: float = 0.20,
     pass_fuzz_prob: float = 0.15,
+    smt_mistake_prob: float = 0.50,
+    use_fold_eval: bool = True,
 ) -> list[str]:
     """Build a complete verified command list (`LEARN`, `GOAL`, ..., `QED`)."""
     setup = spec.setup_cmds
@@ -1516,10 +1564,11 @@ def build_trace(
             with_mistake=with_mistake,
             eval_prob=eval_prob,
             pass_fuzz_prob=pass_fuzz_prob,
+            smt_mistake_prob=smt_mistake_prob,
         )
 
-    # Optional pre-STEP EVAL sanity check on L0
-    if rng.random() < eval_prob * 0.5:
+    # Optional pre-STEP EVAL sanity check on L0 (only when no fold_eval_cmds will run immediately)
+    if not (use_fold_eval and spec.fold_eval_cmds) and rng.random() < eval_prob * 0.5:
         cmds.append(f"EVAL (L0 {spec.eval_sample_input})")
 
     if with_mistake and spec.mistake_codes:
@@ -1534,11 +1583,21 @@ def build_trace(
                 f"STEP @0 : {code_ty} := {m_code}",
                 "TRY ?0 := (pair @0 (pair ?1 ?2))",
             ]
-            if _fuzz_fails_on_candidate(setup, [], test_cmds, "CALL _ := O_FUZZ ?1"):
+            use_smt_fail = rng.random() < smt_mistake_prob
+            if use_smt_fail and _smt_fails_on_candidate(setup, [], test_cmds, "CALL ?1 := O_SMT"):
+                cmds.extend(test_cmds)
+                cmds.append("CALL ?1 := O_SMT")
+                cmds.append("BACK @0")
+                added += 1
+            elif _fuzz_fails_on_candidate(setup, [], test_cmds, "CALL _ := O_FUZZ ?1"):
                 cmds.extend(test_cmds)
                 cmds.append("CALL _ := O_FUZZ ?1")
                 cmds.append("BACK @0")
                 added += 1
+
+    # Deterministic EVAL constant-folding right before proposing gold STEP @0
+    if use_fold_eval and spec.fold_eval_cmds:
+        cmds.extend(spec.fold_eval_cmds)
 
     cmds.append(f"STEP @0 : {code_ty} := {spec.gold_code}")
     if rng.random() < eval_prob * 0.5:
@@ -1562,6 +1621,7 @@ def _build_modular_cut_trace(
     with_mistake: bool,
     eval_prob: float,
     pass_fuzz_prob: float,
+    smt_mistake_prob: float = 0.50,
 ) -> list[str]:
     """Build a Family-4 trace: aborted false cut, child-BACK @1, child-BACK ?2, or clean c_app."""
     setup = spec.setup_cmds
@@ -1620,7 +1680,14 @@ def _build_modular_cut_trace(
                 f"STEP @1 : {code_ty} := {m_outer}",
                 "TRY ?0 := (pair @1 (pair ?1 ?2))",
             ]
-            if _fuzz_fails_on_candidate(setup, prefix, test_cmds, "CALL _ := O_FUZZ ?1"):
+            if rng.random() < smt_mistake_prob and _smt_fails_on_candidate(
+                setup, prefix, test_cmds, "CALL ?1 := O_SMT"
+            ):
+                cmds.extend(test_cmds)
+                cmds.append("CALL ?1 := O_SMT")
+                cmds.append("BACK @1")
+                added += 1
+            elif _fuzz_fails_on_candidate(setup, prefix, test_cmds, "CALL _ := O_FUZZ ?1"):
                 cmds.extend(test_cmds)
                 cmds.append("CALL _ := O_FUZZ ?1")
                 cmds.append("BACK @1")
@@ -1650,6 +1717,13 @@ def _build_modular_cut_trace(
             f"TRY ?2 := {m_inner}",
             "TRY ?0 := (pair @0 (pair ?3 ?4))",
         ]
+        if rng.random() < smt_mistake_prob and _smt_fails_on_candidate(
+            setup, prefix, test_cmds, "CALL ?3 := O_SMT"
+        ):
+            cmds.extend(test_cmds)
+            cmds.append("CALL ?3 := O_SMT")
+            cmds.append("BACK ?2")
+            break
         if _fuzz_fails_on_candidate(setup, prefix, test_cmds, "CALL _ := O_FUZZ ?3"):
             cmds.extend(test_cmds)
             cmds.append("CALL _ := O_FUZZ ?3")
@@ -1948,18 +2022,182 @@ def _split_counts(total: int, n_buckets: int) -> list[int]:
     return [base + (1 if i < rem else 0) for i in range(n_buckets)]
 
 
+OOD_TEMPLATES: tuple[str, ...] = (
+    "ood_triple_const_fold",
+    "ood_shift_add_const_fold",
+    "ood_div_pow2_add_sub_fold",
+    "ood_masked_xor_shift_fold",
+    "ood_relu_plus_fold",
+    "ood_bithack_mask_compose",
+)
+
+
+def sample_ood_problem(rng: random.Random, kind: str | None = None) -> ProblemSpec:
+    """Sample a harder composed Track-A circuit NOT present in the 28 SFT templates."""
+    w = rng.choice(BV_WIDTHS)
+    bt = fmt_bv_type(w)
+    mask = bv_mask(w)
+    sample_in = _sample_bv_input(rng, w)
+    if kind is None:
+        kind = rng.choice(OOD_TEMPLATES)
+
+    if kind == "ood_triple_const_fold":
+        c1, c2, c3 = _rand_const(rng, w), _rand_const(rng, w), _rand_const(rng, w)
+        while ((c1 - c2 + c3) & mask) == 0:
+            c3 = _rand_const(rng, w)
+        folded = (c1 - c2 + c3) & mask
+        spec = f"(add (sub (add ^0 {fmt_bv(w, c1)}) {fmt_bv(w, c2)}) {fmt_bv(w, c3)})"
+        gold = f"(c_op add (c_var N0) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (add (sub {fmt_bv(w, c1)} {fmt_bv(w, c2)}) {fmt_bv(w, c3)})"]
+        bound = 2
+    elif kind == "ood_shift_add_const_fold":
+        k = _rand_shift(rng, w, 1, w - 1)
+        c1, c2 = _rand_const(rng, w), _rand_const(rng, w)
+        while ((c2 - c1) & mask) == 0:
+            c2 = _rand_const(rng, w)
+        folded = (c2 - c1) & mask
+        spec = f"(add (sub (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = f"(c_op add (c_op shl (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c2)} {fmt_bv(w, c1)})"]
+        bound = 3
+    elif kind == "ood_div_pow2_add_sub_fold":
+        k = _rand_shift(rng, w, 1, w - 1)
+        c1, c2 = _rand_const(rng, w), _rand_const(rng, w)
+        while ((c1 - c2) & mask) == 0:
+            c2 = _rand_const(rng, w)
+        folded = (c1 - c2) & mask
+        spec = f"(sub (add (div ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = f"(c_op add (c_op lshr (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        bound = 3
+    elif kind == "ood_masked_xor_shift_fold":
+        k = _rand_shift(rng, w, 1, w - 1)
+        c1, c2 = _rand_const(rng, w), _rand_const(rng, w)
+        while (c1 ^ c2) == 0:
+            c2 = _rand_const(rng, w)
+        folded = c1 ^ c2
+        spec = f"(bxor (bxor (lshr ^0 {fmt_bv(w, k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = f"(c_op bxor (c_op lshr (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (bxor {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        bound = 3
+    elif kind == "ood_relu_plus_fold":
+        c1, c2 = _rand_const(rng, w), _rand_const(rng, w)
+        while ((c1 + c2) & mask) == 0:
+            c2 = _rand_const(rng, w)
+        folded = (c1 + c2) & mask
+        spec = f"(add (add (ite (sltb ^0 {fmt_bv(w, 0)}) {fmt_bv(w, 0)} ^0) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = (
+            f"(c_op add (c_op band (c_var N0) (c_op bnot (c_op ashr (c_var N0) {c_const_bv(w, w - 1)}))) "
+            f"{c_const_bv(w, folded)})"
+        )
+        fold_eval_cmds = [f"EVAL (add {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        bound = 5
+    else:  # ood_bithack_mask_compose
+        k = _rand_shift(rng, w, 1, w - 1)
+        m1, m2 = _rand_const(rng, w), _rand_const(rng, w)
+        while (m1 & m2) == 0 or (m1 & m2) == (m1 | m2):
+            m1, m2 = _rand_const(rng, w), _rand_const(rng, w)
+        mf = m1 & m2
+        spec = f"(band (band (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, m1)}) {fmt_bv(w, m2)})"
+        gold = f"(c_op band (c_op shl (c_var N0) {c_const_bv(w, k)}) {c_const_bv(w, mf)})"
+        fold_eval_cmds = [f"EVAL (band {fmt_bv(w, m1)} {fmt_bv(w, m2)})"]
+        bound = 3
+
+    learn_cmd = f"LEARN L0 : (-> {bt} {bt}) := (lam {bt} {spec})"
+    goal_cmd = _make_goal(bt, bt, bound)
+    return ProblemSpec(
+        family=kind,
+        template=kind,
+        in_type=bt,
+        out_type=bt,
+        learn_cmd=learn_cmd,
+        goal_cmd=goal_cmd,
+        gold_code=gold,
+        mistake_codes=[],
+        eval_sample_input=sample_in,
+        fold_eval_cmds=fold_eval_cmds,
+    )
+
+
+def _load_exclude_keys(paths: Sequence[str | Path] | None) -> set[tuple[str, str]]:
+    keys: set[tuple[str, str]] = set()
+    if not paths:
+        return keys
+    for p in paths:
+        path = Path(p)
+        if not path.exists():
+            continue
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                sc = row.get("setup_cmds", [])
+                if len(sc) >= 2:
+                    keys.add((sc[0], sc[1]))
+    return keys
+
+
+def generate_ood_eval_problems(
+    out_path: str | Path,
+    n_problems: int,
+    *,
+    seed: int = 1042,
+    exclude_keys: set[tuple[str, str]] | None = None,
+) -> dict:
+    """Write a verified OOD composed-circuit eval JSONL disjoint from `exclude_keys`."""
+    rng = random.Random(seed)
+    seen = set(exclude_keys or ())
+    per_kind = _split_counts(n_problems, len(OOD_TEMPLATES))
+    specs: list[ProblemSpec] = []
+    for kind, count in zip(OOD_TEMPLATES, per_kind):
+        got = 0
+        attempts = 0
+        while got < count:
+            attempts += 1
+            if attempts > max(1000, count * 50):
+                raise RuntimeError(f"Could only sample {got}/{count} unique OOD problems for {kind}")
+            spec = sample_ood_problem(rng, kind)
+            if spec.problem_key in seen:
+                continue
+            seen.add(spec.problem_key)
+            specs.append(spec)
+            got += 1
+    rng.shuffle(specs)
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    counts: dict[str, int] = {k: 0 for k in OOD_TEMPLATES}
+    with out_p.open("w", encoding="utf-8") as fh:
+        for idx, spec in enumerate(specs):
+            gold_cmds = list(spec.fold_eval_cmds) + build_gold_solver_cmds(spec, rng)
+            extract_sft_segments(spec.setup_cmds + gold_cmds, rolled_back_weight=0.0)
+            row = {
+                "id": f"ood_{idx:04d}",
+                "family": spec.family,
+                "setup_cmds": spec.setup_cmds,
+                "gold_cmds": gold_cmds,
+            }
+            fh.write(json.dumps(row) + "\n")
+            counts[spec.family] += 1
+    return {"num_problems": len(specs), "family_counts": counts, "path": str(out_p)}
+
+
 def _sample_unique_specs(
     n_train: int,
     n_val: int,
     n_eval: int,
     rng: random.Random,
+    *,
+    exclude_keys: set[tuple[str, str]] | None = None,
 ) -> tuple[list[ProblemSpec], list[ProblemSpec], list[ProblemSpec]]:
     """Sample strictly disjoint ProblemSpecs stratified evenly across all 4 families."""
     tr_counts = _split_counts(n_train, len(FAMILIES))
     va_counts = _split_counts(n_val, len(FAMILIES))
     ev_counts = _split_counts(n_eval, len(FAMILIES))
 
-    global_seen: set[tuple[str, str]] = set()
+    global_seen: set[tuple[str, str]] = set(exclude_keys or ())
     train_specs: list[ProblemSpec] = []
     val_specs: list[ProblemSpec] = []
     eval_specs: list[ProblemSpec] = []
@@ -2002,6 +2240,8 @@ def _write_sft_shard(
     seed: int,
     mistake_prob: float,
     rolled_back_weight: float,
+    smt_mistake_prob: float = 0.50,
+    use_fold_eval: bool = True,
 ) -> dict:
     all_tokens: list[int] = []
     all_weights: list[float] = []
@@ -2011,7 +2251,13 @@ def _write_sft_shard(
 
     for spec in specs:
         with_mistake = rng.random() < mistake_prob
-        cmds = build_trace(spec, rng, with_mistake=with_mistake)
+        cmds = build_trace(
+            spec,
+            rng,
+            with_mistake=with_mistake,
+            smt_mistake_prob=smt_mistake_prob,
+            use_fold_eval=use_fold_eval,
+        )
         segs = extract_sft_segments(cmds, rolled_back_weight=rolled_back_weight)
         if len(segs) > 1:
             num_mistake_traces += 1
@@ -2058,21 +2304,30 @@ def generate_dataset(
     seed: int = 42,
     mistake_prob: float = 0.55,
     rolled_back_weight: float = 0.0,
+    smt_mistake_prob: float = 0.50,
+    use_fold_eval: bool = True,
+    exclude_eval_paths: Sequence[str | Path] | None = None,
+    n_ood_eval: int = 0,
 ) -> dict:
     """Generate strictly disjoint `train.pt`, `val.pt`, and `eval_problems.jsonl`."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
-    train_specs, val_specs, eval_specs = _sample_unique_specs(n_train, n_val, n_eval, rng)
+    exclude_keys = _load_exclude_keys(exclude_eval_paths)
+    train_specs, val_specs, eval_specs = _sample_unique_specs(
+        n_train, n_val, n_eval, rng, exclude_keys=exclude_keys
+    )
 
-    # Assert strict disjointness across all three splits
+    # Assert strict disjointness across all splits and any frozen external eval sets
     tr_keys = {s.problem_key for s in train_specs}
     va_keys = {s.problem_key for s in val_specs}
     ev_keys = {s.problem_key for s in eval_specs}
     assert tr_keys.isdisjoint(va_keys), "train/val overlap detected!"
     assert tr_keys.isdisjoint(ev_keys), "train/eval overlap detected!"
     assert va_keys.isdisjoint(ev_keys), "val/eval overlap detected!"
+    assert tr_keys.isdisjoint(exclude_keys), "train/excluded-eval overlap detected!"
+    assert va_keys.isdisjoint(exclude_keys), "val/excluded-eval overlap detected!"
 
     train_meta = _write_sft_shard(
         out_path / "train.pt",
@@ -2082,6 +2337,8 @@ def generate_dataset(
         seed=seed,
         mistake_prob=mistake_prob,
         rolled_back_weight=rolled_back_weight,
+        smt_mistake_prob=smt_mistake_prob,
+        use_fold_eval=use_fold_eval,
     )
     val_meta = _write_sft_shard(
         out_path / "val.pt",
@@ -2091,6 +2348,8 @@ def generate_dataset(
         seed=seed,
         mistake_prob=mistake_prob,
         rolled_back_weight=rolled_back_weight,
+        smt_mistake_prob=smt_mistake_prob,
+        use_fold_eval=use_fold_eval,
     )
 
     eval_path = out_path / "eval_problems.jsonl"
@@ -2109,8 +2368,9 @@ def generate_dataset(
             fh.write(json.dumps(row) + "\n")
             eval_family_counts[spec.family] += 1
 
-    return {
+    result: dict = {
         "out_dir": str(out_path),
+        "excluded_eval_count": len(exclude_keys),
         "train": train_meta,
         "val": val_meta,
         "eval": {
@@ -2119,6 +2379,15 @@ def generate_dataset(
             "path": str(eval_path),
         },
     }
+    if n_ood_eval > 0:
+        all_used = exclude_keys | tr_keys | va_keys | ev_keys
+        result["ood_eval"] = generate_ood_eval_problems(
+            out_path / "ood_eval_problems.jsonl",
+            n_ood_eval,
+            seed=seed + 1000,
+            exclude_keys=all_used,
+        )
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -2129,12 +2398,30 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--n-train", type=int, default=2000, help="Number of training problems.")
     parser.add_argument("--n-val", type=int, default=200, help="Number of validation problems.")
     parser.add_argument("--n-eval", type=int, default=200, help="Number of held-out eval problems.")
+    parser.add_argument("--n-ood-eval", type=int, default=0, help="Number of OOD composed-circuit eval problems.")
+    parser.add_argument(
+        "--exclude-eval",
+        action="append",
+        default=[],
+        help="Path(s) to frozen eval_problems.jsonl to exclude from train/val splits.",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     parser.add_argument(
         "--mistake-prob",
         type=float,
         default=0.55,
-        help="Fraction of train/val traces containing realistic O_FUZZ/BACK mistakes.",
+        help="Fraction of train/val traces containing realistic O_FUZZ/O_SMT/BACK mistakes.",
+    )
+    parser.add_argument(
+        "--smt-mistake-prob",
+        type=float,
+        default=0.50,
+        help="Fraction of mistake branches using O_SMT FAIL E_CONF (vs O_FUZZ FAIL E_TEST).",
+    )
+    parser.add_argument(
+        "--no-fold-eval",
+        action="store_true",
+        help="Disable deterministic EVAL constant-folding offloading before STEP @0.",
     )
     parser.add_argument(
         "--rolled-back-weight",
@@ -2151,6 +2438,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         seed=args.seed,
         mistake_prob=args.mistake_prob,
         rolled_back_weight=args.rolled_back_weight,
+        smt_mistake_prob=args.smt_mistake_prob,
+        use_fold_eval=not args.no_fold_eval,
+        exclude_eval_paths=args.exclude_eval or None,
+        n_ood_eval=args.n_ood_eval,
     )
     print(json.dumps(summary, indent=2))
 

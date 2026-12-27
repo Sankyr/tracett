@@ -22,7 +22,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (50 tests, ~9s)
+# 4. Run the full Python test suite on CPU (52 tests, ~9s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
@@ -414,7 +414,19 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 | **`12l_256d` (deeper)** | **9,999,694** | **0.0404** / **1.04** | **77.0%** | **0.00%** | **100.0%** | **77.8%** | 96.2% | 38.5% |
 | **`8l_320d` (wider)** | 10,402,670 | 0.0406 / 1.04 | 73.0% | 0.11% | 90.5% | 70.4% | 96.2% | 38.5% |
 
-- With **403K fewer parameters** and virtually identical token-level `val_loss`, the deeper **`12l_256d`** architecture outperformed the wider `8l_320d` by **+4.0% end-to-end `pass@1`** (`+9.5%` on `cross_width`, `+7.4%` on `modular_cut`) with `0.00%` `E_TERM`, validating the depth-over-width hypothesis for symbolic reasoning.
+- **With 403K fewer parameters** and virtually identical token-level `val_loss`, the deeper **`12l_256d`** architecture outperformed the wider `8l_320d` by **+4.0% end-to-end `pass@1`** (`+9.5%` on `cross_width`, `+7.4%` on `modular_cut`) with `0.00%` `E_TERM`, validating the depth-over-width hypothesis for symbolic reasoning.
+
+#### Experiment 02 — Fresh `sft_v2` (`EVAL` Constant-Folding Offload + `O_SMT` `E_CONF` Recovery) & Entropy-Regularized `grpo_v2`
+See [`docs/experiments/02_sft_v2_eval_offload_and_grpo_v2.md`](docs/experiments/02_sft_v2_eval_offload_and_grpo_v2.md) for the full writeup.
+
+| Checkpoint | Frozen `v1` Greedy 100 `pass@1` | Frozen `v1` `unary_bithack` `pass@1` | Frozen `v1` `unary40 (k=4)` `pass@1` / `pass@4` | `unary40` `dup_ban` | OOD 60 Greedy `E_TERM` | OOD 60 (`k=4`) `dup_ban` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Stage-1 `sft_v1`** | 89.0% | 57.7% | 56.9% / 72.5% | 34 | — | — |
+| **Stage-1 `sft_v2` (`EVAL` offload)** | **98.0%** | **92.3%** (+34.6%) | 95.6% / **97.5%** | 14 | 4.65% | 333 |
+| **Stage-2 `grpo_v2_sign_aware`** | **98.0%** | **92.3%** | **96.2%** / **97.5%** | **6 (-57%)** | **2.23% (-52%)** | **197 (-41%)** |
+
+- Offloading multi-byte hex folding to `EVAL` cut Stage-1 masked validation loss by 23% (`0.0252 -> 0.0194`, `val_ppl = 1.02`) and jumped frozen held-out greedy `pass@1` from **89.0% → 98.0%** (`0.00%` `E_TERM`, `100%` on 3 families, `92.3%` on `unary_bithack`).
+- Adding `--entropy-coef 0.005` in `grpo_v2_sign_aware` prevented `pass@4` entropy collapse (`97.5%` held, `pass@1` improved to `96.2%`), cut duplicate `BAN` loops by **57%** on ID and **41%** on OOD, and cut OOD `E_TERM` errors in half (`4.65% -> 2.23%`) while preserving `BACK` (`184 -> 188` eps).
 
 ---
 

@@ -279,6 +279,8 @@ def test_grpo_update_and_train_smoke_cpu(tmp_path: Path) -> None:
         group_size=2,
         lr=1e-4,
         kl_beta=0.02,
+        entropy_coef=0.005,
+        ood_prob=0.5,
         max_turns=2,
         max_cmd_tokens=16,
         rollback_mode="sign_aware",
