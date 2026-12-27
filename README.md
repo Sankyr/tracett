@@ -1,0 +1,306 @@
+# TraceTT — Codebase Walkthrough & Milestone Guide
+
+**TraceTT** tests whether a **~10M-parameter pure-reasoning transformer** trained from scratch can perform deep formal search, self-correction, and verified synthesis when paired with a **1-byte (256-token) symbolic language**, a **3-zone transactional search machine**, and **fast deterministic local verifiers/oracles**.
+
+> **Who this README is for:** You have read the frozen specification ([`docs/tracett_v11_spec.md`](docs/tracett_v11_spec.md)), understand *what* TraceTT's language and 3-zone protocol do, and want to understand *how* the code actually implements a programming language, typechecker, evaluator, oracle bridge, and search machine—even if you have **never built a programming language or compiler before**.
+
+The walkthrough is organized around the project's **6 milestones** so you can track both what exists today and what comes next.
+
+---
+
+## Quickstart & Repository Map
+
+### Running the Test Suites
+
+```bash
+# 1. Run the Rust kernel & worked-example tests (10 tests, ~60ms)
+cargo test --offline -p tracett-core
+
+# 2. Rebuild & install the Python extension into .venv (after editing Rust)
+.venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
+
+# 3. Run the Python PyO3 integration tests
+.venv/bin/pytest -v
+```
+
+### Directory Layout
+
+```text
+TraceTT/
+├── README.md                           # You are here
+├── PROJECT_HANDOFF.md                  # Architecture decisions & non-negotiable invariants
+├── Cargo.toml                          # Rust workspace root (tracett-core + tracett-py)
+├── pyproject.toml                      # Python package + maturin Rust extension config
+├── docs/
+│   ├── tracett_v11_spec.md             # Frozen v11 specification
+│   └── archive/                        # Historical v2–v10 design specs (read-only)
+├── crates/
+│   ├── tracett-core/                   # Pure-Rust v1.0-alpha Track-A kernel
+│   │   ├── src/
+│   │   │   ├── vocab.rs                # 252-token 1-byte vocabulary & tokenizer
+│   │   │   ├── ast.rs                  # Surface AST (what the parser produces)
+│   │   │   ├── parser.rs               # Strictly LL(2) parser + canonical/cap checks
+│   │   │   ├── printer.rs              # Canonical token printer + cap(expr, 64) for BAN
+│   │   │   ├── core_term.rs            # Internal Core IR + De Bruijn shift/subst
+│   │   │   ├── check.rs                # Bidirectional typechecker & elaborator
+│   │   │   ├── eval.rs                 # Fuel-bounded evaluator, conversion, & decide
+│   │   │   ├── fuzz.rs                 # O_FUZZ counterexample fuzzer
+│   │   │   ├── smt.rs                  # O_SMT SMT-LIB2 encoder + in-process Z3 FFI
+│   │   │   ├── machine.rs              # 3-zone transactional search machine (BACK/BAN/WIT)
+│   │   │   └── mask.rs                 # 256-token LL(2) + scope/arity logit mask
+│   │   └── tests/milestone1.rs         # Rust worked-example & invariant tests
+│   └── tracett-py/
+│       └── src/lib.rs                  # PyO3 Python bindings (`import tracett_core`)
+├── python/
+│   └── tracett_lm/                     # ~10M PyTorch/Triton LM, SFT, & GRPO (Milestones 3–4)
+└── tests/
+    ├── worked_examples/                # Python PyO3 replay tests (Examples 6.1, 6.4, 6.5, 6.8)
+    └── diff_fuzz/                      # Differential fuzzing gate (Milestone 2)
+```
+
+---
+
+## The Big Picture: Life of a Single TraceTT Turn
+
+If you have never built a programming language before, the best mental model is an **assembly line**. Every command the model emits (say, `STEP @0 : (Code BV32 BV32) := ...`) passes through a fixed sequence of small, specialized stages:
+
+```text
+  Raw text or 1-byte IDs
+          │
+          ▼  [1. Tokenizer: vocab.rs]
+  Vec<Token>  (flat list of 1-byte enum values 0..251)
+          │
+          ▼  [2. Parser: parser.rs → ast.rs]
+  Cmd / SurfaceTerm  (tree matching exactly what was written)
+          │
+          ▼  [3. Elaborator / Typechecker: check.rs → core_term.rs]
+  CoreTerm / CoreCode  (cleaned-up, explicitly typed internal tree)
+          │
+          ├──────────────────┬──────────────────┐
+          ▼                  ▼                  ▼
+   [4a. Evaluator]     [4b. O_FUZZ]       [4c. O_SMT]
+      (eval.rs)         (fuzz.rs)          (smt.rs → libz3.so)
+          │                  │                  │
+          └──────────────────┴──────────────────┘
+                             │
+                             ▼  [5. Search Machine: machine.rs]
+               Updates Zone 1/2/3, proof tree, focus, & rollback marks
+                             │
+                             ▼  [6. Printer: printer.rs → vocab.rs]
+                 Reply tokens (`OK`, `RES`, `FAIL`, `BAN`)
+```
+
+And in reverse—*before* the LLM even picks its next byte—[`mask.rs`](crates/tracett-core/src/mask.rs) inspects the current `SearchMachine` state + tokens generated so far and outputs a 256-entry boolean mask blocking syntactically or scope-illegal tokens.
+
+---
+
+## Milestone 0 — Environment & Workspace Bootstrap *(Complete)*
+
+**Goal:** Set up a fast hybrid Rust + Python repository so the verification kernel runs at native Rust speed while model training runs on PyTorch/CUDA/Triton.
+
+### Why Two Languages?
+- **Rust (`crates/tracett-core`)** runs the kernel, evaluator, fuzzer, Z3 bridge, and logit mask. During Stage-2 RL (GRPO), we need thousands of rollouts per second with microsecond step latency and tiny RAM per worker—something pure Python is too slow for.
+- **Python (`python/tracett_lm`)** runs PyTorch + Triton on the GPU (local RTX 2070 SUPER, 8 GB VRAM) for training the ~10M-parameter transformer.
+- **PyO3 + `maturin` (`crates/tracett-py`)** compiles the Rust crate directly into a native Python extension module (`tracett_core.so`). From Python's perspective, calling the Rust kernel is just an in-process function call with zero HTTP/IPC overhead.
+
+### Key Files
+- [`Cargo.toml`](Cargo.toml): Declares the Cargo workspace containing `tracett-core` and `tracett-py`.
+- [`pyproject.toml`](pyproject.toml): Configures `maturin` as the build backend so `.venv/bin/maturin develop` builds both the Rust extension (`tracett_core`) and the Python package (`tracett_lm`).
+- [`.gitignore`](.gitignore): Keeps compiled Rust artifacts (`target/`), `.venv/`, checkpoints, and cache folders out of git.
+
+---
+
+## Milestone 1 — `v1.0-alpha` Rust Track-A Kernel & Python Bindings *(Complete)*
+
+**Goal:** Build the complete vertical slice for Track A (combinational bitvector/arithmetic circuit synthesis over `BV8`/`BV16`/`BV32`/`BV64`, `Bool`, `Nat`, `Int`, non-dependent `sig`, `Code`/`run`/`cost`/`c_let`/`c_app`, `Eqv`, `decide`, `O_FUZZ`, and Z3 `O_SMT`) and verify Spec Examples **6.1, 6.4, 6.5, and 6.8** end-to-end in both Rust and Python.
+
+Below is a file-by-file tour through all 5 stages of Milestone 1.
+
+---
+
+### Stage 1: Front-End — Turning Text into Structured Trees
+
+#### 1. [`crates/tracett-core/src/vocab.rs`](crates/tracett-core/src/vocab.rs) — The Lexer / Tokenizer
+In most languages, a **lexer** turns raw characters into tokens (keywords, identifiers, numbers). TraceTT is unusual because its entire vocabulary is **frozen at 252 tokens** (leaving 4 spare IDs in 1 byte for v2).
+- **`enum Token` (`#[repr(u8)]`)**: Every TraceTT symbol—`GOAL`, `(`, `lam`, `BV32`, `@0`, `^0`, `N15`, `O_SMT`, etc.—maps 1-to-1 to a single `u8` byte `0..=251`.
+- **`tokenize(&str) -> Result<Vec<Token>, LexError>`**: Scans text into `Vec<Token>`, handling delimiters like `(`, `)`, `[`, `]`, `<`, `>`, `:=`, `;`, `\n`, and recognizing uppercase hex digits (`0..9`, `A..F`) and `-` strictly inside `<...>`.
+- **`detokenize(&[Token]) -> String`**: Formats tokens back into clean human-readable text (adding spaces between words while keeping `(foo bar)` and `<1F>` tight).
+
+#### 2. [`crates/tracett-core/src/ast.rs`](crates/tracett-core/src/ast.rs) — The Surface AST
+An **Abstract Syntax Tree (AST)** is a tree of Rust `enum`s representing the grammatical structure of a program without worrying about parentheses or raw text anymore.
+- **`Cmd`**: One variant per TraceTT command (`Goal`, `Focus`, `Intro`, `Step`, `Try`, `Eval`, `Call`, `Learn`, `Back`, `Qed`, plus Track-B placeholders `Ind`, `Rw`, `Unfold`).
+- **`SurfaceTerm`** & **`SurfaceCode`**: Represent terms *exactly as written*—for example, `SurfaceTerm::Arrow(a, b)` for `(-> A B)` is kept distinct from `SurfaceTerm::Pi(a, b)` for `(pi A B)`, and `SurfaceTerm::Wildcard` represents `_`.
+- **`Reply`**, **`BanBody`**, **`BanRhs`**, **`GoalItem`**, **`WitItem`**: Represent kernel outputs.
+- **Anti-DoS constants** at the top of the file (`MAX_BV_WIDTH = 4096`, `MAX_FTYPE_ARITY = 64`, `MAX_NBE_STEPS = 50_000`, `MAX_BIGINT_BITS = 8_192`, `MAX_SMT_NODES = 50_000`, `BAN_TOKEN_BUDGET = 64`).
+
+#### 3. [`crates/tracett-core/src/parser.rs`](crates/tracett-core/src/parser.rs) — The LL(2) Recursive-Descent Parser
+A **parser** reads a flat `Vec<Token>` and constructs an AST (`Cmd` or `Reply`).
+- **What "recursive descent" means:** Each grammar rule from Section 3 of the v11 spec becomes one Rust method on `Parser`: `parse_cmd()`, `parse_term()`, `parse_code_expr()`, `parse_nat_lit()`, `parse_bv_width()`, etc. Because terms can contain sub-terms, `parse_term()` calls itself recursively.
+- **What "LL(2)" means:** At every decision point, the parser only ever needs to peek at most **2 tokens ahead** (`self.peek()` and `self.peek2()`)—no guessing, no backtracking, guaranteed $O(n)$ time! Why 2 tokens instead of 1? Because when `peek()` is `(`, you need `peek2()` to see whether it's `(lam ...)`, `(bv ...)`, `(c_op ...)`, or a general function call `(f x)`.
+- **Canonicality enforcement:** The parser immediately rejects non-canonical forms with `ErrCode::Term` (e.g., `<1>` instead of `N1`, `<0F>` with a leading zero, `(BV N8)` instead of `BV8`, `^+<7>` instead of `^7`) and structural overflows like `(BV <1001>)` with `ErrCode::Unsup`.
+
+#### 4. [`crates/tracett-core/src/printer.rs`](crates/tracett-core/src/printer.rs) — Canonical Printer & `cap(expr, 64)`
+The reverse of the parser: turns `Cmd`, `Reply`, `SurfaceTerm`, and `SurfaceCode` back into canonical `Vec<Token>` (and strings via `reply_to_string`).
+- **`emit_nat` / `emit_bv_width` / `emit_slot` / etc.**: Always emit canonical forms (`0..15` → `N0..N15`, `8/16/32/64` → `BV8`/`BV16`/`BV32`/`BV64`).
+- **`cap_term(term, budget = 64)`**: When `BACK` records a failed attempt in a `BAN` tombstone, a giant expression must not blow up the context window. `cap_term` counts tokens and iteratively replaces the deepest compound subtrees—and any single oversized leaf (like an 80-hex-digit literal)—with `_` until the entire printed `Term` fits in `<= 64` tokens while remaining **100% valid under the LL(2) grammar**.
+
+---
+
+### Stage 2: Core IR & Bidirectional Typechecker
+
+#### 5. [`crates/tracett-core/src/core_term.rs`](crates/tracett-core/src/core_term.rs) — The Internal Core IR
+Why does a language implementation have **two** ASTs (`SurfaceTerm` and `CoreTerm`)?
+Because surface syntax is full of conveniences for humans/LLMs (`_`, overloaded `add`, non-binding `->`, multi-argument `(f a b c)`), whereas the evaluator and oracles want a **small, explicit, unambiguous** representation:
+- `(-> A B)` desugars into `CoreTerm::Pi(A, B.shift(1, 0))` (so there is only one function-type constructor internally).
+- Overloaded `(add x y)` becomes `CoreTerm::BinOp(BinOpKind::Add, Carrier::Bv(32), x, y)` (carrying its resolved `Carrier` explicitly!).
+- Multi-arg `(f a b)` becomes curried `App(App(f, a), b)`.
+- Wildcards `_` in `(Eq _ x y)` or `(Eqv _ _ f g)` are replaced by the actual inferred types.
+- **`FType`** (`Bool`, `Nat`, `Int`, `Bv(u32)`, `Sig(Box<FType>, Box<FType>)`) represents first-order circuit/SMT value types, with `.arity()` (enforcing `<= 64`) and `.flatten()` (turning nested `sig` pairs into flat scalar lists).
+- **`FVal`** represents concrete ground runtime values of an `FType` (used by `EVAL`, `decide`, `O_FUZZ`, and `WIT`).
+- **De Bruijn operations (`shift` & `subst_loc_and_pop`)**:
+  - Recall from the spec: `^0` (`Loc(0)`) is the innermost binder (`lam`/`pi`/`let`/`sig`/`ex`), `^1` is the next enclosing binder, etc.
+  - When you plug an argument `v` into a lambda body `(lam A body)` (β-reduction), `body.subst_loc_and_pop(&v)` replaces every `Loc(0)` in `body` with `v`, and decrements outer references (`Loc(1) -> Loc(0)`, etc.) because one binder just disappeared.
+  - Whenever `v` itself is moved *under* another binder during substitution, `v.shift(1, 0)` increments all free `Loc` indices in `v` by 1 so they don't accidentally get captured by the inner binder!
+- **`CoreTerm::to_surface()`**: Converts internal `CoreTerm` back to `SurfaceTerm` for printing replies—printing `Pi(A, B)` as `(-> A ...)` whenever `^0` is not free in `B`, and re-eliding simple types in `Eq`/`Eqv` as `_` so kernel goal headers match the spec verbatim.
+
+#### 6. [`crates/tracett-core/src/check.rs`](crates/tracett-core/src/check.rs) — Bidirectional Typechecker & Elaborator
+**Elaboration** is the pass that checks types *and* translates `SurfaceTerm` → `CoreTerm` at the same time.
+
+If you have never written a typechecker before, **bidirectional typechecking** is one of the cleanest ideas in PL design. Instead of one giant complicated inference algorithm, you write **two mutually recursive functions**:
+1. **`synth(&mut self, term) -> Result<(CoreTerm, CoreTerm), ErrCode>`** (*synthesis / bottom-up*):
+   "I don't know what type to expect—look at `term` and figure out its type."
+   Examples: `(bv BV32 N0)` synthesizes `BV32`; `$0` looks up `ctx[0]`; `(add x y)` synthesizes `x` to discover the carrier (`Nat`, `Int`, or `BV32`) and then checks `y` against that same type.
+2. **`check(&mut self, term, expected) -> Result<CoreTerm, ErrCode>`** (*checking / top-down*):
+   "I *already know* `term` must have type `expected`—push that type downward into `term`."
+   Examples: `(pair a b)` doesn't know on its own whether it's a `sig`, `And`, or `ex`, so `check` inspects `expected` and splits it into the expected types for `a` and `b`. Similarly, `CodeExpr` (`(c_op ...)`), `refl`, `decide`, and holes `?1` all work in checking mode.
+   Fallback rule: if a term isn't a checking-only form, `check` calls `synth(term)` to get `inferred` and asks the evaluator whether `conv(&inferred, expected)` is true!
+
+Also in `check.rs`:
+- **`check_code` / `synth_code`**: Implements the separate `CodeExpr` judgment `Γ; Δ ⊢ e ⇐/⇒ T` (Section 4.5), where `Δ[0]` is `(c_var N0)` (the circuit input) and each `(c_let e1 e2)` pushes `T1` onto `Δ`.
+- **`HolePolicy`**: In `GOAL`/`LEARN`/`EVAL`/`STEP` (non-cut), `HolePolicy::Forbidden` rejects any `?h` with `E_TERM`. In `TRY`, `HolePolicy::TryMode` enforces that every `?h` is fresh, linear (used once), monotonic (`?next, ?next+1, ...`), and not placed in a position a sibling hole's type depends on.
+
+---
+
+### Stage 3: Evaluator, Conversion, & `decide`
+
+#### 7. [`crates/tracett-core/src/eval.rs`](crates/tracett-core/src/eval.rs) — Fuel-Bounded NbE & Exact Arithmetic
+In a dependently typed language, types can contain computations (like `(Lt (cost @0) N4)`). That means the typechecker needs an **evaluator** to reduce terms and decide whether two expressions are equal (`≡`).
+
+- **Fuel (`EvalCtx::tick()`)**: Every reduction step decrements `fuel` (default `50,000`). If it hits `0`—or if any `BigUint`/`BigInt` exceeds `8,192` bits—it cleanly returns `Err(ErrCode::Fuel)` instead of hanging or OOMing.
+- **`whnf` (Weak Head Normal Form)**: Reduces *only the outermost head* of a term until it hits a constructor (`Pair`, `BvLit`, `Pi`, `Lam`, ...) or a stuck neutral variable. It unfolds transparent `@k`/`Lk` bindings (δ), applies lambdas (β), substitutes `let`s (ζ), evaluates concrete primitives and `Code` `run`/`cost` (ι), and applies K-reduction on `Subst`. *Why WHNF instead of full reduction?* Speed! If you just need to check whether a type is a `Pi`, you don't need to evaluate deep inside its body.
+- **`normalize`**: Recursively reduces *every* subterm (used by `EVAL` and `decide`).
+- **`beta_normalize_goal`**: Reduces β-redexes in newly spawned subgoal headers while keeping `@k`, `Lk`, `Not`, `Iff`, and `Eqv` intact so goal headers stay compact and readable.
+- **`conv(a, b)`**: Checks definitional equality `a ≡ b` by taking `whnf(a)` and `whnf(b)` and comparing structurally, including η-rules for functions (`lam`), pairs (`sig`), and `Top`.
+- **`eval_decide(prop)`**: Implements the kernel's built-in `decide` tactic—normalizes a ground quantifier-free `Prop` over `EqType` comparisons (`Eq`, `Lt`, `Le`, `sLt`, `sLe`) and returns `Ok(())` if `true`, `Err(ErrCode::Conf)` if `false`, or `Err(ErrCode::Unsup)` if symbolic variables remain.
+- **Exact Arithmetic Helpers (`eval_binop_val`, `int_euclid_div_mod`, `bv_to_signed`, etc.)**: Written to match SMT-LIB2 bit-for-bit so `EVAL`/`decide` and Z3 never disagree:
+  - `BV` `div x 0 = 0`, `mod x 0 = x` (whereas raw SMT `bvudiv x 0` is `~0`!).
+  - `BV` `shl`/`lshr`/`ashr` check `k >= w` explicitly (Rust's `<<`/`>>` wraps shift amounts!).
+  - `BV` `w = 1` signed comparisons treat `1` as `-1 <s 0`.
+  - `Int` `div`/`mod` uses **Euclidean** division (`0 <= r < |y|`), not Rust's truncating `/`.
+
+---
+
+### Stage 4: Classical Oracles (`O_FUZZ` & Z3 `O_SMT`)
+
+#### 8. [`crates/tracett-core/src/fuzz.rs`](crates/tracett-core/src/fuzz.rs) — Counterexample Fuzzer (`O_FUZZ`)
+When the model guesses a buggy circuit (like using logical shift `lshr` instead of arithmetic shift `ashr` for branchless ReLU in Example 6.1), `O_FUZZ` finds a concrete counterexample in microseconds without invoking Z3:
+1. Unfolds transparent `@`/`L*`/`Eqv` definitions and computes the fixed-point transitive closure `(S_vars, S_hyps)` of context variables and hypotheses.
+2. Peels outer `pi` binders (`FType`) and `->` `Prop` premises (matching the exact De Bruijn witness numbering `^(m-1) .. ^0`).
+3. Flattens `sig` pair variables into scalar leaves and **iteratively eliminates defining equality premises** `(Eq _ v expr)`—so preconditions like `x = y` don't starve random sampling!
+4. If the remaining domain is small (`<= 2,048` points), enumerates **exhaustively**; otherwise runs a deterministic **boundary sweep** (`0`, `1`, `INT_MIN = 2^(w-1)`, `-1`, `INT_MAX`, ...) followed by deterministic seeded random samples (up to `2,048`). That's why Example 6.1 immediately hits `^0 := (bv BV32 <80000000>)` and Example 6.5 hits `^0 := (bv BV32 N0)`.
+5. Returns `FAIL E_TEST WIT [...]` on the first falsifying sample, `OK` if all pass with enough valid precondition-satisfying samples (`>= 1` exhaustive or `>= 16` sampled), or `FAIL E_FUEL` if preconditions were vacuous.
+
+#### 9. [`crates/tracett-core/src/smt.rs`](crates/tracett-core/src/smt.rs) — Z3 Backend (`O_SMT`)
+`O_SMT` proves (or refutes) first-order `FType` + `Prop` formulas by translating them into **SMT-LIB2** and calling Z3:
+- **In-process Z3 FFI (`LibZ3`)**: Uses `libloading` to dynamically open `.venv/.../libz3.so` once and call `Z3_eval_smtlib2_string` directly in-process (~0.1–0.5 ms per BV32 query, thread-safe fresh `Z3_context` per query, with a safe no-op error handler and automatic fallback to the `z3` CLI binary).
+- **Sharing-preserving encoding (`SmtEncoder`)**:
+  - Translates `let`, `c_let`, and `c_app` into scoped SMT `(let ...)` chains so DAG circuits never suffer exponential blowup.
+  - Emits explicit zero-guards on `BV`/`Nat`/`Int` `div`/`mod` and `(>= n 0)` guards on every flattened `Nat` leaf (both Skolemized constants and `forall`/`exists` bound vars).
+  - Abstracts minimal quantifier-free non-encodable `FType` subterms into fresh `uf_*` constants (setting `used_uf = true`).
+  - Counts every emitted AST node and aborts with `E_FUEL` above `50,000` nodes.
+- **Airtight `E_CONF` vs. `E_TEST` guard**: Classifies every context variable `$j` (ignoring benign unreferenced variables). On Z3 `unsat` → `OK` (and logs the tracked axiom out-of-band). On Z3 `sat`: queries `(get-value ...)` only after confirming `sat`, parses the S-expression model back into canonical `WIT` items, and returns `FAIL E_CONF` **only** when zero unencoded context and zero `UF` abstractions were used—otherwise `FAIL E_TEST` (if `WIT` is non-empty) or `FAIL E_UNSUP`.
+
+---
+
+### Stage 5: The 3-Zone Machine, Logit Mask, & Python Bridge
+
+#### 10. [`crates/tracett-core/src/machine.rs`](crates/tracett-core/src/machine.rs) — The 3-Zone Transactional Search Machine
+This is the outer driver that ties everything together into an interactive proof/synthesis session (`SearchMachine`):
+- **State (`KernelState`)**: Stores the proof tree (`holes: BTreeMap<usize, HoleInfo>`), the currently focused hole (`focus: Option<usize>`), the monotonic hole counter (`next_hole`), and the out-of-band `tracked_axioms` log. Each `HoleInfo` carries its own `$` context, goal type, tree-scoped live `@`-slots, `touched` flag, and optional `parent_cut_slot`.
+- **Three Zones (`zone1`, `zone2`, `zone3`)**:
+  - `zone1`: Pre-`GOAL` closed `LEARN`/`CALL Lk` + `GOAL ?0`. Static.
+  - `zone2`: Post-`GOAL` closed `LEARN`/`CALL Lk` + root `BAN` tombstones. Append-only.
+  - `zone3`: Active proof stack (`Vec<Z3Entry>`). Each committed state-mutating entry stores a `pre_state: KernelState` snapshot taken right *before* the command ran!
+- **Why storing `pre_state` makes `BACK` rock-solid**:
+  - `BACK @k` or 3-phase `BACK ?h` (`mark_try` → `mark_step` → `mark_cut`) simply finds the target `cut_idx` in `zone3`, restores `self.state = pre_state`, and truncates `zone3`.
+  - **Root-emptying rule**: If `zone3[..cut_idx]` has zero prior committed turns, `zone3` is cleared completely and the `BAN` appends permanently to **Zone 2**; otherwise `BAN` appends to `zone3`.
+  - **Diagnostic `BAN` construction**: Scans the truncated suffix `zone3[cut_idx..]` for the single winning `FAIL` (`E_CONF`/`E_TEST` > other non-`E_TERM` > `E_TERM`), runs `compact_to_surface()` (inlining once-used discarded `@`-slots, `let`-binding multi-used ones, replacing opaque slots/proofs with `_`) + `cap_term(..., 64)`, and runs `filter_wit()` to attach only in-scope `$j` and Case (a)/(b)-justified `^k` witnesses.
+- **DFS focus & local cuts**: Closing a hole propagates its solved term upward into parent holes (or unlocks `@k` when a local cut `STEP @k : T := ?h` completes), advances focus in DFS pre-order, and emits the non-silent branch-jump header `OK [ [ ... ] ?next : Goal ; ]` whenever open holes remain.
+
+#### 11. [`crates/tracett-core/src/mask.rs`](crates/tracett-core/src/mask.rs) — LL(2) + Scope/Arity Logit Mask
+During neural decoding, `compute_logit_mask(machine, prefix_tokens) -> [bool; 256]` runs before every sampled token. It replays a lightweight frame stack over the current command line to mask out:
+- Spare slots `252..255`, framing tokens, and kernel-reply tokens;
+- Illegal opcodes for the current phase (pre-`GOAL`, active `focus`, or all-holes-closed);
+- Malformed `<...>` hex literals (leading zeros, single-digit `<F>`, `-` outside `(int ...)`), non-canonical widths (`N8`), and `(Type >= N15)`;
+- Out-of-scope `$j`, `^k` (tracking `local_depth` across `lam`/`pi`/`let`/`sig`/`ex` without shifting on `->`), wrong `c_op` arities, out-of-range `(c_var k)`, already-live `@k` at binding sites, non-`?cur` holes at command targets, and non-monotonic `?h` inside `TRY`/`STEP`.
+
+#### 12. [`crates/tracett-py/src/lib.rs`](crates/tracett-py/src/lib.rs) — PyO3 Python Bindings
+Wraps `SearchMachine` into a Python class `tracett_core.Session` (`step_str`, `step_tokens`, `snapshot_tokens`, `snapshot_text`, `logit_mask`, `succeeded`, `terminated`, `tracked_axiom_count`) plus `py_tokenize` and `py_detokenize`.
+
+#### 13. Verification Tests
+- [`crates/tracett-core/tests/milestone1.rs`](crates/tracett-core/tests/milestone1.rs): Replays Spec Examples **6.1, 6.4, 6.5, and 6.8** token-for-token, checks that `compute_logit_mask` permits *every* gold token and terminating newline, and tests canonical parser rejections, `EVAL == Z3` arithmetic edge cases, `O_FUZZ` equality elimination & vacuity, `O_SMT` `E_CONF` witnesses, `cap(64)` oversized-leaf pruning, solved-cut `BACK`, and `FOCUS` sibling guards.
+- [`tests/worked_examples/test_track_a_py.py`](tests/worked_examples/test_track_a_py.py): Runs the same worked examples and mask checks through the compiled Python extension (`import tracett_core`).
+
+---
+
+## Milestone 2 — Pre-RL Verification Gate *(Planned / Next)*
+
+**Goal:** Eliminate any discrepancy between `EVAL`/`decide` and Z3's `O_SMT` encoder *before* running Stage-2 RL (because in tracked-axiom mode, a single mismatch lets RL prove `Bot` and reward-hack).
+
+- **Tier 1 — Ground Differential Fuzzer (`100K+` formulas in `tests/diff_fuzz/`):** Randomly generates `BV` (`w = 1..64`), `Nat`, `Int`, `Bool`, `sig`, `let`, `c_let`, `c_app`, `zext`/`sext`/`extract`/`concat`, `div`/`mod` by `0`, `k >= w` shifts, and negative Euclidean `Int` `div`/`mod` expressions, asserting `EVAL(f) == Z3(f)` on every case.
+- **Tier 2 — Bounded-Domain Exhaustive Quantified Fuzzer (`20K+` formulas):** Generates nested `pi`/`ex` formulas over tiny domains (`Bool`, `BV2`/`BV3`, `Nat ∈ {0..3}`, `Int ∈ {-2..2}`) and checks an independent brute-force Rust truth evaluator against `O_SMT` to catch quantifier-guard, polarity, and DAG-sharing bugs.
+- **Negative Soundness & DoS Suite:** Automated stress tests for step/bit/AST/output caps (`E_FUEL`), unencoded context `E_TEST` (never `E_CONF`), `CALL Lk := O_SMT` empty-context isolation, and witness non-leakage across `BACK`.
+
+---
+
+## Milestone 3 — Track-A Synthetic Pretraining / Stage 1 SFT *(Planned)*
+
+**Goal:** Train the **~9.7M-parameter** decoder transformer from scratch on synthetic bitvector superoptimization search traces (under `python/tracett_lm/`).
+
+- `model.py`: 12-layer Llama-style decoder (RoPE, RMSNorm, SwiGLU, `d_model = 256`, `n_heads = 8`, `d_ff = 704`, tied 256-token embeddings).
+- `datagen.py`: Procedural `BV` superoptimization problem + search-trace generator (branchless bit-hacks, multi-arg `sig` DAGs, cross-width `BV16`/`BV32` byte ops, local cuts via `c_app`, plus realistic mistakes → `O_FUZZ` → `WIT` → `BACK` → `BAN` → fix → `O_SMT` → `QED`).
+- `sft.py`: Stage-1 supervised fine-tuning with **mutation-boundary prefix-deduplicated loss masking** (`weight = 0` on kernel replies, framing tokens, already-trained surviving Zone-3 prefixes, and rolled-back mistakes).
+
+---
+
+## Milestone 4 — Stage-2 Sign-Aware GRPO & Scientific Ablations *(Planned)*
+
+**Goal:** Validate verifiable self-play RL on held-out and harder cost-bounded `BV` synthesis tasks.
+
+- `grpo.py`: On-policy turn-level GRPO + AZR-style Proposer–Solver self-play using **sign-aware rollback credit assignment** (positive advantage rewards surviving moves + recovery `BACK`s without reinforcing rolled-back mistakes; negative advantage penalizes rolled-back bad tries without discouraging valid recovery `BACK`s) and zero `O_SMT` penalty on opaque `BV` leaf goals.
+- `eval_bench.py`: Core ablations—3-zone `BACK`/`BAN`/`WIT` vs. flat CoT, `WIT` enabled vs. stripped, `12L/256d` vs. `8L/320d`, and sign-aware vs. naive rollback GRPO.
+
+---
+
+## Milestone 5 — Track B Expansion: Lean 4 `MetaM` Backend *(Planned)*
+
+**Goal:** Once Track A validates the 10M + 3-zone + GRPO thesis, place a **Lean 4 `MetaM` server** behind the exact same frozen 252-token v11 protocol to unlock dependent-type theorem proving (`Nat`, `List`, `Reach`, `Inv`, `INTRO`, `IND` with `Eq` discrimination/injectivity, `RW`, `UNFOLD`—Spec Examples **6.2, 6.3, 6.6, 6.7, and 6.9**) without re-implementing a full CIC kernel and LRAT checker from scratch.
+
+---
+
+## Glossary for First-Time Language Implementers
+
+| Term | Plain-English Meaning in TraceTT | Where in Code |
+| :--- | :--- | :--- |
+| **Token / Lexer** | Converts raw text (`"BV32"`) into a flat list of integer IDs (`Token::BV32 = 194`). | [`vocab.rs`](crates/tracett-core/src/vocab.rs) |
+| **Surface AST** | Tree matching what the user/LLM wrote, including sugar (`->`, `_`, overloaded `add`). | [`ast.rs`](crates/tracett-core/src/ast.rs) |
+| **LL(2) Parser** | Reads tokens left-to-right into an AST, peeking at most 2 tokens ahead, never backtracking. | [`parser.rs`](crates/tracett-core/src/parser.rs) |
+| **Core IR** | Smaller, explicitly typed internal tree (`CoreTerm`, `CoreCode`) used by evaluation and oracles. | [`core_term.rs`](crates/tracett-core/src/core_term.rs) |
+| **Elaboration** | Typechecking `SurfaceTerm` and simultaneously translating it into `CoreTerm`. | [`check.rs`](crates/tracett-core/src/check.rs) |
+| **Bidirectional Typing** | Splitting typechecking into bottom-up `synth` (infer type) and top-down `check` (push expected type in). | [`check.rs`](crates/tracett-core/src/check.rs) |
+| **De Bruijn Index (`^k`) vs. Level (`$j`)** | `^0` counts *outward* from the innermost local binder (needs `shift` when moving under binders); `$0` counts *inward* from the root goal context (never shifts). | [`core_term.rs`](crates/tracett-core/src/core_term.rs) |
+| **WHNF** | *Weak Head Normal Form*: reduce only the outermost head of an expression enough to inspect its top constructor. | [`eval.rs`](crates/tracett-core/src/eval.rs) |
+| **NbE / Normalization** | Evaluating terms to canonical normal forms (bounded by a step **fuel** counter to guarantee termination). | [`eval.rs`](crates/tracett-core/src/eval.rs) |
+| **Conversion (`≡`)** | Checking whether two terms reduce to the same value (definitional equality). | [`eval.rs`](crates/tracett-core/src/eval.rs) |
+| **FFI (`libloading`)** | Calling C functions inside a shared library (`libz3.so`) directly from Rust memory without spawning a subprocess. | [`smt.rs`](crates/tracett-core/src/smt.rs) |
+| **Logit Masking** | Setting neural-network probabilities of grammar/scope-illegal next tokens to zero before sampling. | [`mask.rs`](crates/tracett-core/src/mask.rs) |

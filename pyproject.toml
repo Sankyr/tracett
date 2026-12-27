@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tracett"
+version = "0.1.0"
+description = "TraceTT v1.0-alpha Rust Track-A kernel and ~10M reasoning LM pipeline"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.maturin]
+manifest-path = "crates/tracett-py/Cargo.toml"
+python-source = "python"
+python-packages = ["tracett_lm"]
+module-name = "tracett_core"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

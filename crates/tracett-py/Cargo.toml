@@ -1,0 +1,13 @@
+[package]
+name = "tracett-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tracett_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+tracett-core = { path = "../tracett-core" }
+pyo3 = "0.30"

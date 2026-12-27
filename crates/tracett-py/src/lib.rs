@@ -1,0 +1,112 @@
+//! PyO3 / maturin bindings (`tracett_core`) exposing the TraceTT v1.0-alpha
+//! Rust Track-A kernel, 3-zone machine, tokenizer, and LL(2) logit mask to Python.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use ::tracett_core::machine::{MachineConfig, SearchMachine};
+use ::tracett_core::mask::compute_logit_mask;
+use ::tracett_core::printer::{reply_to_string, reply_tokens};
+use ::tracett_core::vocab::{
+    bytes_to_tokens, detokenize, tokenize, tokens_to_bytes, USED_VOCAB_SIZE, VOCAB_SIZE,
+};
+
+#[pyclass(name = "Session")]
+pub struct PySession {
+    inner: SearchMachine,
+}
+
+#[pymethods]
+impl PySession {
+    #[new]
+    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431))]
+    fn new(non_mutating_cap: usize, max_turns: usize, smt_timeout_ms: u32, fuzz_seed: u64) -> Self {
+        Self {
+            inner: SearchMachine::new(MachineConfig {
+                non_mutating_cap,
+                max_turns,
+                smt_timeout_ms,
+                fuzz_seed,
+            }),
+        }
+    }
+
+    /// Execute a command given as text and return the canonical reply string.
+    fn step_str(&mut self, cmd: &str) -> String {
+        let reply = self.inner.step_str(cmd);
+        reply_to_string(&reply)
+    }
+
+    /// Execute a command given as 1-byte token IDs and return `(reply_token_ids, reply_text)`.
+    fn step_tokens(&mut self, token_ids: Vec<u8>) -> PyResult<(Vec<u8>, String)> {
+        let toks = bytes_to_tokens(&token_ids)
+            .ok_or_else(|| PyValueError::new_err("invalid token ID (>= 252)"))?;
+        let reply = self.inner.step_tokens(&toks);
+        let rep_toks = reply_tokens(&reply);
+        Ok((tokens_to_bytes(&rep_toks), detokenize(&rep_toks)))
+    }
+
+    /// Return the live 3-zone snapshot as 1-byte token IDs (`<BOS> Z1 <Z2> Z2 <Z3> Z3 [<EOS>]`).
+    fn snapshot_tokens(&self) -> Vec<u8> {
+        tokens_to_bytes(&self.inner.snapshot_tokens())
+    }
+
+    /// Return the live 3-zone snapshot as readable text.
+    fn snapshot_text(&self) -> String {
+        self.inner.snapshot_text()
+    }
+
+    /// Compute the 256-entry boolean logit mask for the next command token.
+    fn logit_mask(&self, prefix_token_ids: Vec<u8>) -> PyResult<Vec<bool>> {
+        let toks = bytes_to_tokens(&prefix_token_ids)
+            .ok_or_else(|| PyValueError::new_err("invalid token ID in prefix"))?;
+        Ok(compute_logit_mask(&self.inner, &toks).to_vec())
+    }
+
+    #[getter]
+    fn terminated(&self) -> bool {
+        self.inner.terminated
+    }
+
+    #[getter]
+    fn succeeded(&self) -> bool {
+        self.inner.succeeded
+    }
+
+    #[getter]
+    fn total_turns(&self) -> usize {
+        self.inner.total_turns
+    }
+
+    #[getter]
+    fn tracked_axiom_count(&self) -> usize {
+        self.inner.state.tracked_axioms.len()
+    }
+
+    #[getter]
+    fn focus(&self) -> Option<usize> {
+        self.inner.state.focus
+    }
+}
+
+#[pyfunction]
+fn py_tokenize(text: &str) -> PyResult<Vec<u8>> {
+    let toks = tokenize(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(tokens_to_bytes(&toks))
+}
+
+#[pyfunction]
+fn py_detokenize(token_ids: Vec<u8>) -> PyResult<String> {
+    let toks = bytes_to_tokens(&token_ids)
+        .ok_or_else(|| PyValueError::new_err("invalid token ID (>= 252)"))?;
+    Ok(detokenize(&toks))
+}
+
+#[pymodule]
+fn tracett_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("VOCAB_SIZE", VOCAB_SIZE)?;
+    m.add("USED_VOCAB_SIZE", USED_VOCAB_SIZE)?;
+    m.add_class::<PySession>()?;
+    m.add_function(wrap_pyfunction!(py_tokenize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_detokenize, m)?)?;
+    Ok(())
+}
