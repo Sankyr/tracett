@@ -50,7 +50,8 @@ TraceTT/
 ├── pyproject.toml                      # Python package + maturin Rust extension config
 ├── docs/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
-│   ├── experiments/                    # Experiment & ablation reports (01–03)
+│   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
+│   ├── experiments/                    # Experiment & ablation reports (01–06)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── crates/
 │   ├── tracett-core/                   # Pure-Rust v1.0-alpha Track-A kernel
@@ -401,6 +402,8 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 ## Milestone 5 — Track B Expansion: Lean 4 `MetaM` Backend *(Planned / Next)*
 
 **Goal:** Once Track A validates the 10M + 3-zone + GRPO thesis, place a **Lean 4 `MetaM` server** behind the exact same frozen 252-token v11 protocol to unlock dependent-type theorem proving (`Nat`, `List`, `Reach`, `Inv`, `INTRO`, `IND` with `Eq` discrimination/injectivity, `RW`, `UNFOLD`—Spec Examples **6.2, 6.3, 6.6, 6.7, and 6.9**) without re-implementing a full CIC kernel and LRAT checker from scratch.
+
+> **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) before kicking off Milestone 5 or deeper OOD search (`k_fail ≥ 4`)—currently tracking **Hybrid `WIT` policies** (recency-only `WIT` in Zone 2, ephemeral Zone-3 `WIT`, and on-demand `WIT`).
 
 ---
 
