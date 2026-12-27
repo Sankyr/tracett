@@ -118,9 +118,13 @@ impl LibZ3 {
         let c_script = CString::new(script).map_err(|_| ErrCode::Unsup)?;
         let c_key = CString::new("timeout").unwrap();
         let c_val = CString::new(timeout_ms.to_string()).unwrap();
+        let c_rlimit_key = CString::new("rlimit").unwrap();
+        // Deterministic Z3 resource cap (~2M ticks ≈ <1s, prevents MBQI/NLSAT hangs while comfortably solving BV32/BV64)
+        let c_rlimit_val = CString::new("2000000").unwrap();
         unsafe {
             let cfg = (self.mk_config)();
             (self.set_param_value)(cfg, c_key.as_ptr(), c_val.as_ptr());
+            (self.set_param_value)(cfg, c_rlimit_key.as_ptr(), c_rlimit_val.as_ptr());
             let ctx = (self.mk_context)(cfg);
             (self.set_error_handler)(ctx, Some(noop_z3_error_handler));
             let res_ptr = (self.eval_smtlib2_string)(ctx, c_script.as_ptr());
@@ -981,10 +985,17 @@ impl<'a> SmtEncoder<'a> {
     fn infer_val_ftype(&mut self, t: &CoreTerm) -> Result<FType, ErrCode> {
         let tw = self.whnf_sharing(t)?;
         match tw {
-            CoreTerm::BoolLit(_) => Ok(FType::Bool),
-            CoreTerm::NatLit(_) => Ok(FType::Nat),
-            CoreTerm::IntLit(_) => Ok(FType::Int),
+            CoreTerm::BoolLit(_) | CoreTerm::Eqb(_, _, _) => Ok(FType::Bool),
+            CoreTerm::NatLit(_) | CoreTerm::Succ(_) | CoreTerm::Cost(_, _, _) => Ok(FType::Nat),
+            CoreTerm::IntLit(_) | CoreTerm::Ipos(_) | CoreTerm::Ineg(_) => Ok(FType::Int),
             CoreTerm::BvLit(w, _) => Ok(FType::Bv(w)),
+            CoreTerm::Bnot(c, _) => Ok(c.to_ftype()),
+            CoreTerm::BinOp(op, c, _, _) => {
+                if op.is_bool_result() { Ok(FType::Bool) } else { Ok(c.to_ftype()) }
+            }
+            CoreTerm::Zext(_, wo, _) | CoreTerm::Sext(_, wo, _) => Ok(FType::Bv(wo)),
+            CoreTerm::Extract(_, hi, lo, _) => Ok(FType::Bv(hi - lo + 1)),
+            CoreTerm::BvConcat(w1, w2, _, _) => Ok(FType::Bv(w1 + w2)),
             CoreTerm::Ctx(j) => {
                 if let Some((ft, _)) = self.ctx_vars.get(&j) {
                     Ok(ft.clone())
@@ -1010,6 +1021,17 @@ impl<'a> SmtEncoder<'a> {
                 _ => Err(ErrCode::Type),
             },
             CoreTerm::Ite(_, a, _) => self.infer_val_ftype(&a),
+            CoreTerm::Let(ty, def, body) => {
+                let ty_w = self.ev.whnf(&ty)?;
+                if let Some(ft) = FType::from_core(&ty_w) {
+                    self.local_vars.push((ft, Vec::new()));
+                    let res = self.infer_val_ftype(&body);
+                    self.local_vars.pop();
+                    res
+                } else {
+                    self.infer_val_ftype(&body.subst_loc_and_pop(&def))
+                }
+            }
             CoreTerm::Run(_, tb, _, Some(_)) => Ok(tb),
             _ => Err(ErrCode::Unsup),
         }
@@ -1152,9 +1174,11 @@ pub fn solve_smt(
         }
     }
 
-    // 4. Assemble SMT-LIB2 script
+    // 4. Assemble SMT-LIB2 script (include explicit :timeout and :rlimit so Z3_eval_smtlib2_string never hangs!)
     let mut script = String::new();
     script.push_str("(set-option :produce-models true)\n");
+    script.push_str(&format!("(set-option :timeout {})\n", timeout_ms));
+    script.push_str("(set-option :rlimit 1000000)\n");
     for d in &enc.decls {
         script.push_str(d);
         script.push('\n');
@@ -1231,19 +1255,21 @@ fn wrap_nested_lets(bindings: &[(String, String)], body: String) -> String {
 }
 
 fn is_prop_syntax(t: &CoreTerm) -> bool {
-    matches!(
-        t,
+    match t {
         CoreTerm::Bot
-            | CoreTerm::Top
-            | CoreTerm::And(_, _)
-            | CoreTerm::Or(_, _)
-            | CoreTerm::Not(_)
-            | CoreTerm::Iff(_, _)
-            | CoreTerm::Eq(_, _, _)
-            | CoreTerm::Eqv(_, _, _, _)
-            | CoreTerm::CmpProp(_, _, _, _)
-            | CoreTerm::Ex(_, _)
-    ) || matches!(t, CoreTerm::Pi(_, cod) if is_prop_syntax(cod))
+        | CoreTerm::Top
+        | CoreTerm::And(_, _)
+        | CoreTerm::Or(_, _)
+        | CoreTerm::Not(_)
+        | CoreTerm::Iff(_, _)
+        | CoreTerm::Eq(_, _, _)
+        | CoreTerm::Eqv(_, _, _, _)
+        | CoreTerm::CmpProp(_, _, _, _)
+        | CoreTerm::Ex(_, _) => true,
+        CoreTerm::Pi(_, cod) | CoreTerm::Let(_, _, cod) => is_prop_syntax(cod),
+        CoreTerm::Ite(_, th, _) => is_prop_syntax(th),
+        _ => false,
+    }
 }
 
 fn is_benign_inhabited(t: &CoreTerm) -> bool {

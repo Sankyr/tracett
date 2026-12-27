@@ -13,13 +13,16 @@ The walkthrough is organized around the project's **6 milestones** so you can tr
 ### Running the Test Suites
 
 ```bash
-# 1. Run the Rust kernel & worked-example tests (10 tests, ~60ms)
+# 1. Run all Rust kernel, worked-example, & soundness/DoS tests (20 tests, ~0.3s)
 cargo test --offline -p tracett-core
 
-# 2. Rebuild & install the Python extension into .venv (after editing Rust)
+# 2. Run the full Milestone 2 differential fuzzing gate (100K ground + 20K quantified)
+cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000 --quant 20000
+
+# 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 3. Run the Python PyO3 integration tests
+# 4. Run the Python PyO3 & regression test suite (5 tests, ~0.6s)
 .venv/bin/pytest -v
 ```
 
@@ -47,15 +50,18 @@ TraceTT/
 │   │   │   ├── fuzz.rs                 # O_FUZZ counterexample fuzzer
 │   │   │   ├── smt.rs                  # O_SMT SMT-LIB2 encoder + in-process Z3 FFI
 │   │   │   ├── machine.rs              # 3-zone transactional search machine (BACK/BAN/WIT)
-│   │   │   └── mask.rs                 # 256-token LL(2) + scope/arity logit mask
-│   │   └── tests/milestone1.rs         # Rust worked-example & invariant tests
+│   │   │   ├── mask.rs                 # 256-token LL(2) + scope/arity logit mask
+│   │   │   └── bin/diff_fuzz.rs        # 100K ground + 20K quantified differential fuzzer
+│   │   └── tests/
+│   │       ├── milestone1.rs           # Rust worked-example & invariant tests (10 tests)
+│   │       └── soundness_and_dos.rs    # Negative soundness, isolation, & anti-DoS gate (10 tests)
 │   └── tracett-py/
 │       └── src/lib.rs                  # PyO3 Python bindings (`import tracett_core`)
 ├── python/
 │   └── tracett_lm/                     # ~10M PyTorch/Triton LM, SFT, & GRPO (Milestones 3–4)
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Examples 6.1, 6.4, 6.5, 6.8)
-    └── diff_fuzz/                      # Differential fuzzing gate (Milestone 2)
+    └── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
 ```
 
 ---
@@ -212,7 +218,7 @@ When the model guesses a buggy circuit (like using logical shift `lshr` instead 
 
 #### 9. [`crates/tracett-core/src/smt.rs`](crates/tracett-core/src/smt.rs) — Z3 Backend (`O_SMT`)
 `O_SMT` proves (or refutes) first-order `FType` + `Prop` formulas by translating them into **SMT-LIB2** and calling Z3:
-- **In-process Z3 FFI (`LibZ3`)**: Uses `libloading` to dynamically open `.venv/.../libz3.so` once and call `Z3_eval_smtlib2_string` directly in-process (~0.1–0.5 ms per BV32 query, thread-safe fresh `Z3_context` per query, with a safe no-op error handler and automatic fallback to the `z3` CLI binary).
+- **In-process Z3 FFI (`LibZ3`)**: Uses `libloading` to dynamically open `.venv/.../libz3.so` once and call `Z3_eval_smtlib2_string` directly in-process (~0.1–0.5 ms per BV32 query, thread-safe fresh `Z3_context` per query, with a safe no-op error handler, explicit in-script `(set-option :timeout ...)` + `(set-option :rlimit 1000000)` anti-hang guards, and automatic fallback to the `z3` CLI binary).
 - **Sharing-preserving encoding (`SmtEncoder`)**:
   - Translates `let`, `c_let`, and `c_app` into scoped SMT `(let ...)` chains so DAG circuits never suffer exponential blowup.
   - Emits explicit zero-guards on `BV`/`Nat`/`Int` `div`/`mod` and `(>= n 0)` guards on every flattened `Nat` leaf (both Skolemized constants and `forall`/`exists` bound vars).
@@ -253,17 +259,39 @@ Wraps `SearchMachine` into a Python class `tracett_core.Session` (`step_str`, `s
 
 ---
 
-## Milestone 2 — Pre-RL Verification Gate *(Planned / Next)*
+## Milestone 2 — Pre-RL Verification Gate *(Complete)*
 
-**Goal:** Eliminate any discrepancy between `EVAL`/`decide` and Z3's `O_SMT` encoder *before* running Stage-2 RL (because in tracked-axiom mode, a single mismatch lets RL prove `Bot` and reward-hack).
+**Goal:** Eliminate any semantic discrepancy, soundness hole, or DoS/hang vector between `EVAL`/`decide` and Z3's `O_SMT` encoder *before* running Stage-2 RL.
 
-- **Tier 1 — Ground Differential Fuzzer (`100K+` formulas in `tests/diff_fuzz/`):** Randomly generates `BV` (`w = 1..64`), `Nat`, `Int`, `Bool`, `sig`, `let`, `c_let`, `c_app`, `zext`/`sext`/`extract`/`concat`, `div`/`mod` by `0`, `k >= w` shifts, and negative Euclidean `Int` `div`/`mod` expressions, asserting `EVAL(f) == Z3(f)` on every case.
-- **Tier 2 — Bounded-Domain Exhaustive Quantified Fuzzer (`20K+` formulas):** Generates nested `pi`/`ex` formulas over tiny domains (`Bool`, `BV2`/`BV3`, `Nat ∈ {0..3}`, `Int ∈ {-2..2}`) and checks an independent brute-force Rust truth evaluator against `O_SMT` to catch quantifier-guard, polarity, and DAG-sharing bugs.
-- **Negative Soundness & DoS Suite:** Automated stress tests for step/bit/AST/output caps (`E_FUEL`), unencoded context `E_TEST` (never `E_CONF`), `CALL Lk := O_SMT` empty-context isolation, and witness non-leakage across `BACK`.
+### Why Differential Fuzzing Is Mandatory Before RL
+In `v1.0-alpha`, `O_SMT` runs in **tracked-axiom mode** (we trust Z3's `unsat` verdict rather than checking an LRAT/Alethe proof inside the kernel). If even *one* operator differs between our Rust evaluator and our SMT-LIB2 encoder—say, `div x 0`, negative Euclidean `mod`, or a missing `Nat >= 0` quantifier guard—an RL policy will rapidly discover how to prove `Bot` and reward-hack every problem.
+
+**Differential fuzzing** catches these bugs automatically: generate hundreds of thousands of gnarly random formulas, run them through **two completely independent implementations** (our Rust evaluator / brute-force truth checker vs. our SMT-LIB2 encoder + Z3), and crash immediately if they ever disagree.
+
+### What Was Built & Verified
+
+1. **[`crates/tracett-core/src/bin/diff_fuzz.rs`](crates/tracett-core/src/bin/diff_fuzz.rs) — Multi-Threaded Two-Tier Differential Fuzzer**
+   - **Tier 1 — Ground `EVAL == Z3` (`100,000` formulas):** Generates random edge-case-weighted ground propositions across widths `w ∈ {1, 2, 3, 4, 7, 8, 13, 16, 32, 64}`, boundary literals (`0`, `1`, `INT_MIN`, `INT_MAX`, `-1`), `BV` `div`/`mod` by `0`, `k >= w` shifts, `zext`/`sext`/`extract`/`concat`, negative Euclidean `Int` `div`/`mod`, `ipos`/`ineg`, core `let`, non-dependent `sig`, `ite`, `c_let`, multi-output `c_app`, `run (ite ...)`, and `cost`. Asserts `EvalCtx::eval_ground_prop(p) == solve_smt(p)`.
+   - **Tier 2 — Bounded-Domain Exhaustive Quantified `BruteForce == Z3` (`20,000` decided formulas):** Generates 2–3 nested `pi`/`ex` formulas over tiny finite domains (`Bool`, `BV2`, `BV3`, `Nat ∈ {0..3}`, `Int ∈ {-2..2}`, nested `sig`s, core `let`s, and CPS-hoisted `c_app`s under both positive and negative polarities). Notice the key design trick: instead of adding test-only hacks to the SMT encoder, the generator bounds `Nat` directly in the formula via `(Le ^0 N3)` (and `Int` via `-2 <= ^0 <= 2`), which tests our real production `O_SMT` encoder's `>= 0` `Nat` guard end-to-end against a zero-shared-code Rust brute-force evaluator.
+2. **[`crates/tracett-core/tests/soundness_and_dos.rs`](crates/tracett-core/tests/soundness_and_dos.rs) — Tier-3 Negative Soundness & Anti-DoS Suite (`10` tests)**
+   - Verifies every Track-A soundness and DoS invariant from Spec Section 7: `ex` `fst`/`snd` rejection (`E_TYPE`); `Eq` K-reduction staying neutral under false `N0 = N1`; `> 8,192`-bit repeated-squaring cap, `EVAL` fuel cap, `> 2,048`-token `RES` cap, and `> 50,000`-node `O_SMT` AST cap (`E_FUEL`); `BV > 4096`, `concat > 4096`, `arity > 64`, `> 1024`-hex-digit literals, `Eq` on `Prop`/`Code`, and `pi Prop` rejections (`E_UNSUP`); unencoded context `sat` → `E_TEST`/`E_UNSUP` (never `E_CONF`) while benign unreferenced context preserves `E_CONF`; `CALL Lk := O_SMT` empty-context isolation; mismatched-domain `WIT` non-leakage + curried Case (b) `WIT` attachment; uncle/cut-escape/touched `FOCUS` guards, non-closed `LEARN` rejection, `8`-turn non-mutating cap, and `cap(64)` pruning of 1024-hex leaves.
+3. **[`tests/diff_fuzz/test_diff_fuzz_smoke.py`](tests/diff_fuzz/test_diff_fuzz_smoke.py) — Python Regression & Smoke Tests**
+   - Locks in regressions discovered during Milestone 2 through `tracett_core.Session` and runs a fast `diff_fuzz` smoke slice under `pytest`.
+
+### Real Bugs Caught & Fixed by Milestone 2
+Running the 120K+ fuzzer immediately paid for itself by catching three subtle bugs before RL ever touched the kernel:
+1. **`smt.rs::infer_val_ftype` missing `Let` and primitive ops:** Projecting `(fst ...)` / `(snd ...)` out of a core `let` returning a `sig` returned `E_UNSUP` instead of inferring the `sig` type. Fixed to handle all value constructors (`Let`, `Succ`, `Ipos`, `Ineg`, `BinOp`, `Eqb`, `Bnot`, `Zext`, `Sext`, `Extract`, `BvConcat`, `Cost`).
+2. **`smt.rs::is_prop_syntax` & `fuzz.rs::is_prop_core` not recursing through `Let`/`Ite`:** Implications `(-> (pi ... (let ...)) ...)` were misclassified as non-`Prop` domains and rejected `E_UNSUP`. Fixed to recurse through `Let` and `Ite`.
+3. **Z3 MBQI/NLSAT hang on quantified nonlinear `Int` `div`/`mod`:** `Z3_eval_smtlib2_string`'s internal `cmd_context` ignored `Z3_set_param_value(cfg, "rlimit", ...)`, causing a hard quantified NIA formula to hang past its soft timeout. Emitting `(set-option :timeout ...)` and `(set-option :rlimit 1000000)` directly in the SMT-LIB2 script eliminated hangs completely (offending formula now returns `unknown` → `E_FUEL` in `0.24s`).
+
+### Verified Gate Results
+- **Tier 1 (Ground `EVAL == Z3`):** `100,000 / 100,000` passed (`49,291` true, `50,709` false, **0 discrepancies**, 158s on 8 threads) + `5,000 / 5,000` post-`:rlimit` verification pass (`0` discrepancies, `0` unknowns).
+- **Tier 2 (Bounded-Domain Quantified `BruteForce == Z3`):** `20,000 / 20,000` decided passed (`11,436` true, `8,564` false, **0 discrepancies**, **0 hangs**, 37.3s on 8 threads; 8 undecidable quantified NIA `div`/`mod` formulas cleanly returned `E_FUEL` = 0.04%).
+- **Tier 3 + Re-Verification:** `20 / 20` Rust tests (`milestone1` + `soundness_and_dos`) and `5 / 5` Python `pytest` tests passing after rebuilding `tracett_core`.
 
 ---
 
-## Milestone 3 — Track-A Synthetic Pretraining / Stage 1 SFT *(Planned)*
+## Milestone 3 — Track-A Synthetic Pretraining / Stage 1 SFT *(Planned / Next)*
 
 **Goal:** Train the **~9.7M-parameter** decoder transformer from scratch on synthetic bitvector superoptimization search traces (under `python/tracett_lm/`).
 
@@ -304,3 +332,5 @@ Wraps `SearchMachine` into a Python class `tracett_core.Session` (`step_str`, `s
 | **Conversion (`≡`)** | Checking whether two terms reduce to the same value (definitional equality). | [`eval.rs`](crates/tracett-core/src/eval.rs) |
 | **FFI (`libloading`)** | Calling C functions inside a shared library (`libz3.so`) directly from Rust memory without spawning a subprocess. | [`smt.rs`](crates/tracett-core/src/smt.rs) |
 | **Logit Masking** | Setting neural-network probabilities of grammar/scope-illegal next tokens to zero before sampling. | [`mask.rs`](crates/tracett-core/src/mask.rs) |
+| **Differential Fuzzing** | Generating thousands of random formulas and asserting two independent evaluators (Rust `EVAL`/brute-force vs. Z3 `O_SMT`) always agree. | [`bin/diff_fuzz.rs`](crates/tracett-core/src/bin/diff_fuzz.rs) |
+| **`rlimit` (Resource Limit)** | Deterministic Z3 tick budget (`(set-option :rlimit 1000000)`) that cleanly aborts hard quantified queries with `E_FUEL` so workers never hang. | [`smt.rs`](crates/tracett-core/src/smt.rs) |

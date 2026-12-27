@@ -609,19 +609,21 @@ fn random_fval(ty: &FType, rng: &mut StdRng) -> FVal {
 }
 
 fn is_prop_core(t: &CoreTerm) -> bool {
-    matches!(
-        t,
+    match t {
         CoreTerm::Bot
-            | CoreTerm::Top
-            | CoreTerm::And(_, _)
-            | CoreTerm::Or(_, _)
-            | CoreTerm::Not(_)
-            | CoreTerm::Iff(_, _)
-            | CoreTerm::Eq(_, _, _)
-            | CoreTerm::Eqv(_, _, _, _)
-            | CoreTerm::CmpProp(_, _, _, _)
-            | CoreTerm::Ex(_, _)
-    ) || matches!(t, CoreTerm::Pi(_, cod) if is_prop_core(cod))
+        | CoreTerm::Top
+        | CoreTerm::And(_, _)
+        | CoreTerm::Or(_, _)
+        | CoreTerm::Not(_)
+        | CoreTerm::Iff(_, _)
+        | CoreTerm::Eq(_, _, _)
+        | CoreTerm::Eqv(_, _, _, _)
+        | CoreTerm::CmpProp(_, _, _, _)
+        | CoreTerm::Ex(_, _) => true,
+        CoreTerm::Pi(_, cod) | CoreTerm::Let(_, _, cod) => is_prop_core(cod),
+        CoreTerm::Ite(_, th, _) => is_prop_core(th),
+        _ => false,
+    }
 }
 
 fn unfold_transparent(ev: &mut EvalCtx<'_>, t: &CoreTerm) -> Result<CoreTerm, ErrCode> {
