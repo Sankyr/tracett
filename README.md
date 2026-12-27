@@ -22,7 +22,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (54 tests, ~15s)
+# 4. Run the full Python test suite on CPU (55 tests, ~15s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
@@ -382,7 +382,7 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 2. **[`python/tracett_lm/ablations.py`](python/tracett_lm/ablations.py) — Unified 4-Ablation Evaluation Harness**
    - Implements `evaluate_policy_batched`, `run_ablation_3zone_vs_flat` (Ablation a), `run_ablation_wit` (`strip_wit_from_tokens`, Ablation b), `run_ablation_arch` (`12l_256d` vs. `8l_320d`, Ablation c), and `run_ablation_grpo_sign_vs_naive` (Ablation d).
 
-3. **[`tests/lm/test_grpo_and_ablations.py`](tests/lm/test_grpo_and_ablations.py) — Milestone 4 & 4.5 CPU Unit Tests (`11` tests; `54/54` repo total)**
+3. **[`tests/lm/test_grpo_and_ablations.py`](tests/lm/test_grpo_and_ablations.py) — Milestone 4 & 4.5 CPU Unit Tests (`12` tests; `55/55` repo total)**
    - Verifies the full 6-role × 3-sign credit-assignment truth table, `WIT` stripping, `_EpisodeTracker` `RECOVERY_BACK` vs. `UNFORCED_BACK` relabeling on live `tracett_core.Session` traces, reward monotonicity, **exact on-policy log-prob parity (`max_diff < 1e-4`)** across standard, mixed-temperature (`--rollout-temps`), and post-`BAN` boosted (`--post-ban-temp`) turns, `GradualOODCurriculum` 3-rung stage transitions, AZR exclusion/frontier replay, and end-to-end CPU smoke runs of `train_grpo` and `ablations.py`.
 
 ### Experiment Reports (RTX 2070 SUPER)
@@ -393,6 +393,7 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 - **[Experiment 02 — Milestone 4 Core Scientific Ablations](docs/experiments/02_milestone4_core_ablations.md):** Full results for all 4 ablations — (d) Sign-Aware vs. Naive Rollback GRPO (confirming `BACK` collapse `8 -> 0` under naive GRPO), (a) 3-Zone vs. Flat CoT (`2.1×` fewer `E_TERM` errors), (b) `WIT` enabled vs. stripped (`2.4×` drop in `BACK` triggering without `WIT`), and (c) `12l_256d` vs. `8l_320d` (`+4.0%` `pass@1` with 403K fewer params).
 - **[Experiment 03 — Fresh `sft_v2` (`EVAL` Constant-Folding Offload) & Entropy-Regularized `grpo_v2`](docs/experiments/03_sft_v2_eval_offload_and_grpo_v2.md):** Jumps frozen held-out greedy `pass@1` from `89.0%` → **`98.0%`** (`92.3%` on `unary_bithack`, `97.5%` `pass@4`, `0.00%` `E_TERM`), and `grpo_v2_sign_aware` cuts duplicate `BAN` loops by `57%` (ID) / `41%` (OOD) and halves OOD `E_TERM` (`4.65% -> 2.23%`) with zero entropy collapse.
 - **[Experiment 04 — Milestone 4.5: Gradual Compositional OOD RLVR & Post-`BAN` Recovery (`grpo_v3`)](docs/experiments/04_ood_rlvr_curriculum.md):** Starting from `sft_v2` (`G=16`, 3-rung `GradualOODCurriculum`, `--rollout-temps 0.9,1.25`, `--post-ban-temp 1.3`, 2,400 live episodes), boosts disjoint Rung-1 OOD compositions **`71.4% -> 79.5%` `pass@1`** (`75.0% -> 82.1%` `pass@4`; `r1_bor_bor_mul_pow2`: `56.2% -> 100.0%`), lifts frozen OOD 60 greedy `pass@1` **`8.3% -> 10.0%`** (`ood_bithack_mask_compose`: `50% -> 60%`) while eliminating OOD greedy `E_TERM` (`4.65% -> 0.00%`), cuts OOD `dup_ban` by **47%** (`333 -> 175`), unlocks `25` live post-`BACK` recoveries during RL (up to `10/10` in a single batch), and holds **`98.0%` greedy `pass@1` (`0.00%` `E_TERM`)** on frozen `sft_v1`.
+- **[Experiment 05 — Forced-Recovery Ablation (3-Zone + `WIT` vs. 3-Zone no-`WIT` vs. Flat CoT)](docs/experiments/05_forced_recovery_3zone_wit.md):** Across 100 stratified held-out forced-recovery problems (`51` `E_TEST` + `49` `E_CONF`, both `post_back` and `pre_back` entries, 24 arms / 6,000 episodes), both `sft_v2` and `grpo_v3` emit `BACK` **`100.0%`** autonomously with **`0.0%`** banned-attempt repetition and recover to **`98.0%` greedy `pass@1`** (`grpo_v3` **`98.5%` `pass@1` / `100.0%` `pass@4`**, `0.00%` `E_TERM`), whereas stripping `WIT` drops recovery by **-7% to -9%** (`-70%` to `-80%` on child-`BACK` `modular_cut`) and **Flat CoT collapses recovery by -47% to -54%** (`51.0%` / `44.0%`, `E_TERM` `32%–43%`, `+37%–43%` peak context tokens).
 
 ---
 

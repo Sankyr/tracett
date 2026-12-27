@@ -595,6 +595,7 @@ def collect_batched_rollouts(
     strip_wit: bool = False,
     flat_cot: bool = False,
     disable_back: bool = False,
+    allow_back_in_flat: bool = False,
     seed: int = 0,
     smt_timeout_ms: int = 3000,
 ) -> list[list[EpisodeRollout]]:
@@ -625,9 +626,10 @@ def collect_batched_rollouts(
     tracker_base_temps: list[float] = []
     for prob in problems:
         setup_cmds = prob["setup_cmds"]
+        forced_prefix_cmds = prob.get("forced_prefix_cmds") or []
         for g_idx in range(group_size):
             sess = tracett_core.Session(
-                max_turns=max(128, max_turns + len(setup_cmds) + 4),
+                max_turns=max(128, max_turns + len(setup_cmds) + len(forced_prefix_cmds) + 4),
                 smt_timeout_ms=smt_timeout_ms,
             )
             for cmd in setup_cmds:
@@ -635,12 +637,29 @@ def collect_batched_rollouts(
                 if rep.startswith("FAIL"):
                     raise ValueError(f"Setup command failed for {prob['id']}: {cmd!r} -> {rep!r}")
             init_snap = list(sess.snapshot_tokens())
+            flat_hist = list(init_snap)
+            seen_bans_init: set[str] = set()
+            had_fail_init = False
+            for fcmd in forced_prefix_cmds:
+                ftoks = list(tracett_core.py_tokenize(fcmd))
+                rep_raw, rep_txt = sess.step_tokens(ftoks)
+                rep_toks = list(rep_raw)
+                flat_hist.extend(ftoks)
+                flat_hist.append(NEWLINE_ID)
+                flat_hist.extend(rep_toks)
+                flat_hist.append(NEWLINE_ID)
+                if rep_toks and rep_toks[0] == FAIL_ID:
+                    had_fail_init = True
+                if rep_toks and rep_toks[0] == BAN_ID:
+                    seen_bans_init.add(rep_txt)
             trackers.append(
                 _EpisodeTracker(
                     problem_id=prob["id"],
                     family=prob["family"],
                     session=sess,
-                    flat_history=init_snap,
+                    flat_history=flat_hist,
+                    seen_bans=seen_bans_init,
+                    had_fail=had_fail_init,
                 )
             )
             tracker_base_temps.append(group_temps[g_idx])
@@ -725,7 +744,11 @@ def collect_batched_rollouts(
                         if not cmd_prefixes[bi]:
                             if mask[FOCUS_ID] and not any(tr.session.logit_mask([FOCUS_ID])):
                                 mask[FOCUS_ID] = False
-                            if mask[BACK_ID] and (zone3_empties[bi] or disable_back or flat_cot):
+                            if mask[BACK_ID] and (
+                                zone3_empties[bi]
+                                or disable_back
+                                or (flat_cot and not allow_back_in_flat)
+                            ):
                                 mask[BACK_ID] = False
                         if not any(mask):
                             finished_cmd[bi] = True

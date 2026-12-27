@@ -16,9 +16,12 @@ import argparse
 import copy
 import json
 from pathlib import Path
+import random
+import re
 from typing import Any
 
 import torch
+import tracett_core
 
 from tracett_lm.grpo import EpisodeRollout, collect_batched_rollouts, train_grpo
 from tracett_lm.model import ModelConfig, TraceTTLM
@@ -151,6 +154,256 @@ def evaluate_policy_batched(
     report["k"] = k
     report["strip_wit"] = strip_wit
     report["flat_cot"] = flat_cot
+    report["per_family"] = {fam: summarize_groups(gs) for fam, gs in sorted(by_family.items())}
+    return report
+
+
+# ============================================================================
+# Experiment 05: Forced-Recovery Ablation (3-Zone+WIT vs no-WIT vs Flat CoT)
+# ============================================================================
+
+_OP_SWAPS: tuple[tuple[str, str], ...] = (
+    ("c_op ashr", "c_op lshr"),
+    ("c_op lshr", "c_op ashr"),
+    ("c_op band", "c_op bor"),
+    ("c_op bor", "c_op band"),
+    ("c_op add", "c_op sub"),
+    ("c_op sub", "c_op add"),
+    ("c_op bxor", "c_op bor"),
+    ("c_op zext", "c_op sext"),
+    ("c_op sext", "c_op zext"),
+    ("c_op mul", "c_op add"),
+)
+
+_BV_CONST_RE = re.compile(r"\(bv (BV(?:8|16|32|64)) (N\d+|<[0-9A-F]+>)\)")
+
+
+def _parse_nat_tok(tok: str) -> int:
+    if tok.startswith("N"):
+        return int(tok[1:])
+    return int(tok[1:-1], 16)
+
+
+def _fmt_nat_tok(n: int) -> str:
+    return f"N{n}" if n <= 15 else f"<{n:X}>"
+
+
+def _generate_candidate_wrong_steps(gold_step_cmd: str) -> list[str]:
+    """Produce realistic single-mutation variants of a gold `STEP` command."""
+    cands: list[str] = []
+    # 1. Semantic operator swaps (e.g., ashr <-> lshr, band <-> bor, add <-> sub)
+    for src, dst in _OP_SWAPS:
+        if src in gold_step_cmd:
+            mutated = gold_step_cmd.replace(src, dst, 1)
+            if mutated != gold_step_cmd and mutated not in cands:
+                cands.append(mutated)
+    # 2. Swap two extract slices (cross_width byte/halfword swap mistakes)
+    ext_matches = list(re.finditer(r"\(c_op extract (?:N\d+|<[0-9A-F]+>) (?:N\d+|<[0-9A-F]+>)", gold_step_cmd))
+    if len(ext_matches) >= 2:
+        a, b = ext_matches[0].group(0), ext_matches[1].group(0)
+        if a != b:
+            mutated = gold_step_cmd.replace(a, b, 1)
+            if mutated not in cands:
+                cands.append(mutated)
+    # 3. Off-by-1 / bit-flip mutation on a BV constant (shift amount or folded literal)
+    bv_widths = {"BV8": 8, "BV16": 16, "BV32": 32, "BV64": 64}
+    for m in _BV_CONST_RE.finditer(gold_step_cmd):
+        bvt, ntok = m.group(1), m.group(2)
+        w = bv_widths[bvt]
+        mask = (1 << w) - 1
+        val = _parse_nat_tok(ntok)
+        for delta in (1, -1, 2):
+            nv = (val + delta) & mask
+            if nv != val:
+                rep = f"(bv {bvt} {_fmt_nat_tok(nv)})"
+                mutated = gold_step_cmd[: m.start()] + rep + gold_step_cmd[m.end() :]
+                if mutated not in cands:
+                    cands.append(mutated)
+                    break
+    return cands
+
+
+def build_forced_recovery_problems(
+    eval_jsonl_path: str | Path,
+    *,
+    n_problems: int = 100,
+    family_targets: dict[str, int] | None = None,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build stratified forced-recovery benchmark items from held-out `eval_problems.jsonl`.
+
+    Each item includes kernel-verified `pre_back_cmds` and `post_back_cmds` prefixes where
+    a realistic mutated first attempt triggers `O_FUZZ` (`FAIL E_TEST WIT [...]`, ~50%)
+    or `O_SMT` (`FAIL E_CONF WIT [...]`, ~50%).
+    """
+    if family_targets is None:
+        family_targets = {
+            "unary_bithack": 40,
+            "multi_arg_dag": 25,
+            "cross_width": 25,
+            "modular_cut": 10,
+        }
+    all_rows = load_eval_problems(eval_jsonl_path)
+    by_fam: dict[str, list[dict[str, Any]]] = {}
+    for row in all_rows:
+        by_fam.setdefault(row["family"], []).append(row)
+
+    rng = random.Random(seed)
+    items: list[dict[str, Any]] = []
+    fail_mode_idx = 0
+
+    for fam, target_cnt in family_targets.items():
+        pool = list(by_fam.get(fam, []))
+        got = 0
+        for row in pool:
+            if got >= target_cnt:
+                break
+            setup = row["setup_cmds"]
+            gold = row["gold_cmds"]
+
+            # Identify target STEP command and TRY command
+            if len(gold) >= 3 and gold[0].startswith("STEP @0") and ":= ?1" not in gold[0] and gold[1].startswith("TRY ?0"):
+                prefix_before: list[str] = []
+                gold_step = gold[0]
+                try_cmd = gold[1]
+                back_cmd = "BACK @0"
+            elif len(gold) >= 4 and gold[0].startswith("STEP @0") and gold[1].startswith("STEP @1") and gold[2].startswith("TRY ?0"):
+                prefix_before = [gold[0]]
+                gold_step = gold[1]
+                try_cmd = gold[2]
+                back_cmd = "BACK @1"
+            else:
+                continue
+
+            wrong_cands = _generate_candidate_wrong_steps(gold_step)
+            rng.shuffle(wrong_cands)
+            prefer_smt = (fail_mode_idx % 2) == 1
+
+            chosen = None
+            for w_step in wrong_cands:
+                # Verify against real tracett_core.Session
+                for use_smt in ([True, False] if prefer_smt else [False, True]):
+                    fail_cmd = "CALL ?1 := O_SMT" if use_smt else "CALL _ := O_FUZZ ?1"
+                    expected_err = "FAIL E_CONF" if use_smt else "FAIL E_TEST"
+                    sess = tracett_core.Session()
+                    ok = True
+                    for c in setup + prefix_before + [w_step, try_cmd]:
+                        if sess.step_str(c).startswith("FAIL"):
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    rep = sess.step_str(fail_cmd)
+                    if rep.startswith(expected_err) and "WIT [" in rep:
+                        ban_rep = sess.step_str(back_cmd)
+                        if ban_rep.startswith("BAN") and "WIT [" in ban_rep:
+                            chosen = {
+                                "id": row["id"],
+                                "family": fam,
+                                "setup_cmds": setup,
+                                "wrong_step_cmd": w_step,
+                                "gold_step_cmd": gold_step,
+                                "back_cmd": back_cmd,
+                                "fail_kind": "E_CONF" if use_smt else "E_TEST",
+                                "pre_back_cmds": prefix_before + [w_step, try_cmd, fail_cmd],
+                                "post_back_cmds": prefix_before + [w_step, try_cmd, fail_cmd, back_cmd],
+                            }
+                            break
+                if chosen is not None:
+                    break
+
+            if chosen is not None:
+                items.append(chosen)
+                fail_mode_idx += 1
+                got += 1
+
+    return items[:n_problems]
+
+
+def evaluate_forced_recovery_condition(
+    model: TraceTTLM,
+    items: list[dict[str, Any]],
+    *,
+    entry: str,  # "post_back" | "pre_back"
+    condition: str,  # "three_zone_wit" | "three_zone_no_wit" | "flat_cot"
+    k: int = 1,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    max_turns: int = 14,
+    batch_problems: int = 10,
+    device: str | torch.device = "cuda",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run one (entry × condition) arm of Experiment 05 Forced-Recovery Ablation."""
+    assert entry in ("post_back", "pre_back")
+    assert condition in ("three_zone_wit", "three_zone_no_wit", "flat_cot")
+
+    strip_wit = condition == "three_zone_no_wit"
+    flat_cot = condition == "flat_cot"
+    prefix_key = "post_back_cmds" if entry == "post_back" else "pre_back_cmds"
+
+    probs = [
+        {
+            "id": it["id"],
+            "family": it["family"],
+            "setup_cmds": it["setup_cmds"],
+            "forced_prefix_cmds": it[prefix_key],
+        }
+        for it in items
+    ]
+
+    all_groups: list[list[EpisodeRollout]] = []
+    by_family: dict[str, list[list[EpisodeRollout]]] = {}
+    reproposed_wrong_eps = 0
+    emitted_back_eps = 0
+    total_eps = 0
+
+    for start in range(0, len(probs), batch_problems):
+        chunk_p = probs[start : start + batch_problems]
+        chunk_it = items[start : start + batch_problems]
+        groups = collect_batched_rollouts(
+            model,
+            chunk_p,
+            group_size=k,
+            device=device,
+            max_turns=max_turns,
+            max_cmd_tokens=140,
+            temperature=temperature,
+            top_p=top_p,
+            use_mask=True,
+            strip_wit=strip_wit,
+            flat_cot=flat_cot,
+            allow_back_in_flat=True,
+            seed=seed + start,
+        )
+        for it, g in zip(chunk_it, groups):
+            all_groups.append(g)
+            by_family.setdefault(it["family"], []).append(g)
+            wrong_norm = tracett_core.py_detokenize(
+                list(tracett_core.py_tokenize(it["wrong_step_cmd"]))
+            ).strip()
+            for ep in g:
+                total_eps += 1
+                if ep.had_back:
+                    emitted_back_eps += 1
+                reproposed = False
+                for turn in ep.turns:
+                    cmd_txt = tracett_core.py_detokenize(turn.cmd_tokens).strip()
+                    if cmd_txt == wrong_norm:
+                        reproposed = True
+                        break
+                if reproposed:
+                    reproposed_wrong_eps += 1
+
+    report = summarize_groups(all_groups)
+    report["entry"] = entry
+    report["condition"] = condition
+    report["k"] = k
+    report["temperature"] = temperature
+    report["total_episodes"] = total_eps
+    report["reproposed_wrong_rate"] = reproposed_wrong_eps / float(max(1, total_eps))
+    report["reproposed_wrong_eps"] = reproposed_wrong_eps
+    report["emitted_back_rate"] = emitted_back_eps / float(max(1, total_eps))
     report["per_family"] = {fam: summarize_groups(gs) for fam, gs in sorted(by_family.items())}
     return report
 

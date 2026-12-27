@@ -13,6 +13,8 @@ import torch
 import tracett_core
 
 from tracett_lm.ablations import (
+    build_forced_recovery_problems,
+    evaluate_forced_recovery_condition,
     evaluate_policy_batched,
     run_ablation_3zone_vs_flat,
     run_ablation_grpo_sign_vs_naive,
@@ -462,4 +464,69 @@ def test_gradual_ood_curriculum_rungs_and_dynamic_advancement(tmp_path: Path) ->
     )
     assert res["num_steps"] == 1
     assert "curriculum_stage" in res["history"][0]
+
+
+def test_forced_recovery_ablation_cpu(tmp_path: Path) -> None:
+    """Verify Experiment 05 forced-recovery builder & all 3 conditions (3-zone+WIT, no-WIT, Flat CoT)."""
+    eval_file = tmp_path / "mini_eval.jsonl"
+    rows = [
+        {
+            "id": "u0",
+            "family": "unary_bithack",
+            "setup_cmds": [
+                "LEARN L0 : (-> BV8 BV8) := (lam BV8 (ite (sltb ^0 (bv BV8 N0)) (bv BV8 N0) ^0))",
+                "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N4)))",
+            ],
+            "gold_cmds": [
+                "STEP @0 : (Code BV8 BV8) := (c_op band (c_var N0) (c_op bnot (c_op ashr (c_var N0) (c_const (bv BV8 N7)))))",
+                "TRY ?0 := (pair @0 (pair ?1 ?2))",
+                "CALL ?1 := O_SMT",
+                "TRY ?2 := decide",
+                "QED",
+            ],
+        },
+        {
+            "id": "u1",
+            "family": "unary_bithack",
+            "setup_cmds": [
+                "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N3)))",
+                "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))",
+            ],
+            "gold_cmds": [
+                "STEP @0 : (Code BV8 BV8) := (c_op add (c_var N0) (c_const (bv BV8 N3)))",
+                "TRY ?0 := (pair @0 (pair ?1 ?2))",
+                "CALL ?1 := O_SMT",
+                "TRY ?2 := decide",
+                "QED",
+            ],
+        },
+    ]
+    eval_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    items = build_forced_recovery_problems(
+        eval_file, n_problems=2, family_targets={"unary_bithack": 2}, seed=42
+    )
+    assert len(items) == 2
+    assert {it["fail_kind"] for it in items} == {"E_TEST", "E_CONF"}
+
+    model = _make_tiny_model(seed=51)
+    r_3z = evaluate_forced_recovery_condition(
+        model, items, entry="post_back", condition="three_zone_wit", k=1, temperature=0.0, max_turns=2, device="cpu"
+    )
+    r_nw = evaluate_forced_recovery_condition(
+        model, items, entry="post_back", condition="three_zone_no_wit", k=1, temperature=0.0, max_turns=2, device="cpu"
+    )
+    r_fl = evaluate_forced_recovery_condition(
+        model, items, entry="post_back", condition="flat_cot", k=1, temperature=0.0, max_turns=2, device="cpu"
+    )
+    # Prompt length ordering on post_back: flat_cot > three_zone_wit > three_zone_no_wit
+    assert r_fl["avg_peak_prompt_tokens"] > r_3z["avg_peak_prompt_tokens"] > r_nw["avg_peak_prompt_tokens"]
+    assert "reproposed_wrong_rate" in r_3z and "emitted_back_rate" in r_3z
+
+    # Also verify pre_back entry runs cleanly across conditions
+    r_pre = evaluate_forced_recovery_condition(
+        model, items, entry="pre_back", condition="flat_cot", k=1, temperature=0.0, max_turns=2, device="cpu"
+    )
+    assert r_pre["num_problems"] == 2
+
 
