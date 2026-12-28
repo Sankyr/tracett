@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (86 tests: 63 Track-A + 23 Track-B, ~25s)
+# 4. Run the full Python test suite on CPU (91 tests: 63 Track-A + 28 Track-B, ~28s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3 Track A & Milestone 5.3 Track B)
@@ -36,12 +36,16 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 .venv/bin/python -m tracett_lm.eval_track_b --checkpoint checkpoints/sft_track_b_plain_12l_256d.pt \
   --data-dir data/track_b_v1 --out-json checkpoints/exp09_track_b_sft.json --device cuda
 
-# 6. Stage-2 Sign-Aware GRPO & Scientific Ablations (Milestone 4)
+# 6. Stage-2 Sign-Aware GRPO & Scientific Ablations (Milestone 4 Track A & Milestone 5.4 Track B)
 .venv/bin/python -m tracett_lm.grpo --sft-checkpoint checkpoints/sft_12l_256d.pt \
   --out checkpoints/grpo_sign_aware.pt --eval-exclude data/sft_v1/eval_problems.jsonl \
   --rollback-mode sign_aware --steps 40 --problems-per-step 4 --group-size 4 --device cuda
-.venv/bin/python -m tracett_lm.ablations --checkpoint checkpoints/grpo_sign_aware.pt \
-  --eval-file data/sft_v1/eval_problems.jsonl --ablations 3zone wit grpo_sign arch --device cuda
+.venv/bin/python -m tracett_lm.grpo --sft-checkpoint checkpoints/sft_track_b_plain_12l_256d.pt \
+  --out checkpoints/grpo_track_b_plain_12l_256d.pt --backend lean --wit-policy latest_1 \
+  --rollback-mode sign_aware --curriculum track_b_ood --eval-exclude data/track_b_v1/eval_problems.jsonl \
+  --eval-exclude data/track_b_v1/ood_eval_problems.jsonl --steps 50 --problems-per-step 3 --group-size 16 \
+  --lr 4e-5 --kl-beta 0.015 --entropy-coef 0.005 --rollout-temps 0.9,1.25 --post-ban-temp 1.3 --device cuda
+.venv/bin/python -m tracett_lm.eval_phase54 --device cuda
 
 # 7. Launch the Interactive Local TraceTT Language Workbench (Track A Rust + Track B Lean 4, http://127.0.0.1:8765)
 .venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765
@@ -59,7 +63,7 @@ TraceTT/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
 │   ├── MILESTONE5_HANDOFF.md           # Milestone 5 Track-B Lean 4 implementation plan
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
-│   ├── experiments/                    # Experiment & ablation reports (01–09)
+│   ├── experiments/                    # Experiment & ablation reports (01–10)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── lean/                               # Pure Lean 4 core Track-B MetaM server (zero Mathlib)
 │   ├── lean-toolchain                  # Pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`)
@@ -99,7 +103,9 @@ TraceTT/
 │       ├── sft.py                      # Packed masked Stage-1 SFT trainer (fp16/CUDA/compile)
 │       ├── eval_bench.py               # KV-cached logit-masked rollout solver & benchmark
 │       ├── eval_track_b.py             # Experiment 09 Track-B full-set ID/OOD & Hybrid WIT ablation runner
-│       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + AZR curriculum (Track A + B)
+│       ├── lean_bench_transfer.py      # 30 curated Lean 4 Init.Core / Init.Data.Nat / Init.Data.List & Inv transfer theorems
+│       ├── eval_phase54.py             # Experiment 10 Track-B GRPO head-to-head & Lean 4 transfer evaluator
+│       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + AZR/Gradual OOD curricula (Track A + B)
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
 │       ├── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
 │       ├── workbench.py                # Interactive HTTP workbench backend (Track A + Lean 4 Track B), pretty-printer, & model assistant
@@ -107,7 +113,7 @@ TraceTT/
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO, ablations, & workbench (74 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B), ablations, & workbench (79 tests)
 ```
 
 ---
@@ -423,7 +429,7 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 
 ---
 
-## Milestone 5 — Track B Expansion: Lean 4 `MetaM` Backend *(In Progress — Phase 5.0–5.3 Complete)*
+## Milestone 5 — Track B Expansion: Lean 4 `MetaM` Backend *(Complete — Phases 5.0–5.4)*
 
 **Goal:** Place a pure Lean 4 `MetaM` verification server behind the exact same frozen 252-token v11 protocol, unified Rust 3-zone `BACK`/`BAN`/`WIT` machine, and 256-token LL(2) logit mask to unlock dependent-type theorem proving (`Nat`, `List`, `Reach`, `Inv`, `INTRO`, `IND` with `Eq` discrimination/injectivity, `RW`, `UNFOLD`—Spec Examples **6.2, 6.3, 6.6, 6.7, and 6.9**) without re-implementing a full CIC kernel from scratch.
 
@@ -453,7 +459,15 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
   - **Full Held-Out Track-B OOD (`n = 180`, zero-shot):** **90 / 180 (`50.0%`, 95% CI `[42.8%, 57.2%]`)** — `30/30` on `ood_nat_nested_add_zero`, `ood_list_len_concat_assoc`, and `ood_reach_three_branch_inv`, leaving `ood_double_unfold_nat`, `ood_list_triple_concat_nil`, and `ood_prop_four_var_cases` as a clean unsaturated frontier for Phase 5.4 RLVR.
   - **Hybrid `WIT` Policy Ablation (`reach_invariants`, `n = 100`, `k_fail ∈ {0..4}`):** Zero-shot **`wit_policy="latest_1"`** matches `wit_policy="all"` identically at `k_fail = 0` (`100/100`), `k_fail = 1` (`86/100`), and `k_fail = 4` (`89/100`, `b=0, c=0, p=1.00`) while cutting peak prompt length `-13.1%` (`479.7 → 416.8` tokens), improving throughput (`2.45 → 2.63 ep/s`), and avoiding the eval-time format-shift drop of `wit_policy="none"` (`29%–62%`, `p < 1e-8`).
 
-**Next (Phase 5.4):** Stage-2 Sign-Aware GRPO on Track B targeting permuted-premise `prop_logic` + the 3 unsolved OOD compositional templates with `wit_policy="latest_1"` and live post-`BAN` exploration.
+### Phase 5.4 — Stage-2 Track-B Sign-Aware GRPO & Real Lean 4 `Init.Core`/`Init.Data` Transfer *(Complete)*
+
+- **Domain-Aware Oracle Gating & 3-Rung Track-B Curriculum ([`python/tracett_lm/grpo.py`](python/tracett_lm/grpo.py)):** Penalizes `O_SMT` shortcuts on pure inductive/propositional families while keeping `O_SMT` free on `reach_invariants`/`StateSpace.Inv`, pairs `--backend lean --wit-policy latest_1` with `TrackBGradualOODCurriculum` (strictly excluding frozen ID `500`, OOD `180`, Spec `5`, and the 30 Lean 4 transfer theorems), and verifies `max_diff < 1e-4` on-policy log-prob parity across mixed-temperature + post-`BAN` Lean 4 rollouts.
+- **[`python/tracett_lm/lean_bench_transfer.py`](python/tracett_lm/lean_bench_transfer.py) & [`python/tracett_lm/eval_phase54.py`](python/tracett_lm/eval_phase54.py):** Curates 30 named Lean 4 standard library theorems (`Init.Core.Prop`, `Init.Data.Nat`, `Init.Data.List`, and `StateSpace.Inv`), verified 100% in Lean 4 with 0 tracked axioms on pure kernel proofs.
+- **[Experiment 10 — Track-B Sign-Aware GRPO & Real Lean 4 Transfer](docs/experiments/10_track_b_grpo_and_lean_transfer.md):**
+  - Trained `checkpoints/grpo_track_b_plain_12l_256d.pt` (`50` steps, `2,400` live Lean 4 episodes, `wit_policy="latest_1"`) in **25m 13s** (`2.10 GB` peak VRAM), achieving **`80` live post-`BACK` recoveries** (`3.2×` Track-A `grpo_v3`).
+  - **Real Lean 4 `Init.Core`/`Init.Data` Transfer (`n = 30`, strictly unseen):** Jumped **`46.7% → 70.0%` greedy `pass@1`** (`14/30 → 21/30`, **`+23.3%`**, exact paired McNemar `b=7, c=0, p=0.0156`) and **`53.3% → 76.7%` `pass@4`** (`16/30 → 23/30`, `b=7, c=0, p=0.0156`), with **0 regressions** and **`0` tracked axioms** across all `17/26` solved pure-kernel proofs (`Nat.zero_add`, `Nat.add_zero`, `Nat.mul_one`, `List.nil_append`, `List.append_nil`, `List.cons_inj_head`, `StateSpace.Counter.*`).
+  - **Disjoint Track-B R1+R2 Generalization (`n = 130`):** Jumped **`47.7% → 68.5%` greedy `pass@1`** (`62/130 → 89/130`, **`+20.8%`**, `b=35, c=8, p=4.19e-5`), tripling greedy post-`BACK` recovery (`13.2% → 41.2%`).
+  - **Zero ID Regression:** Preserved **5/5** Spec Worked Examples (`0.00%` `E_TERM`), **`95.0%` (`475/500`)** Frozen ID `500` (`100%` on `nat_induction`, `list_induction`, `reach_invariants`), and **`50.0%` (`90/180`)** Frozen OOD `180` while eliminating OOD greedy `E_TERM` (`2.21% → 0.00%`).
 
 > **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) and [`docs/MILESTONE5_HANDOFF.md`](docs/MILESTONE5_HANDOFF.md).
 

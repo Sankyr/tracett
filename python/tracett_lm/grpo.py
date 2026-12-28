@@ -480,7 +480,7 @@ class _EpisodeTracker:
                     return idx
         return None
 
-    def finalize(self, *, max_turns: int) -> EpisodeRollout:
+    def finalize(self, *, max_turns: int, backend: str = "track_a") -> EpisodeRollout:
         succeeded = bool(self.session.succeeded)
         ep = EpisodeRollout(
             problem_id=self.problem_id,
@@ -500,18 +500,32 @@ class _EpisodeTracker:
             tracked_axiom_count=int(self.session.tracked_axiom_count),
             final_snapshot=self.session.snapshot_text(),
         )
-        ep.reward = compute_episode_reward(ep, max_turns=max_turns)
+        ep.reward = compute_episode_reward(ep, max_turns=max_turns, backend=backend)
         return ep
 
 
-def compute_episode_reward(ep: EpisodeRollout, *, max_turns: int = 24) -> float:
+def compute_episode_reward(
+    ep: EpisodeRollout,
+    *,
+    max_turns: int = 24,
+    backend: str = "track_a",
+) -> float:
     """Domain-aware verifiable reward (Spec Section 7).
 
-    Zero O_SMT penalty on opaque BV leaf goals (sole v1.0 prover).
-    Clean solves always earn >= recovered solves (preventing fake-mistake hacking),
-    while failed episodes penalize repeated identical BANs and unforced BACK thrashing.
+    - Track A (`backend="track_a"`): Zero O_SMT penalty on opaque BV leaf goals (sole v1.0 prover).
+    - Track B (`backend="lean"`): Zero O_SMT penalty on state-space invariant families
+      (`reach_invariants`, `ood_reach_*`, `tb_r1_reach_*`, `StateSpace.*`); heavy penalty
+      on tracked `O_SMT` axioms in pure inductive/propositional families so the policy learns
+      genuine `IND`/`RW`/`UNFOLD`/`TRY` Lean kernel proofs instead of oracle shortcuts.
+    - Clean solves always earn >= recovered solves (preventing fake-mistake hacking),
+      while failed episodes penalize repeated identical BANs and unforced BACK thrashing.
     """
     if ep.succeeded:
+        if backend == "lean" and ep.tracked_axiom_count > 0:
+            fam_l = ep.family.lower()
+            allow_smt = ("reach" in fam_l) or ("statespace" in fam_l) or ("inv" in fam_l)
+            if not allow_smt:
+                return max(0.0, 0.15 - 0.10 * float(ep.tracked_axiom_count))
         brevity = 0.10 * max(0.0, 1.0 - max(0, len(ep.turns) - 4) / float(max(1, max_turns)))
         return 1.0 + brevity
     # Failed episode shaping: penalize repeating banned proposals & unforced rollbacks
@@ -846,7 +860,10 @@ def collect_batched_rollouts(
     groups: list[list[EpisodeRollout]] = []
     idx = 0
     for _ in problems:
-        group = [trackers[idx + g].finalize(max_turns=max_turns) for g in range(group_size)]
+        group = [
+            trackers[idx + g].finalize(max_turns=max_turns, backend=backend)
+            for g in range(group_size)
+        ]
         idx += group_size
         # Compute group-normalized advantages
         rewards = [ep.reward for ep in group]
@@ -1407,6 +1424,370 @@ class GradualOODCurriculum:
             self.stage = 0
 
 
+# ============================================================================
+# Milestone 5 Phase 5.4: Track-B 3-Rung Gradual Compositional OOD Curriculum
+# ============================================================================
+
+TB_RUNG1_TEMPLATES: tuple[str, ...] = (
+    "tb_r1_imp_chain_and",
+    "tb_r1_or_imp_map",
+    "tb_r1_or_cases_elim",
+    "tb_r1_dne_contrapositive",
+    "tb_r1_unwrapped_nat_add_zero",
+    "tb_r1_unwrapped_list_concat_nil",
+    "tb_r1_reach_guarded_clamp",
+)
+
+TB_RUNG2_TEMPLATES: tuple[str, ...] = (
+    "tb_r2_nat_refl_zero_left",
+    "tb_r2_unwrapped_nat_mul_id",
+    "tb_r2_prop_and_comm_padded",
+    "tb_r2_prop_or_assoc_padded",
+    "tb_r2_list_nil_left_refl",
+    "tb_r2_list_cons_inj_padded",
+)
+
+TB_RUNG3_TEMPLATES: tuple[str, ...] = (
+    "tb_r3_prop_or_assoc_rl",
+    "tb_r3_prop_and_assoc",
+    "tb_r3_ood_mix",
+)
+
+
+def _tb_wrap_pi_props(n: int, body: str) -> str:
+    cur = body
+    for _ in range(n):
+        cur = f"(pi Prop {cur})"
+    return cur
+
+
+def _tb_wrap_arrows(prems: list[str], ret: str) -> str:
+    cur = ret
+    for p in reversed(prems):
+        cur = f"(-> {p} {cur})"
+    return cur
+
+
+def sample_tb_rung1_problem(
+    rng: random.Random,
+    idx: int,
+    template: str | None = None,
+) -> dict[str, Any]:
+    """Sample a Track-B Rung-1 problem (high-signal frontier + 1-edit unwrapped bridges)."""
+    from tracett_lm.datagen_track_b import (
+        fmt_int,
+        fmt_nat as tb_fmt_nat,
+        sample_track_b_problem,
+    )
+
+    kind = template or rng.choice(TB_RUNG1_TEMPLATES)
+
+    if kind in ("tb_r1_imp_chain_and", "tb_r1_or_imp_map", "tb_r1_or_cases_elim", "tb_r1_dne_contrapositive"):
+        target_tpl = kind.replace("tb_r1_", "")
+        for _ in range(128):
+            sp = sample_track_b_problem("prop_logic", rng)
+            if sp.template == target_tpl:
+                return {
+                    "id": f"{kind}_{idx:05d}",
+                    "family": kind,
+                    "rung": 1,
+                    "setup_cmds": list(sp.setup_cmds),
+                }
+        sp = sample_track_b_problem("prop_logic", rng)
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 1, "setup_cmds": list(sp.setup_cmds)}
+
+    if kind == "tb_r1_unwrapped_nat_add_zero":
+        # Direct unwrapped Nat `add x N0` (NO `LEARN L0` wrapper — bridges to `Init.Data.Nat.add_zero`!)
+        k = rng.randint(0, 63)
+        ks = tb_fmt_nat(k)
+        if k == 0 or rng.random() < 0.35:
+            goal = "GOAL ?0 : (pi Nat (Eq _ (add ^0 N0) ^0))"
+        else:
+            goal = f"GOAL ?0 : (pi Nat (Eq _ (add (add ^0 N0) {ks}) (add ^0 {ks})))"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 1, "setup_cmds": [goal]}
+
+    if kind == "tb_r1_unwrapped_list_concat_nil":
+        # Direct unwrapped `concat xs (nil T)` (NO `LEARN L0` — bridges to `Init.Data.List.append_nil`!)
+        elem_ty = rng.choice(["Nat", "Int", "Bool"])
+        list_ty = f"(List {elem_ty})"
+        nil_e = f"(nil {elem_ty})"
+        if rng.random() < 0.5:
+            goal = f"GOAL ?0 : (pi {list_ty} (Eq _ (concat ^0 {nil_e}) ^0))"
+        else:
+            c = tb_fmt_nat(rng.randint(0, 31)) if elem_ty == "Nat" else (
+                fmt_int(rng.randint(-15, 15)) if elem_ty == "Int" else rng.choice(["true", "false"])
+            )
+            goal = f"GOAL ?0 : (pi {list_ty} (Eq _ (concat (concat ^0 {nil_e}) (cons {c} {nil_e})) (concat ^0 (cons {c} {nil_e}))))"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 1, "setup_cmds": [goal]}
+
+    # tb_r1_reach_guarded_clamp: guarded decrement-or-reset & 3-mode range invariants
+    mode = rng.choice(["dec_clamp", "inc_reset", "three_mode_range"])
+    if mode == "dec_clamp":
+        lo = rng.randint(-10, 10)
+        hi = lo + rng.randint(3, 18)
+        d = rng.randint(1, 3)
+        guard_lo = lo + d - 1
+        l0 = (
+            f"LEARN L0 : (StepRel Int) := "
+            f"(lam Int (lam Int (Or (And (Lt {fmt_int(guard_lo)} ^1) (Eq _ ^0 (sub ^1 {fmt_int(d)}))) "
+            f"(Eq _ ^0 {fmt_int(hi)}))))"
+        )
+        inv = f"(lam Int (And (Le {fmt_int(lo)} ^0) (Le ^0 {fmt_int(hi)})))"
+        goal = f"GOAL ?0 : (Inv _ L0 {fmt_int(hi)} {inv})"
+    elif mode == "inc_reset":
+        lo = rng.randint(-15, 15)
+        s0 = lo + rng.randint(0, 6)
+        d = rng.randint(1, 8)
+        l0 = (
+            f"LEARN L0 : (StepRel Int) := "
+            f"(lam Int (lam Int (Or (Eq _ ^0 (add ^1 {fmt_int(d)})) (Eq _ ^0 {fmt_int(s0)}))))"
+        )
+        inv = f"(lam Int (Le {fmt_int(lo)} ^0))"
+        goal = f"GOAL ?0 : (Inv _ L0 {fmt_int(s0)} {inv})"
+    else:
+        lo = rng.randint(-12, 12)
+        v1 = lo + rng.randint(0, 4)
+        v2 = v1 + rng.randint(1, 6)
+        v3 = v2 + rng.randint(1, 6)
+        hi = v3 + rng.randint(0, 4)
+        l0 = (
+            f"LEARN L0 : (StepRel Int) := "
+            f"(lam Int (lam Int (Or (Eq _ ^0 {fmt_int(v1)}) "
+            f"(Or (Eq _ ^0 {fmt_int(v2)}) (Eq _ ^0 {fmt_int(v3)})))))"
+        )
+        inv = f"(lam Int (And (Le {fmt_int(lo)} ^0) (Le ^0 {fmt_int(hi)})))"
+        goal = f"GOAL ?0 : (Inv _ L0 {fmt_int(v2)} {inv})"
+    return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 1, "setup_cmds": [l0, goal]}
+
+
+def sample_tb_rung2_problem(
+    rng: random.Random,
+    idx: int,
+    template: str | None = None,
+) -> dict[str, Any]:
+    """Sample a Track-B Rung-2 problem (unwrapped Nat/List identities, direct refl, And/Or struct)."""
+    from tracett_lm.datagen_track_b import fmt_int, fmt_nat as tb_fmt_nat
+
+    kind = template or rng.choice(TB_RUNG2_TEMPLATES)
+
+    if kind == "tb_r2_nat_refl_zero_left":
+        k = rng.randint(0, 31)
+        ks = tb_fmt_nat(k)
+        expr = f"(add ^0 {ks})" if k > 0 else "^0"
+        if rng.random() < 0.5:
+            goal = f"GOAL ?0 : (pi Nat (Eq _ (add N0 {expr}) {expr}))"
+        else:
+            goal = f"GOAL ?0 : (pi Nat (Eq _ (mul N0 {expr}) N0))"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 2, "setup_cmds": [goal]}
+
+    if kind == "tb_r2_unwrapped_nat_mul_id":
+        k = rng.randint(0, 31)
+        ks = tb_fmt_nat(k)
+        if rng.random() < 0.5:
+            lhs = f"(add (mul ^0 N1) {ks})" if k > 0 else "(mul ^0 N1)"
+            rhs = f"(add ^0 {ks})" if k > 0 else "^0"
+            goal = f"GOAL ?0 : (pi Nat (Eq _ {lhs} {rhs}))"
+        else:
+            lhs = f"(add (mul ^0 N0) {ks})" if k > 0 else "(mul ^0 N0)"
+            rhs = ks if k > 0 else "N0"
+            goal = f"GOAL ?0 : (pi Nat (Eq _ {lhs} {rhs}))"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 2, "setup_cmds": [goal]}
+
+    if kind == "tb_r2_prop_and_comm_padded":
+        n_vars = rng.randint(2, 5)
+        a_i, b_i = rng.sample(range(n_vars), 2)
+        a, b = f"^{n_vars - 1 - a_i}", f"^{n_vars - 1 - b_i}"
+        prems = ([f"^{n_vars - 1 - rng.randrange(n_vars)}"] if rng.random() < 0.4 else []) + [f"(And {a} {b})"]
+        goal = f"GOAL ?0 : {_tb_wrap_pi_props(n_vars, _tb_wrap_arrows(prems, f'(And {b} {a})'))}"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 2, "setup_cmds": [goal]}
+
+    if kind == "tb_r2_prop_or_assoc_padded":
+        n_vars = rng.randint(3, 5)
+        a_i, b_i, c_i = rng.sample(range(n_vars), 3)
+        a, b, c = f"^{n_vars - 1 - a_i}", f"^{n_vars - 1 - b_i}", f"^{n_vars - 1 - c_i}"
+        prems = ([f"^{n_vars - 1 - rng.randrange(n_vars)}"] if rng.random() < 0.35 else []) + [f"(Or (Or {a} {b}) {c})"]
+        goal = f"GOAL ?0 : {_tb_wrap_pi_props(n_vars, _tb_wrap_arrows(prems, f'(Or {a} (Or {b} {c}))'))}"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 2, "setup_cmds": [goal]}
+
+    if kind == "tb_r2_list_nil_left_refl":
+        elem_ty = rng.choice(["Nat", "Int", "Bool"])
+        list_ty = f"(List {elem_ty})"
+        nil_e = f"(nil {elem_ty})"
+        if rng.random() < 0.5:
+            goal = f"GOAL ?0 : (pi {list_ty} (Eq _ (concat {nil_e} ^0) ^0))"
+        else:
+            c = tb_fmt_nat(rng.randint(0, 31)) if elem_ty == "Nat" else (
+                fmt_int(rng.randint(-15, 15)) if elem_ty == "Int" else rng.choice(["true", "false"])
+            )
+            goal = f"GOAL ?0 : (pi {list_ty} (Eq _ (concat {nil_e} (cons {c} ^0)) (cons {c} ^0)))"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 2, "setup_cmds": [goal]}
+
+    # tb_r2_list_cons_inj_padded
+    elem_ty = rng.choice(["Nat", "Int", "Bool"])
+    list_ty = f"(List {elem_ty})"
+    if elem_ty == "Nat" and rng.random() < 0.5:
+        k = rng.randint(1, 31)
+        ks = tb_fmt_nat(k)
+        goal = (
+            f"GOAL ?0 : (pi Nat (pi Nat (pi {list_ty} (pi {list_ty} "
+            f"(-> (Eq _ (cons ^3 ^1) (cons ^2 ^0)) (Eq _ (add ^3 {ks}) (add ^2 {ks})))))))"
+        )
+    else:
+        goal = (
+            f"GOAL ?0 : (pi {elem_ty} (pi {elem_ty} (pi {list_ty} (pi {list_ty} "
+            f"(-> (Eq _ (cons ^3 ^1) (cons ^2 ^0)) (Eq _ ^3 ^2))))))"
+        )
+    return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 2, "setup_cmds": [goal]}
+
+
+def sample_tb_rung3_problem(
+    rng: random.Random,
+    idx: int,
+    template: str | None = None,
+) -> dict[str, Any]:
+    """Sample a Track-B Rung-3 deep compositional problem."""
+    from tracett_lm.datagen_track_b import sample_track_b_ood_problem
+
+    kind = template or rng.choice(TB_RUNG3_TEMPLATES)
+
+    if kind == "tb_r3_prop_or_assoc_rl":
+        n_vars = rng.randint(3, 5)
+        a_i, b_i, c_i = rng.sample(range(n_vars), 3)
+        a, b, c = f"^{n_vars - 1 - a_i}", f"^{n_vars - 1 - b_i}", f"^{n_vars - 1 - c_i}"
+        prems = ([f"^{n_vars - 1 - rng.randrange(n_vars)}"] if rng.random() < 0.3 else []) + [f"(Or {a} (Or {b} {c}))"]
+        goal = f"GOAL ?0 : {_tb_wrap_pi_props(n_vars, _tb_wrap_arrows(prems, f'(Or (Or {a} {b}) {c})'))}"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 3, "setup_cmds": [goal]}
+
+    if kind == "tb_r3_prop_and_assoc":
+        n_vars = rng.randint(3, 5)
+        a_i, b_i, c_i = rng.sample(range(n_vars), 3)
+        a, b, c = f"^{n_vars - 1 - a_i}", f"^{n_vars - 1 - b_i}", f"^{n_vars - 1 - c_i}"
+        prems = ([f"^{n_vars - 1 - rng.randrange(n_vars)}"] if rng.random() < 0.3 else []) + [f"(And (And {a} {b}) {c})"]
+        goal = f"GOAL ?0 : {_tb_wrap_pi_props(n_vars, _tb_wrap_arrows(prems, f'(And {a} (And {b} {c}))'))}"
+        return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 3, "setup_cmds": [goal]}
+
+    # tb_r3_ood_mix
+    sp = sample_track_b_ood_problem(rng)
+    return {"id": f"tb_r3_{sp.family}_{idx:05d}", "family": sp.family, "rung": 3, "setup_cmds": list(sp.setup_cmds)}
+
+
+class TrackBGradualOODCurriculum:
+    """3-Rung Gradual Compositional OOD Curriculum for Track B (Lean 4) with AZR frontier replay.
+
+    Strictly excludes held-out Track-B ID eval (`eval_problems.jsonl`), held-out Track-B OOD
+    eval (`ood_eval_problems.jsonl`), the 5 Track-B Spec Worked Examples, and the 30 curated
+    Lean 4 `Init.Core`/`Init.Data` transfer benchmark theorems.
+    """
+
+    def __init__(
+        self,
+        *,
+        seed: int = 42,
+        replay_prob: float = 0.25,
+        max_buffer: int = 256,
+        eval_exclude_keys: set[str] | None = None,
+        ema_alpha: float = 0.25,
+        r1_advance_thresh: float = 0.55,
+        r2_advance_thresh: float = 0.45,
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.replay_prob = replay_prob
+        self.max_buffer = max_buffer
+        self.eval_exclude_keys = set(eval_exclude_keys or ())
+        self.ema_alpha = ema_alpha
+        self.r1_advance_thresh = r1_advance_thresh
+        self.r2_advance_thresh = r2_advance_thresh
+        self.frontier_buffer: list[dict[str, Any]] = []
+        self.stage: int = 0
+        self.rung_ema: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+        self.rung_seen: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self._counter = 0
+
+        # Always exclude Spec Worked Examples and the 30 Lean Init transfer benchmark theorems!
+        try:
+            from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+            for row in LEAN_INIT_TRANSFER_BENCHMARK:
+                self.eval_exclude_keys.add("\n".join(row["setup_cmds"]))
+        except Exception:
+            pass
+        try:
+            from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+            for ex in SPEC_WORKED_EXAMPLES:
+                if ex.get("backend") == "lean":
+                    self.eval_exclude_keys.add("\n".join(ex["setup_cmds"]))
+        except Exception:
+            pass
+
+    def _stage_weights(self) -> tuple[float, float, float, float]:
+        if self.stage == 0:
+            return (0.60, 0.20, 0.00, 0.20)
+        if self.stage == 1:
+            return (0.30, 0.45, 0.10, 0.15)
+        return (0.20, 0.35, 0.30, 0.15)
+
+    def _sample_fresh(self) -> dict[str, Any]:
+        from tracett_lm.datagen_track_b import TRACK_B_FAMILIES, sample_track_b_problem
+
+        w1, w2, w3, _ = self._stage_weights()
+        for _ in range(64):
+            self._counter += 1
+            u = self.rng.random()
+            if u < w1:
+                prob = sample_tb_rung1_problem(self.rng, self._counter)
+            elif u < w1 + w2:
+                prob = sample_tb_rung2_problem(self.rng, self._counter)
+            elif u < w1 + w2 + w3:
+                prob = sample_tb_rung3_problem(self.rng, self._counter)
+            else:
+                fam = self.rng.choice(TRACK_B_FAMILIES)
+                sp = sample_track_b_problem(fam, self.rng)
+                prob = {
+                    "id": f"tb_id_{fam}_{self._counter:05d}",
+                    "family": fam,
+                    "rung": 0,
+                    "setup_cmds": list(sp.setup_cmds),
+                }
+            key = "\n".join(prob["setup_cmds"])
+            if key not in self.eval_exclude_keys:
+                return prob
+        raise RuntimeError("TrackBGradualOODCurriculum exhausted exclusion attempts")
+
+    def sample_batch(self, batch_size: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for _ in range(batch_size):
+            if self.frontier_buffer and self.rng.random() < self.replay_prob:
+                out.append(self.rng.choice(self.frontier_buffer))
+            else:
+                out.append(self._sample_fresh())
+        return out
+
+    def update_frontier(self, problems: list[dict[str, Any]], groups: list[list[EpisodeRollout]]) -> None:
+        for prob, group in zip(problems, groups):
+            solved = sum(1 for ep in group if ep.succeeded)
+            pass_rate = solved / float(max(1, len(group)))
+            rung = int(prob.get("rung", 0))
+            if rung in (1, 2, 3):
+                if self.rung_seen[rung] == 0:
+                    self.rung_ema[rung] = pass_rate
+                else:
+                    self.rung_ema[rung] = (
+                        (1.0 - self.ema_alpha) * self.rung_ema[rung] + self.ema_alpha * pass_rate
+                    )
+                self.rung_seen[rung] += 1
+            if 0 < solved < len(group):
+                if all(p["setup_cmds"] != prob["setup_cmds"] for p in self.frontier_buffer):
+                    self.frontier_buffer.append(prob)
+                    if len(self.frontier_buffer) > self.max_buffer:
+                        self.frontier_buffer.pop(0)
+
+        if self.stage == 0 and self.rung_seen[1] >= 4 and self.rung_ema[1] >= self.r1_advance_thresh:
+            self.stage = 1
+        elif self.stage == 1 and self.rung_seen[2] >= 4 and self.rung_ema[2] >= self.r2_advance_thresh:
+            self.stage = 2
+        elif self.stage == 1 and self.rung_seen[1] >= 6 and self.rung_ema[1] < self.r1_advance_thresh - 0.20:
+            self.stage = 0
+
+
 class AZRCurriculum:
     """AZR-style Proposer-Solver curriculum with frontier replay buffer (0 < pass_rate < 1)."""
 
@@ -1507,6 +1888,8 @@ def train_grpo(
     device: str | torch.device = "cuda",
     seed: int = 42,
     smt_timeout_ms: int = 3000,
+    backend: str = "track_a",
+    wit_policy: str = "all",
 ) -> dict[str, Any]:
     """Run Stage-2 Sign-Aware (or Naive) GRPO self-play starting from `model`."""
     device_obj = torch.device(device)
@@ -1542,8 +1925,10 @@ def train_grpo(
                         row = json.loads(line)
                         exclude_keys.add("\n".join(row["setup_cmds"]))
 
-    curriculum: AZRCurriculum | GradualOODCurriculum
-    if curriculum_mode == "gradual_ood":
+    curriculum: AZRCurriculum | GradualOODCurriculum | TrackBGradualOODCurriculum
+    if curriculum_mode == "track_b_ood":
+        curriculum = TrackBGradualOODCurriculum(seed=seed, eval_exclude_keys=exclude_keys)
+    elif curriculum_mode == "gradual_ood":
         curriculum = GradualOODCurriculum(seed=seed, eval_exclude_keys=exclude_keys)
     elif curriculum_mode == "azr":
         curriculum = AZRCurriculum(
@@ -1577,6 +1962,8 @@ def train_grpo(
             flat_cot=flat_cot,
             seed=seed + step * 1009,
             smt_timeout_ms=smt_timeout_ms,
+            backend=backend,
+            wit_policy=wit_policy,
         )
         curriculum.update_frontier(batch_probs, groups)
 
@@ -1624,7 +2011,7 @@ def train_grpo(
             **upd,
         }
         stage_info = ""
-        if isinstance(curriculum, GradualOODCurriculum):
+        if isinstance(curriculum, (GradualOODCurriculum, TrackBGradualOODCurriculum)):
             rec["curriculum_stage"] = curriculum.stage
             rec["rung_ema"] = {str(k): round(v, 3) for k, v in curriculum.rung_ema.items()}
             stage_info = (
@@ -1651,6 +2038,8 @@ def train_grpo(
                 "model_state_dict": raw_model.state_dict(),
                 "grpo_step": num_steps,
                 "rollback_mode": rollback_mode,
+                "backend": backend,
+                "wit_policy": wit_policy,
                 "strip_wit": strip_wit,
                 "flat_cot": flat_cot,
                 "history": history,
@@ -1660,6 +2049,8 @@ def train_grpo(
 
     return {
         "rollback_mode": rollback_mode,
+        "backend": backend,
+        "wit_policy": wit_policy,
         "strip_wit": strip_wit,
         "flat_cot": flat_cot,
         "num_steps": num_steps,
@@ -1702,7 +2093,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-turns", type=int, default=14)
     p.add_argument("--max-cmd-tokens", type=int, default=140)
     p.add_argument("--rollback-mode", type=str, default="sign_aware", choices=["sign_aware", "naive"])
-    p.add_argument("--curriculum", type=str, default="azr", choices=["azr", "gradual_ood"])
+    p.add_argument("--curriculum", type=str, default="azr", choices=["azr", "gradual_ood", "track_b_ood"])
+    p.add_argument("--backend", type=str, default="track_a", choices=["track_a", "lean"])
+    p.add_argument("--wit-policy", type=str, default="all")
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
     p.add_argument("--hard-prob", type=float, default=0.70)
@@ -1747,6 +2140,8 @@ def main() -> None:
         checkpoint_out=args.out,
         device=args.device,
         seed=args.seed,
+        backend=args.backend,
+        wit_policy=args.wit_policy,
     )
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
