@@ -274,6 +274,7 @@ def run_arm_a_best_of_n(
     max_turns: int = 16,
     max_cmd_tokens: int = 120,
     batch_episodes: int = 48,
+    stop_at_budget: bool = False,
     device: str | torch.device = "cuda",
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -292,6 +293,8 @@ def run_arm_a_best_of_n(
             "total_steps": 0,
             "total_gen_tokens": 0,
             "pure_tracked_axioms": 0,
+            "winning_cmd_tokens": None,
+            "winning_cmds": None,
         }
         for p in problems
     ]
@@ -302,7 +305,11 @@ def run_arm_a_best_of_n(
         delta_k = target_k - prev_k
         if delta_k <= 0:
             continue
-        pending_indices = [i for i, st in enumerate(state) if not st["passed"]]
+        pending_indices = [
+            i
+            for i, st in enumerate(state)
+            if not st["passed"] and (not stop_at_budget or st["total_steps"] < max_budget)
+        ]
         if not pending_indices:
             prev_k = target_k
             continue
@@ -339,18 +346,28 @@ def run_arm_a_best_of_n(
                 st = state[p_idx]
                 pure_lean = _is_pure_lean_problem(problems[p_idx], backend)
                 for local_j, ep in enumerate(group):
-                    if st["passed"]:
+                    if st["passed"] or (stop_at_budget and st["total_steps"] >= max_budget):
                         break
                     ep_steps = len(ep.turns)
                     ep_toks = sum(len(t.cmd_tokens) for t in ep.turns)
                     st["total_steps"] += ep_steps
                     st["total_gen_tokens"] += ep_toks
                     valid_solve = ep.succeeded and (not pure_lean or ep.tracked_axiom_count == 0)
-                    if valid_solve:
+                    if valid_solve and (not stop_at_budget or st["total_steps"] <= max_budget):
                         st["passed"] = True
                         st["attempt_solved"] = prev_k + local_j + 1
                         st["steps_to_solve"] = st["total_steps"]
                         st["pure_tracked_axioms"] = int(ep.tracked_axiom_count) if pure_lean else 0
+                        win_toks = [
+                            list(
+                                t.cmd_tokens[:-1]
+                                if t.cmd_tokens and t.cmd_tokens[-1] == NEWLINE_ID
+                                else t.cmd_tokens
+                            )
+                            for t in ep.turns
+                        ]
+                        st["winning_cmd_tokens"] = win_toks
+                        st["winning_cmds"] = [tracett_core.py_detokenize(toks) for toks in win_toks]
                         break
         prev_k = target_k
 
@@ -400,18 +417,19 @@ def _make_session(
     return sess
 
 
-def _try_escalate_root_ban(sess: Any, *, backend: str) -> tuple[bool, int]:
+def _try_escalate_root_ban(sess: Any, *, backend: str) -> tuple[bool, int, list[list[int]]]:
     """Attempt a clean root `BACK` to compress a stalled Zone-3 branch into a Zone-2 `BAN` tombstone.
 
-    Returns `(produced_ban, extra_kernel_steps_used)`.
+    Returns `(produced_ban, extra_kernel_steps_used, executed_cmd_tokens)`.
     """
     if sess.terminated or sess.succeeded:
-        return False, 0
+        return False, 0, []
     raw = sess.snapshot_tokens()
     if raw and raw[-1] == Z3_ID:
-        return False, 0
+        return False, 0, []
     candidates = ("BACK @0", "BACK ?0") if backend == "track_a" else ("BACK ?1", "BACK ?0", "BACK ?2")
     steps_used = 0
+    executed_cmds: list[list[int]] = []
     for cmd in candidates:
         toks = list(tracett_core.py_tokenize(cmd))
         # Verify prefix is legal before stepping so we never waste a turn on E_TERM
@@ -426,9 +444,10 @@ def _try_escalate_root_ban(sess: Any, *, backend: str) -> tuple[bool, int]:
             continue
         _, rep_txt = sess.step_tokens(toks)
         steps_used += 1
+        executed_cmds.append(toks)
         if rep_txt.startswith("BAN"):
-            return True, steps_used
-    return False, steps_used
+            return True, steps_used, executed_cmds
+    return False, steps_used, executed_cmds
 
 
 def run_arm_b_ban_escalation(
@@ -476,6 +495,7 @@ def run_arm_b_ban_escalation(
                         "prob": p,
                         "pure_lean": _is_pure_lean_problem(p, backend),
                         "sess": sess,
+                        "session_cmds": [],
                         "attempt_idx": 0,
                         "turns_in_attempt": 0,
                         "bans_in_session": 0,
@@ -485,6 +505,8 @@ def run_arm_b_ban_escalation(
                         "passed": False,
                         "steps_to_solve": None,
                         "pure_tracked_axioms": 0,
+                        "winning_cmd_tokens": None,
+                        "winning_cmds": None,
                         "done": False,
                     }
                 )
@@ -524,6 +546,7 @@ def run_arm_b_ban_escalation(
                     sess = tr["sess"]
                     tr["total_gen_tokens"] += len(cmd_toks) + 1
                     sess.step_tokens(cmd_toks)
+                    tr["session_cmds"].append(list(cmd_toks))
                     tr["total_steps"] += 1
                     tr["turns_in_attempt"] += 1
 
@@ -534,6 +557,10 @@ def run_arm_b_ban_escalation(
                         tr["passed"] = True
                         tr["steps_to_solve"] = tr["total_steps"]
                         tr["pure_tracked_axioms"] = int(sess.tracked_axiom_count) if tr["pure_lean"] else 0
+                        tr["winning_cmd_tokens"] = [list(c) for c in tr["session_cmds"]]
+                        tr["winning_cmds"] = [
+                            tracett_core.py_detokenize(c) for c in tr["session_cmds"]
+                        ]
                         tr["done"] = True
                         return
 
@@ -551,8 +578,9 @@ def run_arm_b_ban_escalation(
                         tr["attempt_idx"] += 1
                         tr["turns_in_attempt"] = 0
                         if not sess.terminated and not sess.succeeded:
-                            got_ban, extra = _try_escalate_root_ban(sess, backend=backend)
+                            got_ban, extra, esc_cmds = _try_escalate_root_ban(sess, backend=backend)
                             tr["total_steps"] += extra
+                            tr["session_cmds"].extend(esc_cmds)
                             if got_ban:
                                 tr["ban_escalations"] += 1
                                 tr["bans_in_session"] += 1
@@ -574,6 +602,7 @@ def run_arm_b_ban_escalation(
                                     wit_policy=wit_policy,
                                     max_turns=max_budget + 64,
                                 )
+                                tr["session_cmds"] = []
                                 tr["bans_in_session"] = 0
 
                 if backend == "lean" and len(active) > 1:
@@ -594,6 +623,8 @@ def run_arm_b_ban_escalation(
                         "total_gen_tokens": tr["total_gen_tokens"],
                         "ban_escalations": tr["ban_escalations"],
                         "pure_tracked_axioms": tr["pure_tracked_axioms"],
+                        "winning_cmd_tokens": tr["winning_cmd_tokens"],
+                        "winning_cmds": tr["winning_cmds"],
                     }
                 )
     finally:
@@ -683,6 +714,8 @@ def run_arm_c_bfs_tree(
                         "passed": False,
                         "steps_to_solve": None,
                         "pure_tracked_axioms": 0,
+                        "winning_cmd_tokens": None,
+                        "winning_cmds": None,
                         "done": False,
                     }
                 )
@@ -783,6 +816,11 @@ def run_arm_c_bfs_tree(
                             tr["pure_tracked_axioms"] = (
                                 int(csess.tracked_axiom_count) if tr["pure_lean"] else 0
                             )
+                            win_toks = [list(c) for c in hist] + [list(c_toks)]
+                            tr["winning_cmd_tokens"] = win_toks
+                            tr["winning_cmds"] = [
+                                tracett_core.py_detokenize(c) for c in win_toks
+                            ]
                             tr["done"] = True
                             return
 
@@ -852,6 +890,8 @@ def run_arm_c_bfs_tree(
                         "nodes_expanded": tr["nodes_expanded"],
                         "pruned_fails": tr["pruned_fails"],
                         "pure_tracked_axioms": tr["pure_tracked_axioms"],
+                        "winning_cmd_tokens": tr["winning_cmd_tokens"],
+                        "winning_cmds": tr["winning_cmds"],
                     }
                 )
     finally:

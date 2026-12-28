@@ -108,6 +108,7 @@ _HTML = r"""<!DOCTYPE html>
     .badge-lean { background: rgba(52, 211, 153, 0.16); border: 1px solid var(--success); color: var(--success); }
     .badge-rust { background: var(--accent-soft); border: 1px solid var(--primary); color: var(--primary); }
     .badge-sec { background: var(--secondary); color: var(--secondary-foreground); }
+    .badge-ok { border: 1px solid var(--success); color: var(--success); background: rgba(52, 211, 153, 0.14); }
     .badge-err { border: 1px solid var(--error); color: var(--error); background: transparent; }
     .badge-pri-out { border: 1px solid var(--primary); color: var(--primary); background: transparent; }
     .warn-banner {
@@ -421,6 +422,28 @@ _HTML = r"""<!DOCTYPE html>
             <button id="btn-unload" class="btn-sm muted" title="Unload checkpoint and free VRAM">Unload</button>
           </div>
         </div>
+        <div class="row between" style="margin-top:9px; padding-top:9px; border-top:1px solid var(--card-border);">
+          <div class="row">
+            <span class="text-xs muted fw-600">Search:</span>
+            <select id="sel-search-strategy" style="min-width:230px;" title="Test-time compute search strategy (Phase 6.2)">
+              <option value="bfs_tree" selected>Arm C: BFS-Tree (Verifier-Pruned)</option>
+              <option value="best_of_n">Arm A: Best-of-N (Parallel)</option>
+              <option value="ban_escalation">Arm B: BAN Escalation</option>
+            </select>
+            <select id="sel-search-budget" title="Maximum verifier kernel steps">
+              <option value="16">Budget: 16 steps</option>
+              <option value="64" selected>Budget: 64 steps</option>
+              <option value="256">Budget: 256 steps</option>
+            </select>
+            <select id="sel-search-wit" title="WIT witness retention policy during search">
+              <option value="latest_1" selected>WIT: latest_1</option>
+              <option value="all">WIT: all</option>
+              <option value="none">WIT: none</option>
+            </select>
+            <button id="btn-run-search" class="btn-primary" title="Run multi-step search and replay winning proof into the live session">🔍 Run Search</button>
+          </div>
+          <div id="search-result-bar" class="row mono text-2xs muted" style="display:none;"></div>
+        </div>
         <div id="model-backend-warn" class="warn-banner">
           ⚠ Active session uses <strong>Track B (Lean 4 MetaM)</strong>, but the selected checkpoint was trained on <strong>Track A (Rust BV synthesis)</strong>. Logit masking still enforces Track-B grammar, though predictions will reflect Track-A priors.
         </div>
@@ -625,7 +648,7 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
 
     function setBusy(flag) {
       BUSY = flag;
-      ["btn-suggest", "btn-model-step", "btn-autosolve", "comp-exec", "btn-run-hint", "btn-reset", "btn-random"].forEach(id => {
+      ["btn-suggest", "btn-model-step", "btn-autosolve", "btn-run-search", "comp-exec", "btn-run-hint", "btn-reset", "btn-random"].forEach(id => {
         const el = $(id);
         if (el) el.disabled = flag;
       });
@@ -974,6 +997,7 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
           payload.backend = backendOverride;
         }
         STATE = await api("/api/problem/load", "POST", payload);
+        clearSearchBanner();
         if (randomPick && STATE.problem && STATE.problem.id) {
           const opt = Array.from($("sel-problem").options).find(o => o.value === STATE.problem.id);
           if (opt) $("sel-problem").value = STATE.problem.id;
@@ -1019,6 +1043,9 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
       }
       $("chk-strip-wit").checked = Boolean(meta.default_strip_wit);
       $("chk-flat-cot").checked = Boolean(meta.default_flat_cot);
+      if ($("sel-search-wit")) {
+        $("sel-search-wit").value = meta.default_strip_wit ? "none" : "latest_1";
+      }
       const extra = meta.val_loss !== null ? [`val ${meta.val_loss}`] : meta.grpo_step !== null ? [`step ${meta.grpo_step}`] : [];
       tagsEl.innerHTML = [...meta.tags, ...extra].map(t => `<span class="badge badge-sec mono">${esc(t)}</span>`).join("");
       updateModelBackendWarning();
@@ -1095,6 +1122,86 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
       }
     }
 
+    function clearSearchBanner() {
+      const bar = $("search-result-bar");
+      if (bar) {
+        bar.style.display = "none";
+        bar.innerHTML = "";
+      }
+    }
+
+    async function doModelSearch() {
+      showError("");
+      const ckpt = $("sel-ckpt").value;
+      if (!ckpt) {
+        showError("Select a checkpoint first");
+        return;
+      }
+      const strategy = $("sel-search-strategy").value;
+      const budget = parseInt($("sel-search-budget").value, 10) || 64;
+      const witPolicy = $("sel-search-wit").value || "latest_1";
+      const device = $("sel-device").value;
+      setBusy(true);
+      $("model-status").textContent = `Running ${strategy} (budget=${budget} on ${device.toUpperCase()})…`;
+      const bar = $("search-result-bar");
+      if (bar) {
+        bar.style.display = "flex";
+        bar.innerHTML = `<span class="badge badge-primary mono">SEARCHING…</span><span>${esc(strategy)} · budget ${budget}</span>`;
+      }
+      try {
+        const res = await api("/api/model/search", "POST", {
+          checkpoint: ckpt,
+          strategy: strategy,
+          budget: budget,
+          device: device,
+          wit_policy: witPolicy,
+          strip_wit: $("chk-strip-wit").checked,
+        });
+        STATE = res.state;
+        renderState();
+        await refreshMaskFromTokens([]);
+        const sr = res.search || {};
+        const extras = [];
+        if (sr.attempt_solved !== null && sr.attempt_solved !== undefined) {
+          extras.push(`attempt #${sr.attempt_solved}`);
+        }
+        if (sr.ban_escalations !== null && sr.ban_escalations !== undefined) {
+          extras.push(`BANs ${sr.ban_escalations}`);
+        }
+        if (sr.nodes_expanded !== null && sr.nodes_expanded !== undefined) {
+          extras.push(`expanded ${sr.nodes_expanded}, pruned ${sr.pruned_fails || 0}`);
+        }
+        if (sr.passed) {
+          const summary = `Solved via ${sr.strategy} in ${sr.steps_to_solve}/${sr.budget} steps (${sr.elapsed_s}s, ${sr.replayed_turns} turns replayed)`;
+          $("model-status").textContent = summary;
+          if (bar) {
+            bar.style.display = "flex";
+            bar.innerHTML =
+              `<span class="badge badge-ok mono">QED FOUND</span>` +
+              `<span>${esc(sr.steps_to_solve)}/${esc(sr.budget)} steps · ${esc(sr.elapsed_s)}s` +
+              (extras.length ? ` · ${esc(extras.join(" · "))}` : "") +
+              `</span>`;
+          }
+        } else {
+          const summary = `Unsolved via ${sr.strategy} after ${sr.total_steps}/${sr.budget} steps (${sr.elapsed_s}s)`;
+          $("model-status").textContent = summary;
+          if (bar) {
+            bar.style.display = "flex";
+            bar.innerHTML =
+              `<span class="badge badge-err mono">UNSOLVED</span>` +
+              `<span>${esc(sr.total_steps)}/${esc(sr.budget)} steps · ${esc(sr.elapsed_s)}s` +
+              (extras.length ? ` · ${esc(extras.join(" · "))}` : "") +
+              `</span>`;
+          }
+        }
+      } catch (e) {
+        clearSearchBanner();
+        showError(e.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
     // =========================================================================
     // Bootstrap
     // =========================================================================
@@ -1117,8 +1224,12 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
           $("sel-ckpt").innerHTML = ckpts.map(c =>
             `<option value="${esc(c.name)}">${esc(c.name)} [${esc(c.tags.join(", "))}]</option>`
           ).join("");
-          // Prefer grpo_v3_ood_curriculum.pt if present
-          const pref = ckpts.find(c => c.name === "grpo_v3_ood_curriculum.pt") || ckpts.find(c => c.name === "sft_v2_12l_256d.pt") || ckpts[0];
+          // Prefer joint flagship if present, else Track-A flagship
+          const pref =
+            ckpts.find(c => c.name === "grpo_joint_ab_plain_12l_256d.pt") ||
+            ckpts.find(c => c.name === "grpo_v3_ood_curriculum.pt") ||
+            ckpts.find(c => c.name === "sft_v2_12l_256d.pt") ||
+            ckpts[0];
           $("sel-ckpt").value = pref.name;
           syncCheckpointDefaults();
         } else {
@@ -1179,6 +1290,7 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
     $("btn-random").addEventListener("click", () => loadSelectedProblem(true));
     $("btn-reset").addEventListener("click", async () => {
       STATE = await api("/api/session/reset", "POST", {});
+      clearSearchBanner();
       renderState();
       await refreshMaskFromTokens([]);
     });
@@ -1242,6 +1354,7 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
     $("btn-suggest").addEventListener("click", doModelSuggest);
     $("btn-model-step").addEventListener("click", doModelStep);
     $("btn-autosolve").addEventListener("click", doAutoSolve);
+    $("btn-run-search").addEventListener("click", doModelSearch);
     $("btn-stop-auto").addEventListener("click", () => { AUTO_STOP = true; });
     $("btn-unload").addEventListener("click", async () => {
       STATE = await api("/api/model/unload", "POST", {});

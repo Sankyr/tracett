@@ -51,6 +51,7 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
         max_turns=3,
         max_cmd_tokens=20,
         batch_episodes=4,
+        stop_at_budget=True,
         device="cpu",
         seed=42,
     )
@@ -58,6 +59,8 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
     assert rep_a["num_problems"] == 2
     assert set(rep_a["at_k"].keys()) == {"1", "2"}
     assert set(rep_a["at_budget"].keys()) == {"4", "8"}
+    for o in rep_a["problem_outcomes"]:
+        assert "winning_cmd_tokens" in o and "winning_cmds" in o
 
     rep_b = run_arm_b_ban_escalation(
         model,
@@ -75,6 +78,7 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
     assert rep_b["num_problems"] == 2
     for o in rep_b["problem_outcomes"]:
         assert o["total_steps"] <= 10  # <= max_budget + at most 1 escalation BACK
+        assert "winning_cmd_tokens" in o and "winning_cmds" in o
 
     rep_c = run_arm_c_bfs_tree(
         model,
@@ -92,6 +96,8 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
     assert rep_c["arm"] == "bfs_tree"
     assert rep_c["num_problems"] == 2
     assert all(o["total_steps"] <= 8 for o in rep_c["problem_outcomes"])
+    for o in rep_c["problem_outcomes"]:
+        assert "winning_cmd_tokens" in o and "winning_cmds" in o
 
 
 def test_search_arms_a_b_c_lean_cpu() -> None:

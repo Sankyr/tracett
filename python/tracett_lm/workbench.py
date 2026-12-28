@@ -40,8 +40,31 @@ from tracett_lm.grpo import (
     Z3_ID,
     strip_wit_from_tokens,
 )
+from tracett_lm.search import (
+    run_arm_a_best_of_n,
+    run_arm_b_ban_escalation,
+    run_arm_c_bfs_tree,
+)
 from tracett_lm.sft import load_checkpoint
 from tracett_lm.workbench_ui import render_workbench_html
+
+SEARCH_STRATEGIES: list[dict[str, str]] = [
+    {
+        "id": "best_of_n",
+        "label": "Arm A: Best-of-N (Parallel)",
+        "description": "Independent attempts (greedy + mixed temperatures), short-circuiting on QED.",
+    },
+    {
+        "id": "ban_escalation",
+        "label": "Arm B: BAN Escalation",
+        "description": "Single session that rolls back stalled attempts into Zone-2 BAN tombstones.",
+    },
+    {
+        "id": "bfs_tree",
+        "label": "Arm C: BFS-Tree (Verifier-Pruned)",
+        "description": "Log-prob best-first tree search expanding multiple candidates and pruning dead FAILs.",
+    },
+]
 
 # ============================================================================
 # Frozen 252-Token Vocabulary Table (mirrors crates/tracett-core/src/vocab.rs)
@@ -1552,6 +1575,7 @@ class WorkbenchState:
             ],
             "datasets": datasets_payload,
             "checkpoints": self.model_manager.list_checkpoints(),
+            "search_strategies": SEARCH_STRATEGIES,
             "cuda_available": bool(torch.cuda.is_available()),
             "cuda_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
             "vocab": [{"id": i, "text": s} for i, s in enumerate(TOKEN_STRS)],
@@ -1695,6 +1719,132 @@ class WorkbenchState:
 
     def reset(self) -> dict[str, Any]:
         return self.load_problem(self.problem, backend=self.backend)
+
+    def run_model_search(
+        self,
+        *,
+        ckpt_name: str,
+        strategy: str = "bfs_tree",
+        budget: int = 64,
+        device: str = "cpu",
+        wit_policy: str | None = None,
+        strip_wit: bool = False,
+        branch_factor: int = 4,
+        max_turns: int = 16,
+        max_cmd_tokens: int = 120,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Run one of the Phase 6.2 test-time search arms on the loaded problem and replay if solved."""
+        assert self.model_manager is not None
+        if strategy not in ("best_of_n", "ban_escalation", "bfs_tree"):
+            raise ValueError(
+                f"Unknown search strategy {strategy!r} (expected 'best_of_n', 'ban_escalation', or 'bfs_tree')."
+            )
+        eff_budget = max(4, min(512, int(budget)))
+        eff_branch = max(2, min(8, int(branch_factor)))
+        eff_max_turns = max(4, min(32, int(max_turns)))
+        eff_max_cmd_toks = max(16, min(160, int(max_cmd_tokens)))
+        eff_wit = wit_policy if wit_policy in ("all", "latest_1", "none") else ("none" if strip_wit else "latest_1")
+        eff_seed = int(seed) if seed is not None else random.randint(1, 2**31 - 1)
+
+        model = self.model_manager.ensure_loaded(ckpt_name, device=device)
+        eff_device = self.model_manager.loaded_device
+
+        prob = {
+            "id": str(self.problem.get("id") or "workbench"),
+            "family": str(self.problem.get("family") or "custom"),
+            "setup_cmds": list(self.problem.get("setup_cmds") or []),
+        }
+        if not prob["setup_cmds"]:
+            raise ValueError("No problem loaded to search.")
+
+        t0 = time.time()
+        if strategy == "best_of_n":
+            if eff_budget <= 16:
+                k_ladder: tuple[int, ...] = (1, 4)
+            elif eff_budget <= 64:
+                k_ladder = (1, 4, 16)
+            else:
+                k_ladder = (1, 4, 16, 64)
+            rep = run_arm_a_best_of_n(
+                model,
+                [prob],
+                backend=self.backend,
+                wit_policy=eff_wit,
+                k_ladder=k_ladder,
+                budgets=(eff_budget,),
+                max_turns=eff_max_turns,
+                max_cmd_tokens=eff_max_cmd_toks,
+                batch_episodes=16,
+                stop_at_budget=True,
+                device=eff_device,
+                seed=eff_seed,
+            )
+        elif strategy == "ban_escalation":
+            rep = run_arm_b_ban_escalation(
+                model,
+                [prob],
+                backend=self.backend,
+                wit_policy=eff_wit,
+                budgets=(eff_budget,),
+                attempt_turns=min(12, eff_max_turns),
+                max_cmd_tokens=eff_max_cmd_toks,
+                batch_problems=1,
+                device=eff_device,
+                seed=eff_seed,
+            )
+        else:
+            rep = run_arm_c_bfs_tree(
+                model,
+                [prob],
+                backend=self.backend,
+                wit_policy=eff_wit,
+                budgets=(eff_budget,),
+                branch_factor=eff_branch,
+                max_depth=eff_max_turns,
+                max_cmd_tokens=eff_max_cmd_toks,
+                batch_problems=1,
+                device=eff_device,
+                seed=eff_seed,
+            )
+
+        elapsed_s = round(time.time() - t0, 3)
+        outcome = rep["problem_outcomes"][0]
+        passed = bool(outcome.get("passed"))
+        win_toks = outcome.get("winning_cmd_tokens")
+        replayed_turns = 0
+
+        if passed and win_toks:
+            self.reset()
+            for cmd_toks in win_toks:
+                self.execute_command(cmd_tokens=cmd_toks)
+                replayed_turns += 1
+            if self.last_event:
+                self.last_event["detail"] = (
+                    f"{self.last_event.get('detail', '')} "
+                    f"(Found via {strategy} in {outcome.get('steps_to_solve')} kernel steps, {elapsed_s}s; "
+                    f"replayed {replayed_turns} turns.)"
+                ).strip()
+
+        search_summary = {
+            "strategy": strategy,
+            "budget": eff_budget,
+            "wit_policy": eff_wit,
+            "device": eff_device,
+            "passed": passed,
+            "steps_to_solve": outcome.get("steps_to_solve"),
+            "total_steps": int(outcome.get("total_steps", 0)),
+            "total_gen_tokens": int(outcome.get("total_gen_tokens", 0)),
+            "elapsed_s": elapsed_s,
+            "attempt_solved": outcome.get("attempt_solved"),
+            "ban_escalations": outcome.get("ban_escalations"),
+            "nodes_expanded": outcome.get("nodes_expanded"),
+            "pruned_fails": outcome.get("pruned_fails"),
+            "pure_tracked_axioms": int(outcome.get("pure_tracked_axioms", 0)),
+            "winning_cmds": outcome.get("winning_cmds"),
+            "replayed_turns": replayed_turns,
+        }
+        return {"search": search_summary, "state": self.get_state()}
 
     def execute_command(self, cmd_str: str | None = None, cmd_tokens: list[int] | None = None) -> dict[str, Any]:
         t0 = time.time()
@@ -2126,6 +2276,25 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         )
                         new_state = state.execute_command(cmd_tokens=pred["tokens"])
                         self._send_json({"suggestion": pred, "state": new_state})
+                        return
+
+                    if path == "/api/model/search":
+                        ckpt = body.get("checkpoint")
+                        if not ckpt:
+                            raise ValueError("Select a checkpoint first")
+                        res = state.run_model_search(
+                            ckpt_name=ckpt,
+                            strategy=str(body.get("strategy", "bfs_tree")),
+                            budget=int(body.get("budget", 64)),
+                            device=str(body.get("device", "cpu")),
+                            wit_policy=body.get("wit_policy") or None,
+                            strip_wit=bool(body.get("strip_wit", False)),
+                            branch_factor=int(body.get("branch_factor", 4)),
+                            max_turns=int(body.get("max_turns", 16)),
+                            max_cmd_tokens=int(body.get("max_cmd_tokens", 120)),
+                            seed=body.get("seed"),
+                        )
+                        self._send_json(res)
                         return
 
                     if path == "/api/pretty":

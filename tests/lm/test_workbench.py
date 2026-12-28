@@ -437,3 +437,142 @@ def test_workbench_lean_eval_datasets_and_joint_checkpoint_metadata(tmp_path: Pa
     assert s_ood["backend"] == "lean"
     assert s_ood["problem"]["id"] == "tb_ood_0000"
 
+
+def test_workbench_search_strategies_api_and_winning_replay(tmp_path: Path, monkeypatch) -> None:
+    """Verify /api/model/search for Arms A/B/C on CPU + winning-trace replay into live session."""
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir()
+    cfg = ModelConfig.preset("tiny_test")
+    cfg.use_mudd = False
+    cfg.use_xsa = False
+    model = TraceTTLM(cfg)
+    torch.save(
+        {"model_config": dataclasses.asdict(cfg), "model_state_dict": model.state_dict(), "val_loss": 0.1},
+        ckpt_dir / "tiny_joint_ab_plain.pt",
+    )
+
+    server, wb_state = create_workbench_server(
+        host="127.0.0.1", port=0, root_dir=tmp_path, checkpoints_dir=ckpt_dir
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _get(path: str) -> bytes:
+        with urlopen(f"{base}{path}", timeout=10) as r:
+            return r.read()
+
+    def _post(path: str, payload: dict) -> dict:
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        html = _get("/").decode("utf-8")
+        assert 'id="sel-search-strategy"' in html
+        assert 'id="sel-search-budget"' in html
+        assert 'id="sel-search-wit"' in html
+        assert 'id="btn-run-search"' in html
+
+        cat = json.loads(_get("/api/catalog").decode("utf-8"))
+        strat_ids = {s["id"] for s in cat["search_strategies"]}
+        assert strat_ids == {"best_of_n", "ban_escalation", "bfs_tree"}
+
+        # Load a fast Track-A problem
+        _post(
+            "/api/problem/load",
+            {
+                "source": "custom",
+                "title": "Add Zero Identity",
+                "backend": "track_a",
+                "setup_cmds": [
+                    "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N0)))",
+                    "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))",
+                ],
+            },
+        )
+
+        # Exercise all three search arms end-to-end over HTTP on CPU
+        for strategy in ("best_of_n", "ban_escalation", "bfs_tree"):
+            res = _post(
+                "/api/model/search",
+                {
+                    "checkpoint": "tiny_joint_ab_plain.pt",
+                    "strategy": strategy,
+                    "budget": 6,
+                    "device": "cpu",
+                    "wit_policy": "latest_1",
+                    "branch_factor": 2,
+                    "max_turns": 3,
+                    "max_cmd_tokens": 20,
+                    "seed": 11,
+                },
+            )
+            sr = res["search"]
+            assert sr["strategy"] == strategy
+            assert sr["budget"] == 6
+            assert sr["wit_policy"] == "latest_1"
+            assert sr["device"] == "cpu"
+            assert sr["total_steps"] >= 1
+            assert isinstance(res["state"]["snapshot"]["total_tokens"], int)
+
+        # Verify winning-trace replay resets the live session and replays every turn to QED
+        import tracett_lm.workbench as wb_mod
+
+        gold_cmds = [
+            "STEP @0 : (Code BV8 BV8) := (c_var N0)",
+            "TRY ?0 := (pair @0 (pair ?1 ?2))",
+            "CALL ?1 := O_SMT",
+            "TRY ?2 := decide",
+            "QED",
+        ]
+        gold_toks = [list(tracett_core.py_tokenize(c)) for c in gold_cmds]
+
+        def _fake_bfs(*args, **kwargs):
+            return {
+                "arm": "bfs_tree",
+                "problem_outcomes": [
+                    {
+                        "id": "custom",
+                        "family": "custom",
+                        "passed": True,
+                        "steps_to_solve": 5,
+                        "total_steps": 5,
+                        "total_gen_tokens": 42,
+                        "nodes_expanded": 3,
+                        "pruned_fails": 1,
+                        "pure_tracked_axioms": 0,
+                        "winning_cmd_tokens": gold_toks,
+                        "winning_cmds": gold_cmds,
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(wb_mod, "run_arm_c_bfs_tree", _fake_bfs)
+        res_win = _post(
+            "/api/model/search",
+            {
+                "checkpoint": "tiny_joint_ab_plain.pt",
+                "strategy": "bfs_tree",
+                "budget": 16,
+                "device": "cpu",
+            },
+        )
+        assert res_win["search"]["passed"] is True
+        assert res_win["search"]["replayed_turns"] == 5
+        assert res_win["search"]["winning_cmds"] == gold_cmds
+        assert res_win["state"]["succeeded"] is True
+        assert res_win["state"]["turn"] == 5
+        assert "Found via bfs_tree" in res_win["state"]["last_event"]["detail"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=2)
+        wb_state.model_manager.unload()
+
