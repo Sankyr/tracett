@@ -4,7 +4,7 @@
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use ::tracett_core::backend::BackendKind;
-use ::tracett_core::machine::{MachineConfig, SearchMachine};
+use ::tracett_core::machine::{MachineConfig, SearchMachine, WitPolicy};
 use ::tracett_core::mask::compute_logit_mask;
 use ::tracett_core::printer::{reply_to_string, reply_tokens};
 use ::tracett_core::vocab::{
@@ -19,13 +19,15 @@ pub struct PySession {
 #[pymethods]
 impl PySession {
     #[new]
-    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431, backend="track_a"))]
+    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431, backend="track_a", wit_policy="all"))]
     fn new(
+        py: Python<'_>,
         non_mutating_cap: usize,
         max_turns: usize,
         smt_timeout_ms: u32,
         fuzz_seed: u64,
         backend: &str,
+        wit_policy: &str,
     ) -> PyResult<Self> {
         let backend_kind = match backend {
             "track_a" => BackendKind::TrackA,
@@ -37,29 +39,56 @@ impl PySession {
                 )));
             }
         };
-        let inner = SearchMachine::try_new(MachineConfig {
+        let parsed_wit_policy = if wit_policy == "all" {
+            WitPolicy::All
+        } else if wit_policy == "none" {
+            WitPolicy::None
+        } else if let Some(rest) = wit_policy.strip_prefix("latest_") {
+            let k = rest.parse::<usize>().map_err(|_| {
+                PyValueError::new_err(format!(
+                    "invalid wit_policy `{}` (expected 'all', 'none', or 'latest_<k>')",
+                    wit_policy
+                ))
+            })?;
+            WitPolicy::Latest(k)
+        } else {
+            return Err(PyValueError::new_err(format!(
+                "unknown wit_policy `{}` (expected 'all', 'none', or 'latest_<k>')",
+                wit_policy
+            )));
+        };
+        let cfg = MachineConfig {
             backend: backend_kind,
+            wit_policy: parsed_wit_policy,
             non_mutating_cap,
             max_turns,
             smt_timeout_ms,
             fuzz_seed,
-        })
-        .map_err(PyRuntimeError::new_err)?;
+        };
+        let inner = py
+            .detach(|| SearchMachine::try_new(cfg))
+            .map_err(PyRuntimeError::new_err)?;
         Ok(Self { inner })
     }
 
     /// Execute a command given as text and return the canonical reply string.
-    fn step_str(&mut self, cmd: &str) -> String {
-        let reply = self.inner.step_str(cmd);
-        reply_to_string(&reply)
+    fn step_str(&mut self, py: Python<'_>, cmd: &str) -> String {
+        let inner = &mut self.inner;
+        py.detach(|| {
+            let reply = inner.step_str(cmd);
+            reply_to_string(&reply)
+        })
     }
 
     /// Execute a command given as 1-byte token IDs and return `(reply_token_ids, reply_text)`.
-    fn step_tokens(&mut self, token_ids: Vec<u8>) -> PyResult<(Vec<u8>, String)> {
+    fn step_tokens(&mut self, py: Python<'_>, token_ids: Vec<u8>) -> PyResult<(Vec<u8>, String)> {
         let toks = bytes_to_tokens(&token_ids)
             .ok_or_else(|| PyValueError::new_err("invalid token ID (>= 252)"))?;
-        let reply = self.inner.step_tokens(&toks);
-        let rep_toks = reply_tokens(&reply);
+        let inner = &mut self.inner;
+        let rep_toks = py.detach(|| {
+            let reply = inner.step_tokens(&toks);
+            reply_tokens(&reply)
+        });
         Ok((tokens_to_bytes(&rep_toks), detokenize(&rep_toks)))
     }
 
@@ -105,6 +134,15 @@ impl PySession {
         match self.inner.backend_kind {
             BackendKind::TrackA => "track_a",
             BackendKind::Lean => "lean",
+        }
+    }
+
+    #[getter]
+    fn wit_policy(&self) -> String {
+        match self.inner.config.wit_policy {
+            WitPolicy::All => "all".to_string(),
+            WitPolicy::None => "none".to_string(),
+            WitPolicy::Latest(k) => format!("latest_{}", k),
         }
     }
 

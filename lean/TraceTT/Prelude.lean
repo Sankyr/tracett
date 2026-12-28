@@ -154,7 +154,7 @@ def listEqb {α : Type u} (eqA : α → α → Bool) : List α → List α → B
   | x :: xs, y :: ys => boolAnd (eqA x y) (listEqb eqA xs ys)
 
 -- ============================================================================
--- 7. State-Space & Equivalence Macros (Spec Section 5.4, Example 6.3)
+-- 7. State-Space, Equivalence Macros, & Tracked Oracle Axiom (Spec Section 5.4, Example 6.3)
 -- ============================================================================
 
 def StepRel (S : Type u) : Type u := S → S → Prop
@@ -168,8 +168,45 @@ def Inv {S : Type u} (R : StepRel S) (s0 : S) (P : S → Prop) : Prop :=
 def Eqv {A : Type u} {B : Type v} (f g : A → B) : Prop :=
   ∀ x, f x = g x
 
+/-- Tracked axiom used strictly when Rust's verified Z3 `O_SMT` proves `unsat` on a Prop goal.
+    Every use increments `tracked_axiom_count` out-of-band; never uses `sorry`. -/
+axiom smtAxiom (P : Prop) : P
+
+-- Direct Decidable instances for 2-arg Nat/Int order predicates (used by `decide`)
+instance (a b : Int) : Decidable (Int.le a b) := Int.decLe a b
+instance (a b : Int) : Decidable (Int.lt a b) := Int.decLt a b
+instance (a b : Nat) : Decidable (Nat.le a b) := Nat.decLe a b
+instance (a b : Nat) : Decidable (Nat.lt a b) := Nat.decLt a b
+
+-- Zero-sorry kernel-checked `noConfusion` wrappers for `IND $k` on `Eq` (Spec Section 4.3, Example 6.9)
+def listNilConsElim {α : Type u} {P : Sort v} {h : α} {t : List α} (e : [] = h :: t) : P :=
+  nomatch e
+def listConsNilElim {α : Type u} {P : Sort v} {h : α} {t : List α} (e : h :: t = []) : P :=
+  nomatch e
+def listConsInj {α : Type u} {P : Sort v} {h1 h2 : α} {t1 t2 : List α}
+    (e : h1 :: t1 = h2 :: t2) (k : h1 = h2 → t1 = t2 → P) : P := by
+  cases e; exact k rfl rfl
+def natZeroSuccElim {P : Sort v} {n : Nat} (e : 0 = Nat.succ n) : P :=
+  nomatch e
+def natSuccZeroElim {P : Sort v} {n : Nat} (e : Nat.succ n = 0) : P :=
+  nomatch e
+def natSuccInj {P : Sort v} {a b : Nat} (e : Nat.succ a = Nat.succ b) (k : a = b → P) : P := by
+  cases e; exact k rfl
+def boolTrueFalseElim {P : Sort v} (e : true = false) : P :=
+  nomatch e
+def boolFalseTrueElim {P : Sort v} (e : false = true) : P :=
+  nomatch e
+def intPosNegElim {P : Sort v} {a b : Nat} (e : Int.ofNat a = Int.negSucc b) : P :=
+  nomatch e
+def intNegPosElim {P : Sort v} {a b : Nat} (e : Int.negSucc a = Int.ofNat b) : P :=
+  nomatch e
+def intPosInj {P : Sort v} {a b : Nat} (e : Int.ofNat a = Int.ofNat b) (k : a = b → P) : P := by
+  cases e; exact k rfl
+def intNegInj {P : Sort v} {a b : Nat} (e : Int.negSucc a = Int.negSucc b) (k : a = b → P) : P := by
+  cases e; exact k rfl
+
 -- ============================================================================
--- 8. Phase 5.0 Exit-Gate Definitional Equality Checks (`rfl`)
+-- 8. Phase 5.0–5.2 Exit-Gate Definitional & Decidability Checks (`rfl`)
 -- ============================================================================
 
 example (y : Nat) : natAdd 0 y = y := rfl
@@ -178,12 +215,16 @@ example (x : Nat) : natSub x 0 = x := by cases x <;> rfl
 example (x y : Nat) : natMul (Nat.succ x) y = natAdd y (natMul x y) := rfl
 example (ys : List Nat) : listConcat [] ys = ys := rfl
 example (h : Nat) (t ys : List Nat) : listConcat (h :: t) ys = h :: listConcat t ys := rfl
+example : Int.le (Int.ofNat 0) (Int.ofNat 0) := of_decide_eq_true (p := Int.le 0 0) rfl
+example : Nat.le 0 0 := of_decide_eq_true (p := Nat.le 0 0) rfl
+example : Int.lt (Int.ofNat 0) (Int.ofNat 1) := of_decide_eq_true (p := Int.lt 0 1) rfl
+example : Nat.lt 0 1 := of_decide_eq_true (p := Nat.lt 0 1) rfl
 
 -- Verify Example 6.3's exact Reach eliminator application typechecks cleanly!
 example (R : StepRel Int) (x : Int) (h : Reach R (0 : Int) x)
-    (hbase : (0 : Int) ≤ 0)
-    (hstep : ∀ a b : Int, (0 : Int) ≤ a → R a b → (0 : Int) ≤ b) :
-    (0 : Int) ≤ x :=
-  h (fun s => (0 : Int) ≤ s) hbase hstep
+    (hbase : Int.le (Int.ofNat 0) (Int.ofNat 0))
+    (hstep : ∀ a b : Int, Int.le (Int.ofNat 0) a → R a b → Int.le (Int.ofNat 0) b) :
+    Int.le (Int.ofNat 0) x :=
+  h (fun s => Int.le (Int.ofNat 0) s) hbase hstep
 
 end TraceTT

@@ -16,7 +16,7 @@ The walkthrough is organized around the project's **6 milestones** so you can tr
 # 0. Build the Lean 4 Track-B backend server (Milestone 5, pure Lean 4 core, no Mathlib)
 (cd lean && lake build)
 
-# 1. Run all Rust kernel, worked-example (Track A + Track B), & soundness/DoS tests (21 tests, ~0.5s)
+# 1. Run all Rust kernel, worked-example (Track A + Track B), & soundness/DoS tests (29 tests, ~0.5s)
 cargo test --offline -p tracett-core
 
 # 2. Run the full Milestone 2 differential fuzzing gate (100K ground + 20K quantified)
@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (65 tests: 63 Track-A + 2 Track-B, ~25s)
+# 4. Run the full Python test suite on CPU (70 tests: 63 Track-A + 7 Track-B, ~25s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
@@ -72,7 +72,7 @@ TraceTT/
 │   │   ├── src/
 │   │   │   ├── vocab.rs                # 252-token 1-byte vocabulary & tokenizer
 │   │   │   ├── ast.rs                  # Surface AST (what the parser produces)
-│   │   │   ├── backend.rs              # `KernelBackend` trait + warm stdio `LeanBackend` client
+│   │   │   ├── backend.rs              # `KernelBackend` trait + warm sharded `LeanWorkerPool` client
 │   │   │   ├── parser.rs               # Strictly LL(2) parser + canonical/cap checks
 │   │   │   ├── printer.rs              # Canonical token printer + cap(expr, 64) for BAN
 │   │   │   ├── core_term.rs            # Internal Core IR + De Bruijn shift/subst
@@ -80,15 +80,15 @@ TraceTT/
 │   │   │   ├── eval.rs                 # Fuel-bounded evaluator, conversion, & decide
 │   │   │   ├── fuzz.rs                 # O_FUZZ counterexample fuzzer
 │   │   │   ├── smt.rs                  # O_SMT SMT-LIB2 encoder + in-process Z3 FFI
-│   │   │   ├── machine.rs              # 3-zone transactional search machine (BACK/BAN/WIT)
+│   │   │   ├── machine.rs              # 3-zone transactional search machine (BACK/BAN/WIT + WitPolicy)
 │   │   │   ├── mask.rs                 # 256-token LL(2) + scope/arity logit mask (Track A + Track B)
 │   │   │   └── bin/diff_fuzz.rs        # 100K ground + 20K quantified differential fuzzer
 │   │   └── tests/
 │   │       ├── milestone1.rs           # Rust Track-A worked-example & invariant tests (10 tests)
 │   │       ├── soundness_and_dos.rs    # Negative soundness, isolation, & anti-DoS gate (10 tests)
-│   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 end-to-end test (Example 6.6)
+│   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 gate (6.2/6.3/6.6/6.7/6.9, soundness, WitPolicy, bench; 9 tests)
 │   └── tracett-py/
-│       └── src/lib.rs                  # PyO3 Python bindings (`Session(backend="track_a"|"lean")`)
+│       └── src/lib.rs                  # PyO3 Python bindings (`Session(backend="track_a"|"lean", wit_policy=...)`, GIL-released)
 ├── python/
 │   └── tracett_lm/                     # ~10M PyTorch/Triton LM, SFT, GRPO, & ablations (Milestones 3–4)
 │       ├── model.py                    # TraceTTLM (MUDD, XSA, QK-Norm, RoPE, SwiGLU, KV-cache)
@@ -102,7 +102,7 @@ TraceTT/
 │       ├── workbench.py                # Interactive local HTTP workbench backend, pretty-printer, & model assistant
 │       └── workbench_ui.py             # Self-contained HTML/CSS/JS UI for the TraceTT Language Workbench
 └── tests/
-    ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.6)
+    ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
     └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, ablations, & workbench (58 tests)
 ```
@@ -420,23 +420,27 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 
 ---
 
-## Milestone 5 — Track B Expansion: Lean 4 `MetaM` Backend *(In Progress — Phase 5.0–5.1 Complete)*
+## Milestone 5 — Track B Expansion: Lean 4 `MetaM` Backend *(In Progress — Phase 5.0–5.2 Complete)*
 
 **Goal:** Place a pure Lean 4 `MetaM` verification server behind the exact same frozen 252-token v11 protocol, unified Rust 3-zone `BACK`/`BAN`/`WIT` machine, and 256-token LL(2) logit mask to unlock dependent-type theorem proving (`Nat`, `List`, `Reach`, `Inv`, `INTRO`, `IND` with `Eq` discrimination/injectivity, `RW`, `UNFOLD`—Spec Examples **6.2, 6.3, 6.6, 6.7, and 6.9**) without re-implementing a full CIC kernel from scratch.
 
-### Phase 5.0–5.1 — Vertical Slice & Spec Example 6.6 *(Complete)*
+### Phase 5.0–5.2 — Full Track-B Spec Verification Gate, Hybrid Z3 `O_SMT`, & Recency-Bounded `WIT` *(Complete)*
 
 1. **Pure Lean 4 Core Project (`lean/`, pinned to `leanprover/lean4:v4.37.1`, zero Mathlib):**
-   - [`lean/TraceTT/Prelude.lean`](lean/TraceTT/Prelude.lean): Closed v11 standard library (`dne`, `Bool` ops, left-constructor recursive `Nat` ops `natAdd`..`natEqb`, totalized `div`/`mod` for `Nat`/`Int`/`BV`, `Int` `ipos`/`ineg`, `List` ops, and impredicative `StepRel`/`Reach`/`Inv`/`Eqv`), verified with compile-time `rfl` exit-gate theorems.
-   - [`lean/TraceTT/Server.lean`](lean/TraceTT/Server.lean): Persistent multi-session Lean 4 `MetaM` stdio RPC server (`NEW`, `DROP`, `SAVE`, `RESTORE`, `STEP`) supporting `LEARN`, `GOAL`, `INTRO`, `IND $k` (`Nat.rec` + `MVarId.intro1P`), `TRY`, `UNFOLD Lk [$j]`, `RW eq [occ]`, `Meta.SavedState` O(1) rollback, and real Lean 4 kernel certification (`withoutModifyingEnv (addDecl decl)`) on `QED` with zero `sorry`.
-2. **Pluggable `KernelBackend` & Unified 3-Zone Machine (`crates/tracett-core` + `crates/tracett-py`):**
-   - [`crates/tracett-core/src/backend.rs`](crates/tracett-core/src/backend.rs): Defines `BackendKind` (`TrackA | Lean`), `KernelBackend`, and `LeanBackend` sharing a warm `tracett-lean` subprocess over canonical v11 text (zero new Rust dependencies).
-   - [`crates/tracett-core/src/machine.rs`](crates/tracett-core/src/machine.rs) & [`crates/tracett-core/src/mask.rs`](crates/tracett-core/src/mask.rs): Integrates Lean rollback marks (`SAVE`/`RESTORE`) and tactic-aware `BanRhsCore` (`IND`, `RW`, `UNFOLD`) into `SearchMachine` while enabling Track-B tactics/stdlib tokens strictly under `BackendKind::Lean` (leaving Track A untouched).
-   - [`crates/tracett-py/src/lib.rs`](crates/tracett-py/src/lib.rs): Exposes `tracett_core.Session(backend="lean")` alongside the default `"track_a"`.
-3. **Verified Phase 5.0–5.1 Exit Gate:**
-   - [`crates/tracett-core/tests/milestone5_track_b.rs`](crates/tracett-core/tests/milestone5_track_b.rs) and [`tests/worked_examples/test_track_b_py.py`](tests/worked_examples/test_track_b_py.py) replay all 13 commands of **Spec Example 6.6** (`INTRO` → `IND $0` → `TRY ?2 := refl` → `RW $2` (`FAIL E_UNIF`) → `BACK ?1` (`BAN ?1 := IND $0 FAIL E_UNIF`) → `UNFOLD L0` → `IND $0` → `TRY ?3 := refl` → `RW $2` → `TRY ?5 := refl` → `QED`) with **100% `logit_mask` legality**, exact canonical replies, 0 tracked axioms, and **0 Track-A regressions** (`21/21` Rust + `65/65` Python tests passing).
+   - [`lean/TraceTT/Prelude.lean`](lean/TraceTT/Prelude.lean): Closed v11 standard library (`dne`, `Bool` ops, left-constructor recursive `Nat` ops `natAdd`..`natEqb`, totalized `div`/`mod` for `Nat`/`Int`/`BV`, `Int` `ipos`/`ineg`, `List` ops, impredicative `StepRel`/`Reach`/`Inv`/`Eqv`, tracked `smtAxiom`, `Decidable` `Nat`/`Int` order instances, and 12 zero-sorry `noConfusion` discrimination/injectivity helpers).
+   - [`lean/TraceTT/Server.lean`](lean/TraceTT/Server.lean): Persistent multi-session Lean 4 `MetaM` stdio RPC server with **isolated per-session `MetavarContext` O(1) rollback** (`SAVE`/`RESTORE` never interferes across concurrent sessions or drops Zone-2 lemmas), implementing `LEARN`, `GOAL`, `FOCUS`, `INTRO`, `IND $k` (`Bot`, `Or`, `And`, `ex`, `Bool`, `Nat`, `List` with unconditional dependent hypothesis generalization, and `Eq` discrimination/injectivity), `TRY` (with linear fresh `?h` holes, `refl`, `decide`), `UNFOLD Lk [$j]` (pure β-norm), `RW eq [occ]` (βι-norm + visible-occurrence rewrite), `QUERY_GOAL`/`ACCEPT_ORACLE*` for hybrid Z3 `O_SMT`, and real Lean 4 kernel certification (`withoutModifyingEnv (addDecl decl)`) on `QED` with zero `sorry`.
+2. **Warm `LeanWorkerPool`, Hybrid `O_SMT` Bridge, & Recency-Bounded `WIT` (`crates/tracett-core` + `crates/tracett-py`):**
+   - [`crates/tracett-core/src/backend.rs`](crates/tracett-core/src/backend.rs): Defines `BackendKind` (`TrackA | Lean`), `KernelBackend`, and a sharded warm `LeanWorkerPool` (default 4 workers, configurable via `TRACETT_LEAN_WORKERS=1..16`, lazy per-shard spawn, zero new Rust dependencies).
+   - [`crates/tracett-core/src/machine.rs`](crates/tracett-core/src/machine.rs) & [`crates/tracett-core/src/mask.rs`](crates/tracett-core/src/mask.rs): Routes Lean `CALL ?h/Lk/_ := O_SMT` and `O_FUZZ` through Rust's 120K-fuzzed `smt.rs`/`fuzz.rs` (preserving airtight `E_TEST WIT [...]` counterexamples under unencoded `Reach` context in Example 6.3), adds configurable **`WitPolicy`** (`All` | `Latest(k)` | `None`), and enforces exact Track-B `mask.rs` arities while keeping Track A untouched.
+   - [`crates/tracett-py/src/lib.rs`](crates/tracett-py/src/lib.rs): Exposes `tracett_core.Session(backend="track_a"|"lean", wit_policy="all"|"latest_1"|"none")` with **`py.detach(...)` GIL release** so Python `ThreadPoolExecutor` rollouts scale cleanly across warm Lean workers.
+3. **Verified Phase 5.2 Exit Gate:**
+   - [`crates/tracett-core/tests/milestone5_track_b.rs`](crates/tracett-core/tests/milestone5_track_b.rs) (`9/9` tests, `0.20s`) and [`tests/worked_examples/test_track_b_py.py`](tests/worked_examples/test_track_b_py.py) (`7/7` tests, `0.56s`) replay **ALL 5 Track-B Spec Worked Examples (`6.2`, `6.3` + buggy-invariant `FAIL E_TEST WIT` recovery, `6.6`, `6.7`, `6.9`)** token-for-token with **100% `logit_mask` legality**, pass the Track-B negative soundness suite (`Or`/`ex` large elim → `E_TYPE`, opaque `UNFOLD` → `E_UNSUP`, premature `QED` → `E_TERM`, `Eq` injectivity & vacuous `refl` → `E_UNIF`, `FOCUS` sibling guard), verify `WitPolicy` (`all` vs. `latest_1` vs. `none`), and keep all Track-A tests green (`29/29` Rust + `70/70` Python).
+   - **Warm `LeanWorkerPool` Throughput (Python `ThreadPoolExecutor`, Example 6.6 + 6.9 loops):**
+     * `1` worker: **`3,678` tactic steps/sec** (`311 MB` RSS)
+     * `4` workers (default): **`13,080` tactic steps/sec** (`1.24 GB` total RSS — **65× above** the 200 steps/sec target within `< 2 GB` RAM)
+     * `8` workers: **`15,960` tactic steps/sec** (`2.47 GB` total RSS)
 
-**Next (Phase 5.2+):** Expand `Server.lean` and the mask/machine for Spec Examples **6.2, 6.3, 6.7, and 6.9** (`List` induction, `Eq` discrimination/injectivity, `FOCUS` sibling switching, `STEP` local cuts, `O_RING`/`O_LIA`/`O_AUTO` oracles, and `Reach`/`Inv` state-space proofs), followed by Track-B procedural data generation, `Plain` + Recency-Bounded `WIT` SFT, and Sign-Aware GRPO.
+**Next (Phase 5.3+):** Build `python/tracett_lm/datagen_track_b.py` (4 procedural Track-B proof families: `prop_logic`, `nat_induction`, `list_induction`, `reach_invariants` with realistic rollback/strengthening traces), train Stage-1 SFT (`Plain` `12l_256d`, `block_size=2048`), run the Track-B Hybrid `WIT` ablation (`all` vs. `latest_1` vs. `none`), and move to Stage-2 Sign-Aware GRPO.
 
 > **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) and [`docs/MILESTONE5_HANDOFF.md`](docs/MILESTONE5_HANDOFF.md).
 

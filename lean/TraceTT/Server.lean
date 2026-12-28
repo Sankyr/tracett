@@ -6,13 +6,18 @@
     SAVE <sid> <mark_id>
     RESTORE <sid> <mark_id>
     STEP <sid> <canonical v11 command>
-  Replies for STEP:
+    QUERY_GOAL <sid>
+    ACCEPT_ORACLE <sid> <hole_id>
+    ACCEPT_ORACLE_LEMMA <sid> <lemma_id> <prop_v11>
+  Replies for STEP / RESTORE / ACCEPT_ORACLE*:
     META <focus|none> <next_hole> <ctx_len> <succeeded_01> <axioms>\t<canonical v11 reply>
 
-  Phase 5.1 vertical slice:
-  - Closed `LEARN`, `GOAL`, `INTRO`, `IND` (Nat/Bool/List/Or/And/Bot/Eq), `TRY`, `RW`, `UNFOLD`, `QED`
-  - Exact monotonic `$0..$(d-1)` FVarId levels + `Meta.SavedState` O(1) rollback on `BACK`
-  - Real Lean 4 kernel certification (`Environment.addDecl`) on `QED` (zero `sorry`)
+  Phase 5.2 Full Track-B Coverage:
+  - Spec Examples 6.2 (Or), 6.3 (Int Inv/Reach + decide + hybrid Rust Z3 O_SMT),
+    6.6 (Nat induction + BACK/BAN E_UNIF + UNFOLD), 6.7 (UNFOLD L0 $2),
+    and 6.9 (List Nat conditional induction + Eq noConfusion discrimination)
+  - Exact monotonic `$0..$(d-1)` FVarId levels + `Meta.SavedState` O(1) rollback
+  - Real Lean 4 kernel certification (`withoutModifyingEnv (addDecl decl)`) on `QED` (zero `sorry`)
 -/
 
 import Lean
@@ -98,22 +103,33 @@ partial def parseSTermAt (toks : Array String) (pos : Nat) : Except String (STer
   else
     return (.atom t, pos + 1)
 
+def parseHexDigits (hex : String) : Option Nat :=
+  if hex.isEmpty then none
+  else
+    hex.foldl (fun acc ch => do
+      let a ← acc
+      let d ←
+        if '0' ≤ ch && ch ≤ '9' then some (ch.toNat - '0'.toNat)
+        else if 'A' ≤ ch && ch ≤ 'F' then some (10 + ch.toNat - 'A'.toNat)
+        else none
+      some (a * 16 + d)) (some 0)
+
 def parseNatAtom (s : String) : Option Nat :=
   if s.startsWith "N" then
     (s.drop 1).toString.toNat?
   else if s.startsWith "<" && s.endsWith ">" then
     let hex := ((s.drop 1).dropEnd 1).toString
-    if hex.isEmpty then none
-    else
-      hex.foldl (fun acc ch => do
-        let a ← acc
-        let d ←
-          if '0' ≤ ch && ch ≤ '9' then some (ch.toNat - '0'.toNat)
-          else if 'A' ≤ ch && ch ≤ 'F' then some (10 + ch.toNat - 'A'.toNat)
-          else none
-        some (a * 16 + d)) (some 0)
+    parseHexDigits hex
   else
     none
+
+def parseSignedAtom (s : String) : Option Int :=
+  if s.startsWith "<-" && s.endsWith ">" then
+    let hex := ((s.drop 2).dropEnd 1).toString
+    (parseHexDigits hex).bind fun mag =>
+      if mag == 0 then none else some (Int.negSucc (mag - 1))
+  else
+    (parseNatAtom s).map Int.ofNat
 
 def parsePrefixedIdx (pfx : String) (s : String) : Option Nat :=
   if s.startsWith (pfx ++ "+") then
@@ -123,16 +139,24 @@ def parsePrefixedIdx (pfx : String) (s : String) : Option Nat :=
   else
     none
 
+def fmtHexUpper (n : Nat) : String := Id.run do
+  let digits := "0123456789ABCDEF".toList.toArray
+  let mut k := n
+  let mut acc : List Char := []
+  if k == 0 then return "0"
+  while k > 0 do
+    acc := digits[k % 16]! :: acc
+    k := k / 16
+  return String.ofList acc
+
 def fmtNatV11 (n : Nat) : String :=
   if n ≤ 15 then s!"N{n}"
-  else Id.run do
-    let digits := "0123456789ABCDEF".toList.toArray
-    let mut k := n
-    let mut acc : List Char := []
-    while k > 0 do
-      acc := digits[k % 16]! :: acc
-      k := k / 16
-    return "<" ++ String.ofList acc ++ ">"
+  else "<" ++ fmtHexUpper n ++ ">"
+
+def fmtIntV11 (z : Int) : String :=
+  match z with
+  | Int.ofNat n => s!"(int {fmtNatV11 n})"
+  | Int.negSucc k => s!"(int <-{fmtHexUpper (k + 1)}>)"
 
 def fmtAddrV11 (pfx : String) (idx : Nat) : String :=
   if idx ≤ 15 then s!"{pfx}{idx}"
@@ -159,11 +183,11 @@ structure HoleEntry where
 structure LemmaEntry where
   constName : Name
   ty : Expr
-  val : Expr
-  deriving Inhabited
+  val? : Option Expr
+  decl : Declaration
 
 structure SessionSnap where
-  metaState : Meta.SavedState
+  mctx : MetavarContext
   goalStarted : Bool
   qedDone : Bool
   rootMVar : Option MVarId
@@ -175,6 +199,7 @@ structure SessionSnap where
 
 structure SessionState where
   sid : Nat
+  mctx : MetavarContext := {}
   goalStarted : Bool := false
   qedDone : Bool := false
   rootMVar : Option MVarId := none
@@ -183,6 +208,7 @@ structure SessionState where
   nextHole : Nat := 0
   holes : Std.HashMap Nat HoleEntry := {}
   lemmas : Std.HashMap Nat LemmaEntry := {}
+  lemmaOrder : Array Nat := #[]
   lemmaRev : Std.HashMap Name Nat := {}
   saved : Std.HashMap Nat SessionSnap := {}
   trackedAxioms : Nat := 0
@@ -191,21 +217,150 @@ def lemmaName (sid idx : Nat) : Name :=
   Name.mkStr3 "TraceTTUser" s!"s{sid}" s!"L{idx}"
 
 -- ============================================================================
--- 3. Elaborator: Canonical v11 STerm → Lean Expr (MetaM)
+-- 3. Beta-Iota Normalization (Preserving User `L*` & Stdlib Macros!)
 -- ============================================================================
+
+partial def closedNatVal? (e : Expr) : Option Nat :=
+  match e with
+  | .lit (.natVal n) => some n
+  | .const ``Nat.zero _ => some 0
+  | .app (.const ``Nat.succ _) arg => (closedNatVal? arg).map (· + 1)
+  | .app (.app (.app (.const ``OfNat.ofNat _) _) lit) _ => closedNatVal? lit
+  | _ => none
+
+/-- Pure β-normalization (preserves `L*`, stdlib macros, and unreduced `add`/`concat` calls for `UNFOLD` & `INTRO`). -/
+partial def betaNorm (e : Expr) : MetaM Expr := do
+  let e ← instantiateMVars e
+  match e with
+  | .app .. =>
+    let fn ← betaNorm e.getAppFn
+    let mut args := #[]
+    for a in e.getAppArgs do
+      args := args.push (← betaNorm a)
+    if fn.isLambda && args.size > 0 then
+      return ← betaNorm (fn.beta args)
+    return mkAppN fn args
+  | .lam n d b bi =>
+    let d' ← betaNorm d
+    withLocalDecl n bi d' fun fv => do
+      let b' ← betaNorm (b.instantiate1 fv)
+      mkLambdaFVars #[fv] b'
+  | .forallE n d b bi =>
+    let d' ← betaNorm d
+    withLocalDecl n bi d' fun fv => do
+      let b' ← betaNorm (b.instantiate1 fv)
+      mkForallFVars #[fv] b'
+  | _ => return e
+
+/-- Reduce β-redexes and exact Section 4.7 ι-rules WITHOUT δ-unfolding user `L*`
+    constants or stdlib macros (`StepRel`, `Reach`, `Inv`, `Eqv`, `Not`, `Iff`). -/
+partial def betaIotaNorm (e : Expr) : MetaM Expr := do
+  let e ← instantiateMVars e
+  match e with
+  | .app .. =>
+    let fn ← betaIotaNorm e.getAppFn
+    let mut args := #[]
+    for a in e.getAppArgs do
+      args := args.push (← betaIotaNorm a)
+    let rebuilt := mkAppN fn args
+    -- β-reduction
+    if fn.isLambda && args.size > 0 then
+      let reduced := fn.beta args
+      return ← betaIotaNorm reduced
+    -- Nat.add left-constructor ι-rules (Spec Section 4.7)
+    if rebuilt.isAppOfArity ``TraceTT.natAdd 2 then
+      let a := args[0]!
+      let b := args[1]!
+      if let some 0 := closedNatVal? a then
+        return b
+      if a.isAppOfArity ``Nat.succ 1 then
+        let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) a.appArg! b)
+        return mkApp (Expr.const ``Nat.succ []) inner
+      if let some k := closedNatVal? a then
+        if k > 0 then
+          let pred := if k == 1 then Expr.const ``Nat.zero [] else mkNatLit (k - 1)
+          let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) pred b)
+          return mkApp (Expr.const ``Nat.succ []) inner
+    -- Nat.mul left-constructor ι-rules
+    if rebuilt.isAppOfArity ``TraceTT.natMul 2 then
+      let a := args[0]!
+      let b := args[1]!
+      if let some 0 := closedNatVal? a then
+        return Expr.const ``Nat.zero []
+      if a.isAppOfArity ``Nat.succ 1 then
+        let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natMul []) a.appArg! b)
+        return ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) b inner)
+    -- List.concat left-constructor ι-rules (Spec Section 4.7)
+    if rebuilt.isAppOfArity ``TraceTT.listConcat 3 then
+      let ty := args[0]!
+      let xs := args[1]!
+      let ys := args[2]!
+      let lvls := fn.constLevels!
+      if xs.isAppOfArity ``List.nil 1 then
+        return ys
+      if xs.isAppOfArity ``List.cons 3 then
+        let cArgs := xs.getAppArgs
+        let h := cArgs[1]!
+        let t := cArgs[2]!
+        let tail ← betaIotaNorm (mkApp3 (Expr.const ``TraceTT.listConcat lvls) ty t ys)
+        return mkApp3 (Expr.const ``List.cons lvls) ty h tail
+    -- List.len left-constructor ι-rules
+    if rebuilt.isAppOfArity ``TraceTT.listLen 2 then
+      let xs := args[1]!
+      if xs.isAppOfArity ``List.nil 1 then
+        return Expr.const ``Nat.zero []
+      if xs.isAppOfArity ``List.cons 3 then
+        let tail ← betaIotaNorm (mkApp2 fn args[0]! xs.getAppArgs[2]!)
+        return mkApp (Expr.const ``Nat.succ []) tail
+    return rebuilt
+  | .lam n d b bi =>
+    let d' ← betaIotaNorm d
+    withLocalDecl n bi d' fun fv => do
+      let b' ← betaIotaNorm (b.instantiate1 fv)
+      mkLambdaFVars #[fv] b'
+  | .forallE n d b bi =>
+    let d' ← betaIotaNorm d
+    withLocalDecl n bi d' fun fv => do
+      let b' ← betaIotaNorm (b.instantiate1 fv)
+      mkForallFVars #[fv] b'
+  | _ => return e
+
+-- ============================================================================
+-- 4. Elaborator: Canonical v11 STerm → Lean Expr (MetaM)
+-- ============================================================================
+
+structure SpawnedHole where
+  id : Nat
+  mvarId : MVarId
+  ctxFVars : Array FVarId
+  ctxTypes : Array Expr
+  deltaStart : Nat
+
+structure HoleSpawnState where
+  nextHole : Nat
+  spawned : Array SpawnedHole := #[]
 
 structure ElabCtx where
   sid : Nat
   lemmas : Std.HashMap Nat LemmaEntry
   ctxFVars : Array FVarId
+  ctxTypes : Array Expr := #[]
   locFVars : Array FVarId := #[] -- index 0 = outermost, last = ^0
-  allowHoles : Bool := false
+  locTypes : Array Expr := #[]
+  holeRef? : Option (IO.Ref HoleSpawnState) := none
 
 def getLocFVar (ec : ElabCtx) (idx : Nat) : Except String FVarId :=
   if idx < ec.locFVars.size then
     .ok ec.locFVars[ec.locFVars.size - 1 - idx]!
   else
     .error "E_TYPE"
+
+/-- Check whether `e` contains any free variable from `fvs`. -/
+def containsAnyFVar (e : Expr) (fvs : Array FVarId) : Bool :=
+  (e.find? fun sub =>
+    match sub with
+    | .fvar fv => fvs.contains fv
+    | _ => false).isSome
 
 partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := none) : MetaM (Except String Expr) := do
   match st with
@@ -218,6 +373,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
     if s == "false" then return .ok (Expr.const ``Bool.false [])
     if s == "Bot" then return .ok (Expr.const ``False [])
     if s == "Top" then return .ok (Expr.const ``True [])
+    if s == "Unit" then return .ok (Expr.const ``PUnit [Level.succ Level.zero])
     if s == "unit" then return .ok (Expr.const ``True.intro [])
     if s == "refl" then
       let some exp := expected? | return .error "E_TYPE"
@@ -230,8 +386,44 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         else
           return .error "E_UNIF"
       | none => return .error "E_TYPE"
+    if s == "decide" then
+      let some exp := expected? | return .error "E_TYPE"
+      let expNorm ← betaIotaNorm exp
+      -- `decide` is independent of context hypotheses: reject free context vars
+      if containsAnyFVar expNorm (ec.ctxFVars ++ ec.locFVars) then
+        return .error "E_UNSUP"
+      let decTy := mkApp (Expr.const ``Decidable []) expNorm
+      match ← synthInstance? decTy with
+      | none => return .error "E_UNSUP"
+      | some inst =>
+        let decVal := mkApp2 (Expr.const ``Decidable.decide []) expNorm inst
+        let red ← whnf decVal
+        if red.isConstOf ``Bool.true then
+          let pf ← mkAppOptM ``of_decide_eq_true #[some expNorm, some inst, some (← mkEqRefl (Expr.const ``Bool.true []))]
+          return .ok pf
+        else if red.isConstOf ``Bool.false then
+          return .error "E_CONF"
+        else
+          return .error "E_UNSUP"
+    if let some hid := parsePrefixedIdx "?" s then
+      let some ref := ec.holeRef? | return .error "E_TERM"
+      let some exp := expected? | return .error "E_UNIF"
+      let st ← ref.get
+      if hid != st.nextHole then
+        return .error "E_TERM"
+      let expNorm ← betaIotaNorm exp
+      let mv ← mkFreshExprMVar (some expNorm)
+      let sp : SpawnedHole := {
+        id := hid
+        mvarId := mv.mvarId!
+        ctxFVars := ec.ctxFVars ++ ec.locFVars
+        ctxTypes := ec.ctxTypes ++ ec.locTypes
+        deltaStart := ec.ctxFVars.size
+      }
+      ref.set { nextHole := hid + 1, spawned := st.spawned.push sp }
+      return .ok mv
     if let some n := parseNatAtom s then
-      return .ok (if n == 0 then Expr.const ``Nat.zero [] else mkNatLit n)
+      return .ok (if n == 0 then Expr.const ``Nat.zero [] else Expr.lit (.natVal n))
     if let some k := parsePrefixedIdx "^" s then
       match getLocFVar ec k with
       | .ok fv => return .ok (Expr.fvar fv)
@@ -258,10 +450,32 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         | .atom uStr =>
           match parseNatAtom uStr with
           | some u =>
-            if u > 15 then return .error "E_UNSUP"
+            if u > 14 then return .error "E_UNSUP"
             return .ok (Expr.sort (Level.succ (Level.ofNat u)))
           | none => return .error "E_TERM"
         | _ => return .error "E_TERM"
+
+      -- (int n) / (int <-hex>)
+      if h == "int" && items.size == 2 then
+        match items[1]! with
+        | .atom zStr =>
+          match parseSignedAtom zStr with
+          | some (Int.ofNat n) =>
+            let natE := if n == 0 then Expr.const ``Nat.zero [] else Expr.lit (.natVal n)
+            return .ok (mkApp (Expr.const ``Int.ofNat []) natE)
+          | some (Int.negSucc k) =>
+            let natE := if k == 0 then Expr.const ``Nat.zero [] else Expr.lit (.natVal k)
+            return .ok (mkApp (Expr.const ``Int.negSucc []) natE)
+          | none => return .error "E_TERM"
+        | _ => return .error "E_TERM"
+
+      -- (ipos n), (ineg n)
+      if h == "ipos" && items.size == 2 then
+        let .ok n ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        return .ok (mkApp (Expr.const ``Int.ofNat []) n)
+      if h == "ineg" && items.size == 2 then
+        let .ok n ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        return .ok (mkApp (Expr.const ``Int.negSucc []) n)
 
       -- (-> A B) non-binding arrow (does NOT push onto locFVars!)
       if h == "->" && items.size == 3 then
@@ -273,18 +487,46 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       if h == "pi" && items.size == 3 then
         let .ok dom ← elabSTerm ec items[1]! | return .error "E_TYPE"
         let res ← withLocalDeclD `x dom fun fv => do
-          let .ok cod ← elabSTerm { ec with locFVars := ec.locFVars.push fv.fvarId! } items[2]!
-            | return Except.error "E_TYPE"
+          let ec' := { ec with locFVars := ec.locFVars.push fv.fvarId!, locTypes := ec.locTypes.push dom }
+          let .ok cod ← elabSTerm ec' items[2]! | return Except.error "E_TYPE"
           return Except.ok (← mkForallFVars #[fv] cod)
         return res
 
       -- (lam A body)
       if h == "lam" && items.size == 3 then
         let .ok dom ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let expBody? ← match expected? with
+          | some exp =>
+            let expW ← whnf exp
+            match expW with
+            | .forallE _ _ b _ => pure (some b)
+            | _ => pure none
+          | none => pure none
         let res ← withLocalDeclD `x dom fun fv => do
-          let .ok body ← elabSTerm { ec with locFVars := ec.locFVars.push fv.fvarId! } items[2]!
-            | return Except.error "E_TYPE"
+          let ec' := { ec with locFVars := ec.locFVars.push fv.fvarId!, locTypes := ec.locTypes.push dom }
+          let bodyExp? := expBody?.map fun b => b.instantiate1 fv
+          let .ok body ← elabSTerm ec' items[2]! bodyExp? | return Except.error "E_TYPE"
           return Except.ok (← mkLambdaFVars #[fv] body)
+        return res
+
+      -- (ex A P)
+      if h == "ex" && items.size == 3 then
+        let .ok dom ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let res ← withLocalDeclD `x dom fun fv => do
+          let ec' := { ec with locFVars := ec.locFVars.push fv.fvarId!, locTypes := ec.locTypes.push dom }
+          let .ok body ← elabSTerm ec' items[2]! (some (Expr.sort Level.zero)) | return Except.error "E_TYPE"
+          let pred ← mkLambdaFVars #[fv] body
+          return Except.ok (← mkAppM ``Exists #[pred])
+        return res
+
+      -- (sig A B)
+      if h == "sig" && items.size == 3 then
+        let .ok dom ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let res ← withLocalDeclD `x dom fun fv => do
+          let ec' := { ec with locFVars := ec.locFVars.push fv.fvarId!, locTypes := ec.locTypes.push dom }
+          let .ok body ← elabSTerm ec' items[2]! | return Except.error "E_TYPE"
+          let pred ← mkLambdaFVars #[fv] body
+          return Except.ok (← mkAppM ``PSigma #[pred])
         return res
 
       -- (succ x)
@@ -316,6 +558,11 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         let .ok xs ← elabSTerm ec items[2]! | return .error "E_TYPE"
         return .ok (← mkAppM ``List.cons #[x, xs])
 
+      -- (len xs)
+      if h == "len" && items.size == 2 then
+        let .ok xs ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listLen #[xs])
+
       -- (Eq T lhs rhs)
       if h == "Eq" && items.size == 4 then
         let .ok lhs ← elabSTerm ec items[2]! | return .error "E_TYPE"
@@ -328,12 +575,79 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           if !(← isDefEq lhsTy t) then return .error "E_TYPE"
           return .ok (← mkEq lhs rhs)
 
-      -- (sym eq)
+      -- (sym eq), (trans eq1 eq2), (cong f eq)
       if h == "sym" && items.size == 2 then
         let .ok eq ← elabSTerm ec items[1]! | return .error "E_TYPE"
         return .ok (← mkEqSymm eq)
+      if h == "trans" && items.size == 3 then
+        let .ok eq1 ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok eq2 ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        return .ok (← mkEqTrans eq1 eq2)
+      if h == "cong" && items.size == 3 then
+        let .ok f ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok eq ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        return .ok (← mkCongrArg f eq)
 
-      -- (Or P Q), (And P Q), (Not P), (Iff P Q), (inl x), (inr x)
+      -- (StepRel S)
+      if h == "StepRel" && items.size == 2 then
+        let .ok sTy ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.StepRel #[sTy])
+
+      -- (Reach S R s0 s)
+      if h == "Reach" && items.size == 5 then
+        let .ok rE ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        let rTy ← whnf (← inferType rE)
+        let sTy ← match items[1]! with
+          | .atom "_" =>
+            match rTy with
+            | .forallE _ dom _ _ => pure dom
+            | _ => return .error "E_TYPE"
+          | sSt =>
+            let .ok s ← elabSTerm ec sSt | return .error "E_TYPE"
+            pure s
+        let .ok s0E ← elabSTerm ec items[3]! (some sTy) | return .error "E_TYPE"
+        let .ok sE ← elabSTerm ec items[4]! (some sTy) | return .error "E_TYPE"
+        return .ok (← mkAppOptM ``TraceTT.Reach #[some sTy, some rE, some s0E, some sE])
+
+      -- (Inv S R s0 P)
+      if h == "Inv" && items.size == 5 then
+        let .ok rE ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        let rTy ← whnf (← inferType rE)
+        let sTy ← match items[1]! with
+          | .atom "_" =>
+            match rTy with
+            | .forallE _ dom _ _ => pure dom
+            | _ => return .error "E_TYPE"
+          | sSt =>
+            let .ok s ← elabSTerm ec sSt | return .error "E_TYPE"
+            pure s
+        let .ok s0E ← elabSTerm ec items[3]! (some sTy) | return .error "E_TYPE"
+        let pExp ← mkArrow sTy (Expr.sort Level.zero)
+        let .ok pE ← elabSTerm ec items[4]! (some pExp) | return .error "E_TYPE"
+        return .ok (← mkAppOptM ``TraceTT.Inv #[some sTy, some rE, some s0E, some pE])
+
+      -- (Le a b), (Lt a b)
+      if h == "Le" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let tyA ← whnf (← inferType a)
+        let .ok b ← elabSTerm ec items[2]! (some tyA) | return .error "E_TYPE"
+        if tyA.isConstOf ``Int then
+          return .ok (mkApp2 (Expr.const ``Int.le []) a b)
+        else if tyA.isConstOf ``Nat then
+          return .ok (mkApp2 (Expr.const ``Nat.le []) a b)
+        else return .error "E_TYPE"
+
+      if h == "Lt" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let tyA ← whnf (← inferType a)
+        let .ok b ← elabSTerm ec items[2]! (some tyA) | return .error "E_TYPE"
+        if tyA.isConstOf ``Int then
+          return .ok (mkApp2 (Expr.const ``Int.lt []) a b)
+        else if tyA.isConstOf ``Nat then
+          return .ok (mkApp2 (Expr.const ``Nat.lt []) a b)
+        else return .error "E_TYPE"
+
+      -- (Or P Q), (And P Q), (Not P), (Iff P Q), (inl x), (inr x), (pair a b), (absurd A h), (dne h)
       if h == "Or" && items.size == 3 then
         let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
         let .ok q ← elabSTerm ec items[2]! | return .error "E_TYPE"
@@ -345,6 +659,10 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       if h == "Not" && items.size == 2 then
         let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
         return .ok (mkApp (Expr.const ``Not []) p)
+      if h == "Iff" && items.size == 3 then
+        let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok q ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``Iff []) p q)
       if h == "inl" && items.size == 2 then
         let some exp := expected? | return .error "E_TYPE"
         let expW ← whnf exp
@@ -363,6 +681,62 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let .ok hq ← elabSTerm ec items[1]! (some q) | return .error "E_TYPE"
           return .ok (mkApp3 (Expr.const ``Or.inr []) p q hq)
         else return .error "E_TYPE"
+      if h == "pair" && items.size == 3 then
+        let some exp := expected? | return .error "E_TYPE"
+        let expW ← whnf exp
+        if expW.isAppOfArity ``And 2 then
+          let p := expW.appFn!.appArg!
+          let q := expW.appArg!
+          let .ok hp ← elabSTerm ec items[1]! (some p) | return .error "E_TYPE"
+          let .ok hq ← elabSTerm ec items[2]! (some q) | return .error "E_TYPE"
+          return .ok (mkApp4 (Expr.const ``And.intro []) p q hp hq)
+        else if expW.isAppOfArity ``Exists 2 then
+          let aTy := expW.appFn!.appArg!
+          let pred := expW.appArg!
+          let .ok w ← elabSTerm ec items[1]! (some aTy) | return .error "E_TYPE"
+          let pW ← betaIotaNorm (mkApp pred w)
+          let .ok hw ← elabSTerm ec items[2]! (some pW) | return .error "E_TYPE"
+          return .ok (← mkAppOptM ``Exists.intro #[some aTy, some pred, some w, some hw])
+        else if expW.isAppOfArity ``PSigma 2 then
+          let aTy := expW.appFn!.appArg!
+          let pred := expW.appArg!
+          let .ok w ← elabSTerm ec items[1]! (some aTy) | return .error "E_TYPE"
+          let pW ← betaIotaNorm (mkApp pred w)
+          let .ok hw ← elabSTerm ec items[2]! (some pW) | return .error "E_TYPE"
+          return .ok (← mkAppOptM ``PSigma.mk #[some aTy, some pred, some w, some hw])
+        else return .error "E_TYPE"
+      if h == "fst" && items.size == 2 then
+        let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let pTy ← whnf (← inferType p)
+        if pTy.isAppOfArity ``And 2 then
+          return .ok (← mkAppM ``And.left #[p])
+        else if pTy.isAppOfArity ``PSigma 2 then
+          return .ok (← mkAppM ``PSigma.fst #[p])
+        else return .error "E_TYPE"
+      if h == "snd" && items.size == 2 then
+        let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let pTy ← whnf (← inferType p)
+        if pTy.isAppOfArity ``And 2 then
+          return .ok (← mkAppM ``And.right #[p])
+        else if pTy.isAppOfArity ``PSigma 2 then
+          return .ok (← mkAppM ``PSigma.snd #[p])
+        else return .error "E_TYPE"
+      if h == "absurd" && items.size == 3 then
+        let .ok hf ← elabSTerm ec items[2]! (some (Expr.const ``False [])) | return .error "E_TYPE"
+        let targetTy ← match items[1]! with
+          | .atom "_" =>
+            let some exp := expected? | return .error "E_TYPE"
+            pure exp
+          | aSt =>
+            let .ok a ← elabSTerm ec aSt | return .error "E_TYPE"
+            pure a
+        return .ok (← mkAppOptM ``False.elim #[some targetTy, some hf])
+      if h == "dne" && items.size == 2 then
+        let some exp := expected? | return .error "E_TYPE"
+        if !(← isProp exp) then return .error "E_TYPE"
+        let nnExp ← mkArrow (← mkArrow exp (Expr.const ``False [])) (Expr.const ``False [])
+        let .ok hnn ← elabSTerm ec items[1]! (some nnExp) | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``TraceTT.dne []) exp hnn)
 
       -- Overloaded binary arithmetic / list ops
       if h == "add" && items.size == 3 then
@@ -403,41 +777,57 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           return .ok (← mkAppM ``TraceTT.listConcat #[a, b])
         else return .error "E_TYPE"
 
-      -- General function application `(f a1 ... ak)`
+      -- General function application `(f a1 ... ak)` with bidirectional expected-type propagation!
       let .ok fn ← elabSTerm ec head | return .error "E_TYPE"
       let mut cur := fn
+      let mut fnTy ← inferType fn
       for idx in [1:items.size] do
-        let .ok arg ← elabSTerm ec items[idx]! | return .error "E_TYPE"
-        cur := mkApp cur arg
+        let fnTyW ← whnf fnTy
+        let argExp? := match fnTyW with
+          | .forallE _ dom _ _ => some dom
+          | _ => none
+        let argRes ← elabSTerm ec items[idx]! argExp?
+        match argRes with
+        | .error e => return .error e
+        | .ok arg =>
+          cur := mkApp cur arg
+          fnTy ← match fnTyW with
+            | .forallE _ _ body _ => pure (body.instantiate1 arg)
+            | _ => inferType cur
       return .ok cur
 
     | _ =>
       let .ok fn ← elabSTerm ec head | return .error "E_TYPE"
       let mut cur := fn
+      let mut fnTy ← inferType fn
       for idx in [1:items.size] do
-        let .ok arg ← elabSTerm ec items[idx]! | return .error "E_TYPE"
-        cur := mkApp cur arg
+        let fnTyW ← whnf fnTy
+        let argExp? := match fnTyW with
+          | .forallE _ dom _ _ => some dom
+          | _ => none
+        let argRes ← elabSTerm ec items[idx]! argExp?
+        match argRes with
+        | .error e => return .error e
+        | .ok arg =>
+          cur := mkApp cur arg
+          fnTy ← match fnTyW with
+            | .forallE _ _ body _ => pure (body.instantiate1 arg)
+            | _ => inferType cur
       return .ok cur
 
 -- ============================================================================
--- 4. Canonical Printer: Lean Expr → Canonical v11 Surface Text
+-- 5. Canonical Printer: Lean Expr → Canonical v11 Surface Text
 -- ============================================================================
 
 structure PrintCtx where
   lemmaRev : Std.HashMap Name Nat
   ctxFVars : Array FVarId
   locFVars : Array FVarId := #[]
+  expandStepRel : Bool := false
 
 partial def isSimpleInferredType (e : Expr) : Bool :=
   e.isConstOf ``Nat || e.isConstOf ``Int || e.isConstOf ``Bool || e == Expr.sort Level.zero
     || e.isFVar || (e.isAppOfArity ``List 1 && isSimpleInferredType e.appArg!)
-
-partial def closedNatVal? (e : Expr) : Option Nat :=
-  match e with
-  | .lit (.natVal n) => some n
-  | .const ``Nat.zero _ => some 0
-  | .app (.const ``Nat.succ _) arg => (closedNatVal? arg).map (· + 1)
-  | _ => none
 
 partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
   let e ← instantiateMVars e
@@ -446,7 +836,6 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
   match e with
   | .sort .zero => return "Prop"
   | .sort (.succ u) =>
-    -- Concrete universe level 0..14
     let rec lvlNum : Level → Nat
       | .zero => 0
       | .succ l => lvlNum l + 1
@@ -465,16 +854,14 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
     if n == ``True.intro then return "unit"
     return n.toString
   | .fvar fv =>
-    -- Check local binders first (innermost = ^0)
     for revIdx in [0:pc.locFVars.size] do
       let idx := pc.locFVars.size - 1 - revIdx
       if pc.locFVars[idx]! == fv then
         return fmtLocV11 revIdx
-    -- Check context levels ($0..)
     for j in [0:pc.ctxFVars.size] do
       if pc.ctxFVars[j]! == fv then
         return fmtAddrV11 "$" j
-    return s!"$?"
+    return "$?"
   | .forallE name dom body bi =>
     let domS ← printExprV11 pc dom
     if !body.hasLooseBVars then
@@ -492,7 +879,16 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
       let bodyS ← printExprV11 { pc with locFVars := pc.locFVars.push fv.fvarId! } bodyInst
       return s!"(lam {domS} {bodyS})"
   | .app .. =>
-    -- Special canonical forms
+    -- Int literals & constructors
+    if e.isAppOfArity ``Int.ofNat 1 then
+      if let some n := closedNatVal? e.appArg! then
+        return fmtIntV11 (Int.ofNat n)
+      return s!"(ipos {← printExprV11 pc e.appArg!})"
+    if e.isAppOfArity ``Int.negSucc 1 then
+      if let some k := closedNatVal? e.appArg! then
+        return fmtIntV11 (Int.negSucc k)
+      return s!"(ineg {← printExprV11 pc e.appArg!})"
+    -- Equality
     if e.isAppOfArity ``Eq 3 then
       let args := e.getAppArgs
       let ty := args[0]!
@@ -500,20 +896,51 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
       let rhs := args[2]!
       let tyS ← if isSimpleInferredType ty then pure "_" else printExprV11 pc ty
       return s!"(Eq {tyS} {← printExprV11 pc lhs} {← printExprV11 pc rhs})"
+    -- State-space macros (Spec Section 5.4, Example 6.3)
+    if e.isAppOfArity ``TraceTT.StepRel 1 then
+      let sS ← printExprV11 pc e.appArg!
+      if pc.expandStepRel then
+        return s!"(-> {sS} (-> {sS} Prop))"
+      return s!"(StepRel {sS})"
+    if e.isAppOfArity ``TraceTT.Reach 4 then
+      let args := e.getAppArgs
+      let tyS ← if isSimpleInferredType args[0]! then pure "_" else printExprV11 pc args[0]!
+      return s!"(Reach {tyS} {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.Inv 4 then
+      let args := e.getAppArgs
+      let tyS ← if isSimpleInferredType args[0]! then pure "_" else printExprV11 pc args[0]!
+      return s!"(Inv {tyS} {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    -- Orders
+    if e.isAppOfArity ``Int.le 2 || e.isAppOfArity ``Nat.le 2 then
+      let args := e.getAppArgs
+      return s!"(Le {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``Int.lt 2 || e.isAppOfArity ``Nat.lt 2 then
+      let args := e.getAppArgs
+      return s!"(Lt {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``LE.le 4 then
+      let args := e.getAppArgs
+      return s!"(Le {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``LT.lt 4 then
+      let args := e.getAppArgs
+      return s!"(Lt {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    -- Arithmetic & List ops
     if e.isAppOfArity ``Nat.succ 1 then
       return s!"(succ {← printExprV11 pc e.appArg!})"
-    if e.isAppOfArity ``TraceTT.natAdd 2 then
+    if e.isAppOfArity ``TraceTT.natAdd 2 || e.isAppOfArity ``Int.add 2 then
       let args := e.getAppArgs
       return s!"(add {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
-    if e.isAppOfArity ``TraceTT.natSub 2 then
+    if e.isAppOfArity ``TraceTT.natSub 2 || e.isAppOfArity ``Int.sub 2 then
       let args := e.getAppArgs
       return s!"(sub {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
-    if e.isAppOfArity ``TraceTT.natMul 2 then
+    if e.isAppOfArity ``TraceTT.natMul 2 || e.isAppOfArity ``Int.mul 2 then
       let args := e.getAppArgs
       return s!"(mul {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
     if e.isAppOfArity ``TraceTT.listConcat 3 then
       let args := e.getAppArgs
       return s!"(concat {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!})"
+    if e.isAppOfArity ``TraceTT.listLen 2 then
+      let args := e.getAppArgs
+      return s!"(len {← printExprV11 pc args[1]!})"
     if e.isAppOfArity ``List 1 then
       return s!"(List {← printExprV11 pc e.appArg!})"
     if e.isAppOfArity ``List.nil 1 then
@@ -521,6 +948,7 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
     if e.isAppOfArity ``List.cons 3 then
       let args := e.getAppArgs
       return s!"(cons {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!})"
+    -- Logic & Pairs
     if e.isAppOfArity ``Or 2 then
       let args := e.getAppArgs
       return s!"(Or {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
@@ -529,6 +957,31 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
       return s!"(And {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
     if e.isAppOfArity ``Not 1 then
       return s!"(Not {← printExprV11 pc e.appArg!})"
+    if e.isAppOfArity ``Iff 2 then
+      let args := e.getAppArgs
+      return s!"(Iff {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``Exists 2 then
+      let args := e.getAppArgs
+      let domS ← printExprV11 pc args[0]!
+      let bodyS ← match args[1]! with
+        | .lam n d b bi =>
+          withLocalDecl n bi d fun fv =>
+            printExprV11 { pc with locFVars := pc.locFVars.push fv.fvarId! } (b.instantiate1 fv)
+        | pred =>
+          withLocalDeclD `x args[0]! fun fv =>
+            printExprV11 { pc with locFVars := pc.locFVars.push fv.fvarId! } (mkApp pred fv)
+      return s!"(ex {domS} {bodyS})"
+    if e.isAppOfArity ``PSigma 2 then
+      let args := e.getAppArgs
+      let domS ← printExprV11 pc args[0]!
+      let bodyS ← match args[1]! with
+        | .lam n d b bi =>
+          withLocalDecl n bi d fun fv =>
+            printExprV11 { pc with locFVars := pc.locFVars.push fv.fvarId! } (b.instantiate1 fv)
+        | pred =>
+          withLocalDeclD `x args[0]! fun fv =>
+            printExprV11 { pc with locFVars := pc.locFVars.push fv.fvarId! } (mkApp pred fv)
+      return s!"(sig {domS} {bodyS})"
     let fn := e.getAppFn
     let args := e.getAppArgs
     let fnS ← printExprV11 pc fn
@@ -539,62 +992,8 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
   | _ => return "_"
 
 -- ============================================================================
--- 5. Beta-Iota Normalization (Preserving User `L*` Names!) & Unfold / Rewrite
+-- 6. Syntactic Unfold & Visible-Occurrence Rewrite Helpers
 -- ============================================================================
-
-/-- Reduce β-redexes and exact Section 4.7 ι-rules WITHOUT δ-unfolding user `L*` constants. -/
-partial def betaIotaNorm (e : Expr) : MetaM Expr := do
-  let e ← instantiateMVars e
-  match e with
-  | .app .. =>
-    let fn ← betaIotaNorm e.getAppFn
-    let mut args := #[]
-    for a in e.getAppArgs do
-      args := args.push (← betaIotaNorm a)
-    let rebuilt := mkAppN fn args
-    -- β-reduction
-    if fn.isLambda && args.size > 0 then
-      let reduced := fn.beta args
-      return ← betaIotaNorm reduced
-    -- Nat.add left-constructor ι-rules (Spec Section 4.7)
-    if rebuilt.isAppOfArity ``TraceTT.natAdd 2 then
-      let a := args[0]!
-      let b := args[1]!
-      if let some 0 := closedNatVal? a then
-        return b
-      if a.isAppOfArity ``Nat.succ 1 then
-        let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) a.appArg! b)
-        return mkApp (Expr.const ``Nat.succ []) inner
-      if let some k := closedNatVal? a then
-        if k > 0 then
-          let pred := if k == 1 then Expr.const ``Nat.zero [] else mkNatLit (k - 1)
-          let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) pred b)
-          return mkApp (Expr.const ``Nat.succ []) inner
-    -- List.concat left-constructor ι-rules (Spec Section 4.7)
-    if rebuilt.isAppOfArity ``TraceTT.listConcat 3 then
-      let ty := args[0]!
-      let xs := args[1]!
-      let ys := args[2]!
-      if xs.isAppOfArity ``List.nil 1 then
-        return ys
-      if xs.isAppOfArity ``List.cons 3 then
-        let cArgs := xs.getAppArgs
-        let h := cArgs[1]!
-        let t := cArgs[2]!
-        let tail ← betaIotaNorm (mkApp3 (Expr.const ``TraceTT.listConcat [e.getAppFn.constLevels![0]!]) ty t ys)
-        return mkApp3 (Expr.const ``List.cons [e.getAppFn.constLevels![0]!]) ty h tail
-    return rebuilt
-  | .lam n d b bi =>
-    let d' ← betaIotaNorm d
-    withLocalDecl n bi d' fun fv => do
-      let b' ← betaIotaNorm (b.instantiate1 fv)
-      mkLambdaFVars #[fv] b'
-  | .forallE n d b bi =>
-    let d' ← betaIotaNorm d
-    withLocalDecl n bi d' fun fv => do
-      let b' ← betaIotaNorm (b.instantiate1 fv)
-      mkForallFVars #[fv] b'
-  | _ => return e
 
 /-- Syntactically replace all occurrences of constant `target` with `replacement`. Returns `(newExpr, count)`. -/
 partial def replaceConstSyntactic (e : Expr) (target : Name) (replacement : Expr) : Expr × Nat :=
@@ -616,15 +1015,20 @@ partial def replaceConstSyntactic (e : Expr) (target : Name) (replacement : Expr
   | _ => (e, 0)
 
 /-- Abstract visible occurrences of `pat` in `e` with `Expr.fvar holeFv`.
-    Skips elided type slot (arg 0) of `Eq`. If `occIdx?` is `some k` (1-indexed), replaces only k-th. -/
+    Skips elided type slots (arg 0) of `Eq`, `Reach`, `Inv`. -/
 partial def abstractPatternVisible
     (e pat : Expr) (holeFv : FVarId) (occIdx? : Option Nat) : StateM Nat Expr := do
-  -- Skip the type argument of `Eq α lhs rhs` (Spec Section 4.3: RW skips elided `_` type slots)
   if e.isAppOfArity ``Eq 3 then
     let args := e.getAppArgs
     let lhs' ← abstractPatternVisible args[1]! pat holeFv occIdx?
     let rhs' ← abstractPatternVisible args[2]! pat holeFv occIdx?
     return mkApp3 e.getAppFn args[0]! lhs' rhs'
+  if e.isAppOfArity ``TraceTT.Reach 4 || e.isAppOfArity ``TraceTT.Inv 4 then
+    let args := e.getAppArgs
+    let a1 ← abstractPatternVisible args[1]! pat holeFv occIdx?
+    let a2 ← abstractPatternVisible args[2]! pat holeFv occIdx?
+    let a3 ← abstractPatternVisible args[3]! pat holeFv occIdx?
+    return mkApp4 e.getAppFn args[0]! a1 a2 a3
   if e == pat then
     let seen ← get
     let next := seen + 1
@@ -648,7 +1052,7 @@ partial def abstractPatternVisible
   | _ => return e
 
 -- ============================================================================
--- 6. Goal Tree Navigation & GoalItem Formatting
+-- 7. Goal Tree Navigation, Dependent Generalization, & GoalItem Formatting
 -- ============================================================================
 
 partial def findOpenDFS (holes : Std.HashMap Nat HoleEntry) (hid : Nat) : Option Nat :=
@@ -686,8 +1090,43 @@ def closeHoleAndAdvance (sess : SessionState) (hid : Nat) : MetaM (SessionState 
   | none =>
     return ({ sess' with focus := none }, "OK")
 
+/-- Compute ascending indices `j > k` in `cur.ctxFVars` whose types transitively depend on `$k`. -/
+def computeDepIndices (cur : HoleEntry) (k : Nat) : Array Nat := Id.run do
+  let mut depFVs : Array FVarId := #[cur.ctxFVars[k]!]
+  let mut depIdxs : Array Nat := #[]
+  for j in [k + 1 : cur.ctxFVars.size] do
+    if containsAnyFVar cur.ctxTypes[j]! depFVs then
+      depFVs := depFVs.push cur.ctxFVars[j]!
+      depIdxs := depIdxs.push j
+  return depIdxs
+
+/-- Intro `n` binders via `intro1P`, collecting `(fvar, type)` pairs in order. -/
+def introManyP (mv : MVarId) (n : Nat) : MetaM (Array (FVarId × Expr) × MVarId) := do
+  let mut curMv := mv
+  let mut out : Array (FVarId × Expr) := #[]
+  for _ in [0:n] do
+    let ty ← curMv.withContext do whnf (← curMv.getType)
+    let dom := match ty with
+      | .forallE _ d _ _ => d
+      | _ => Expr.sort Level.zero
+    let (fv, nextMv) ← curMv.intro1P
+    out := out.push (fv, dom)
+    curMv := nextMv
+  return (out, curMv)
+
+/-- Normalize a Nat expression so `Expr.lit (.natVal (k+1))` exposes `Nat.succ` when inspecting constructors. -/
+def exposeNatCtor (e : Expr) : Option (Option Expr) :=
+  -- returns `some none` for zero, `some (some pred)` for succ, `none` for neutral
+  if e.isConstOf ``Nat.zero then some none
+  else if e.isAppOfArity ``Nat.succ 1 then some (some e.appArg!)
+  else match closedNatVal? e with
+    | some 0 => some none
+    | some (k + 1) =>
+      some (some (if k == 0 then Expr.const ``Nat.zero [] else Expr.lit (.natVal k)))
+    | none => none
+
 -- ============================================================================
--- 7. Command Executor (MetaM)
+-- 8. Command Executor (MetaM)
 -- ============================================================================
 
 def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × String) := do
@@ -711,8 +1150,6 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     let defTy ← inferType defE
     if !(← isDefEq defTy tyE) then return (sess, "FAIL E_TYPE")
     let cname := lemmaName sess.sid lid
-    -- Register real kernel definition so `L*` stays folded in goals until `UNFOLD`
-    -- while `isDefEq` / `refl` can still δ-unfold it!
     let decl := Declaration.defnDecl {
       name := cname
       levelParams := []
@@ -725,10 +1162,11 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       addDecl decl
     catch _ =>
       return (sess, "FAIL E_TYPE")
-    let lem : LemmaEntry := { constName := cname, ty := tyE, val := defE }
+    let lem : LemmaEntry := { constName := cname, ty := tyE, val? := some defE, decl := decl }
     let sess' := {
       sess with
       lemmas := sess.lemmas.insert lid lem
+      lemmaOrder := sess.lemmaOrder.push lid
       lemmaRev := sess.lemmaRev.insert cname lid
     }
     return (sess', "OK")
@@ -755,6 +1193,23 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     }
     return (sess', "OK")
 
+  -- FOCUS ?h
+  if op == "FOCUS" then
+    if toks.size != 2 then return (sess, "FAIL E_TERM")
+    let some targetId := parsePrefixedIdx "?" toks[1]! | return (sess, "FAIL E_TERM")
+    let some curId := sess.focus | return (sess, "FAIL E_TERM")
+    if targetId == curId then return (sess, "FAIL E_TERM")
+    let cur := sess.holes.get! curId
+    if cur.touched then return (sess, "FAIL E_TERM")
+    let some pid := cur.parent | return (sess, "FAIL E_TERM")
+    let parent := sess.holes.get! pid
+    let some target := sess.holes.get? targetId | return (sess, "FAIL E_TERM")
+    if !target.isOpen || target.parent != some pid || !parent.children.contains targetId then
+      return (sess, "FAIL E_TERM")
+    let sess' := { sess with focus := some targetId }
+    let hdr ← formatGoalItem sess' targetId 0
+    return (sess', s!"OK [ {hdr} ]")
+
   -- INTRO
   if op == "INTRO" then
     if toks.size != 1 then return (sess, "FAIL E_TERM")
@@ -765,7 +1220,19 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       match gTy with
       | .forallE _ dom _ _ =>
         let (fv, childMv) ← cur.mvarId.intro1P
-        return Except.ok (childMv, fv, dom)
+        let finalMv ← childMv.withContext do
+          let rawTy ← childMv.getType
+          let normTy ← betaNorm rawTy
+          if normTy != rawTy then
+            let normMv ← mkFreshExprMVar (some normTy)
+            if ← isDefEq normTy rawTy then
+              childMv.assign normMv
+              return normMv.mvarId!
+            else
+              return childMv
+          else
+            return childMv
+        return Except.ok (finalMv, fv, dom)
       | _ => return Except.error "E_UNIF"
     match res with
     | .error e => return (sess, s!"FAIL {e}")
@@ -784,7 +1251,7 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       let hdr ← formatGoalItem sess' childId deltaStart
       return (sess', s!"OK [ {hdr} ]")
 
-  -- IND $k
+  -- IND $k (Bot, Bool, Nat, List, Or, And, Exists, PSigma, Eq discrimination & injectivity)
   if op == "IND" then
     if toks.size != 2 then return (sess, "FAIL E_TERM")
     let some k := parsePrefixedIdx "$" toks[1]! | return (sess, "FAIL E_TERM")
@@ -793,52 +1260,402 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     if k >= cur.ctxFVars.size then return (sess, "FAIL E_TYPE")
     let targetFv := cur.ctxFVars[k]!
     let targetTy ← cur.mvarId.withContext do whnf (← inferType (Expr.fvar targetFv))
+
+    -- 1. Bot shortcut (`False.elim`)
+    if targetTy.isConstOf ``False then
+      let ok ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        let pf ← mkAppOptM ``False.elim #[some gTy, some (Expr.fvar targetFv)]
+        cur.mvarId.assign pf
+        return true
+      if ok then return ← closeHoleAndAdvance sess curId
+
+    -- 2. Or P Q (Prop elimination only; large elim into Type rejected with E_TYPE)
+    if targetTy.isAppOfArity ``Or 2 then
+      let p := targetTy.appFn!.appArg!
+      let q := targetTy.appArg!
+      let res ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        if !(← isProp gTy) then return Except.error "E_TYPE"
+        let leftPiTy ← mkArrow p gTy
+        let rightPiTy ← mkArrow q gTy
+        let leftPiMVar ← mkFreshExprMVar (some leftPiTy)
+        let rightPiMVar ← mkFreshExprMVar (some rightPiTy)
+        let pf := mkApp6 (Expr.const ``Or.elim []) p q gTy (Expr.fvar targetFv) leftPiMVar rightPiMVar
+        cur.mvarId.assign pf
+        let (lFv, lMv) ← leftPiMVar.mvarId!.intro1P
+        let (rFv, rMv) ← rightPiMVar.mvarId!.intro1P
+        return Except.ok (lFv, lMv, rFv, rMv)
+      match res with
+      | .error e => return (sess, s!"FAIL {e}")
+      | .ok (lFv, lMv, rFv, rMv) =>
+        let lId := sess.nextHole
+        let rId := sess.nextHole + 1
+        let deltaStart := cur.ctxFVars.size
+        let lEntry : HoleEntry := {
+          mvarId := lMv, parent := some curId
+          ctxFVars := cur.ctxFVars.push lFv, ctxTypes := cur.ctxTypes.push p
+        }
+        let rEntry : HoleEntry := {
+          mvarId := rMv, parent := some curId
+          ctxFVars := cur.ctxFVars.push rFv, ctxTypes := cur.ctxTypes.push q
+        }
+        let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[lId, rId] })
+          |>.insert lId lEntry |>.insert rId rEntry
+        let sess' := { sess with holes := holes', focus := some lId, nextHole := rId + 1 }
+        let hdrL ← formatGoalItem sess' lId deltaStart
+        let hdrR ← formatGoalItem sess' rId deltaStart
+        return (sess', s!"OK [ {hdrL} {hdrR} ]")
+
+    -- 3. And P Q
+    if targetTy.isAppOfArity ``And 2 then
+      let p := targetTy.appFn!.appArg!
+      let q := targetTy.appArg!
+      let res ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        if !(← isProp gTy) then return Except.error "E_TYPE"
+        let bodyPiTy ← mkArrow p (← mkArrow q gTy)
+        let bodyPiMVar ← mkFreshExprMVar (some bodyPiTy)
+        let pf := mkApp4 (Expr.const ``And.elim []) p q gTy bodyPiMVar
+        cur.mvarId.assign (mkApp pf (Expr.fvar targetFv))
+        let (pFv, mv1) ← bodyPiMVar.mvarId!.intro1P
+        let (qFv, mv2) ← mv1.intro1P
+        return Except.ok (pFv, qFv, mv2)
+      match res with
+      | .error e => return (sess, s!"FAIL {e}")
+      | .ok (pFv, qFv, childMv) =>
+        let cid := sess.nextHole
+        let deltaStart := cur.ctxFVars.size
+        let cEntry : HoleEntry := {
+          mvarId := childMv, parent := some curId
+          ctxFVars := (cur.ctxFVars.push pFv).push qFv
+          ctxTypes := (cur.ctxTypes.push p).push q
+        }
+        let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[cid] })
+          |>.insert cid cEntry
+        let sess' := { sess with holes := holes', focus := some cid, nextHole := cid + 1 }
+        let hdr ← formatGoalItem sess' cid deltaStart
+        return (sess', s!"OK [ {hdr} ]")
+
+    -- 4. Exists (`ex A P`) — Prop elimination only (large elim into Type rejected with E_TYPE)
+    if targetTy.isAppOfArity ``Exists 2 then
+      let aTy := targetTy.appFn!.appArg!
+      let pred := targetTy.appArg!
+      let res ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        if !(← isProp gTy) then return Except.error "E_TYPE"
+        let bodyPiTy ← withLocalDeclD `x aTy fun xExpr => do
+          let px ← betaIotaNorm (mkApp pred xExpr)
+          let arr ← mkArrow px gTy
+          mkForallFVars #[xExpr] arr
+        let bodyPiMVar ← mkFreshExprMVar (some bodyPiTy)
+        let pf ← mkAppOptM ``Exists.elim #[some aTy, some pred, some gTy, some (Expr.fvar targetFv), some bodyPiMVar]
+        cur.mvarId.assign pf
+        let (xFv, mv1) ← bodyPiMVar.mvarId!.intro1P
+        let pxTy ← betaIotaNorm (mkApp pred (Expr.fvar xFv))
+        let (pxFv, mv2) ← mv1.intro1P
+        return Except.ok (xFv, pxFv, pxTy, mv2)
+      match res with
+      | .error e => return (sess, s!"FAIL {e}")
+      | .ok (xFv, pxFv, pxTy, childMv) =>
+        let cid := sess.nextHole
+        let deltaStart := cur.ctxFVars.size
+        let cEntry : HoleEntry := {
+          mvarId := childMv, parent := some curId
+          ctxFVars := (cur.ctxFVars.push xFv).push pxFv
+          ctxTypes := (cur.ctxTypes.push aTy).push pxTy
+        }
+        let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[cid] })
+          |>.insert cid cEntry
+        let sess' := { sess with holes := holes', focus := some cid, nextHole := cid + 1 }
+        let hdr ← formatGoalItem sess' cid deltaStart
+        return (sess', s!"OK [ {hdr} ]")
+
+    -- 5. Eq A lhs rhs — Discrimination (`noConfusion`) & Injectivity (Spec Section 4.3, Example 6.9)
+    if let some (alpha, lhs, rhs) := targetTy.eq? then
+      let res ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        let lhs' ← betaIotaNorm lhs
+        let rhs' ← betaIotaNorm rhs
+        if ← isDefEq lhs' rhs' then
+          return Except.error "E_UNIF"
+        let alphaW ← whnf alpha
+        -- (a) List A discrimination & injectivity
+        if alphaW.isAppOfArity ``List 1 then
+          let elemTy := alphaW.appArg!
+          let lNil := lhs'.isAppOfArity ``List.nil 1
+          let rNil := rhs'.isAppOfArity ``List.nil 1
+          let lCons := lhs'.isAppOfArity ``List.cons 3
+          let rCons := rhs'.isAppOfArity ``List.cons 3
+          if lNil && rCons then
+            let rArgs := rhs'.getAppArgs
+            let pf ← mkAppOptM ``TraceTT.listNilConsElim #[some elemTy, some gTy, some rArgs[1]!, some rArgs[2]!, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok (none : Option (Array (FVarId × Expr) × MVarId))
+          if lCons && rNil then
+            let lArgs := lhs'.getAppArgs
+            let pf ← mkAppOptM ``TraceTT.listConsNilElim #[some elemTy, some gTy, some lArgs[1]!, some lArgs[2]!, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+          if lCons && rCons then
+            let lArgs := lhs'.getAppArgs
+            let rArgs := rhs'.getAppArgs
+            let eqH ← mkEq lArgs[1]! rArgs[1]!
+            let eqT ← mkEq lArgs[2]! rArgs[2]!
+            let injPiTy ← mkArrow eqH (← mkArrow eqT gTy)
+            let injPiMVar ← mkFreshExprMVar (some injPiTy)
+            let pf ← mkAppOptM ``TraceTT.listConsInj #[some elemTy, some gTy, some lArgs[1]!, some rArgs[1]!, some lArgs[2]!, some rArgs[2]!, some (Expr.fvar targetFv), some injPiMVar]
+            cur.mvarId.assign pf
+            let (fvs, mv) ← introManyP injPiMVar.mvarId! 2
+            return Except.ok (some (fvs, mv))
+        -- (b) Nat discrimination & injectivity
+        if alphaW.isConstOf ``Nat then
+          match exposeNatCtor lhs', exposeNatCtor rhs' with
+          | some none, some (some n) =>
+            let pf ← mkAppOptM ``TraceTT.natZeroSuccElim #[some gTy, some n, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+          | some (some n), some none =>
+            let pf ← mkAppOptM ``TraceTT.natSuccZeroElim #[some gTy, some n, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+          | some (some a), some (some b) =>
+            let eqAB ← mkEq a b
+            let injPiTy ← mkArrow eqAB gTy
+            let injPiMVar ← mkFreshExprMVar (some injPiTy)
+            let pf ← mkAppOptM ``TraceTT.natSuccInj #[some gTy, some a, some b, some (Expr.fvar targetFv), some injPiMVar]
+            cur.mvarId.assign pf
+            let (fvs, mv) ← introManyP injPiMVar.mvarId! 1
+            return Except.ok (some (fvs, mv))
+          | _, _ => pure ()
+        -- (c) Bool discrimination
+        if alphaW.isConstOf ``Bool then
+          if lhs'.isConstOf ``Bool.true && rhs'.isConstOf ``Bool.false then
+            let pf ← mkAppOptM ``TraceTT.boolTrueFalseElim #[some gTy, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+          if lhs'.isConstOf ``Bool.false && rhs'.isConstOf ``Bool.true then
+            let pf ← mkAppOptM ``TraceTT.boolFalseTrueElim #[some gTy, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+        -- (d) Int discrimination & injectivity
+        if alphaW.isConstOf ``Int then
+          let lPos := lhs'.isAppOfArity ``Int.ofNat 1
+          let rPos := rhs'.isAppOfArity ``Int.ofNat 1
+          let lNeg := lhs'.isAppOfArity ``Int.negSucc 1
+          let rNeg := rhs'.isAppOfArity ``Int.negSucc 1
+          if lPos && rNeg then
+            let pf ← mkAppOptM ``TraceTT.intPosNegElim #[some gTy, some lhs'.appArg!, some rhs'.appArg!, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+          if lNeg && rPos then
+            let pf ← mkAppOptM ``TraceTT.intNegPosElim #[some gTy, some lhs'.appArg!, some rhs'.appArg!, some (Expr.fvar targetFv)]
+            cur.mvarId.assign pf
+            return Except.ok none
+          if lPos && rPos then
+            let eqAB ← mkEq lhs'.appArg! rhs'.appArg!
+            let injPiTy ← mkArrow eqAB gTy
+            let injPiMVar ← mkFreshExprMVar (some injPiTy)
+            let pf ← mkAppOptM ``TraceTT.intPosInj #[some gTy, some lhs'.appArg!, some rhs'.appArg!, some (Expr.fvar targetFv), some injPiMVar]
+            cur.mvarId.assign pf
+            let (fvs, mv) ← introManyP injPiMVar.mvarId! 1
+            return Except.ok (some (fvs, mv))
+          if lNeg && rNeg then
+            let eqAB ← mkEq lhs'.appArg! rhs'.appArg!
+            let injPiTy ← mkArrow eqAB gTy
+            let injPiMVar ← mkFreshExprMVar (some injPiTy)
+            let pf ← mkAppOptM ``TraceTT.intNegInj #[some gTy, some lhs'.appArg!, some rhs'.appArg!, some (Expr.fvar targetFv), some injPiMVar]
+            cur.mvarId.assign pf
+            let (fvs, mv) ← introManyP injPiMVar.mvarId! 1
+            return Except.ok (some (fvs, mv))
+        -- (e) Ground Decidable Eq contradiction fallback
+        let eqNorm ← mkEq lhs' rhs'
+        if !containsAnyFVar eqNorm cur.ctxFVars then
+          if let some inst ← synthInstance? (mkApp (Expr.const ``Decidable []) eqNorm) then
+            let decVal ← whnf (mkApp2 (Expr.const ``Decidable.decide []) eqNorm inst)
+            if decVal.isConstOf ``Bool.false then
+              let notEq ← mkAppOptM ``of_decide_eq_false #[some eqNorm, some inst, some (← mkEqRefl (Expr.const ``Bool.false []))]
+              let falsePf := mkApp notEq (Expr.fvar targetFv)
+              let pf ← mkAppOptM ``False.elim #[some gTy, some falsePf]
+              cur.mvarId.assign pf
+              return Except.ok none
+        return Except.error "E_UNSUP"
+      match res with
+      | .error e => return (sess, s!"FAIL {e}")
+      | .ok none => return ← closeHoleAndAdvance sess curId
+      | .ok (some (added, childMv)) =>
+        let cid := sess.nextHole
+        let deltaStart := cur.ctxFVars.size
+        let mut newFVs := cur.ctxFVars
+        let mut newTys := cur.ctxTypes
+        for (fv, ty) in added do
+          newFVs := newFVs.push fv
+          newTys := newTys.push ty
+        let cEntry : HoleEntry := {
+          mvarId := childMv, parent := some curId
+          ctxFVars := newFVs, ctxTypes := newTys
+        }
+        let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[cid] })
+          |>.insert cid cEntry
+        let sess' := { sess with holes := holes', focus := some cid, nextHole := cid + 1 }
+        let hdr ← formatGoalItem sess' cid deltaStart
+        return (sess', s!"OK [ {hdr} ]")
+
+    -- 6. Nat induction with unconditional dependent generalization
     if targetTy.isConstOf ``Nat then
-      -- Direct `Nat.rec` + `intro1P` preserving monotonic `$0..$(d-1)` and adding `$d : Nat; $(d+1) : IH`!
+      let depIdxs := computeDepIndices cur k
+      let depFVs := depIdxs.map fun j => cur.ctxFVars[j]!
       let (baseId, stepId, baseEntry, stepEntry) ← cur.mvarId.withContext do
         let gTy ← cur.mvarId.getType
-        let gLevel ← getLevel gTy
-        let motive ← mkLambdaFVars #[Expr.fvar targetFv] gTy
-        let baseTy := motive.beta #[Expr.const ``Nat.zero []]
-        let baseMVar ← mkFreshExprMVar (some baseTy)
-        let baseEntry : HoleEntry := {
-          mvarId := baseMVar.mvarId!
-          parent := some curId
-          ctxFVars := cur.ctxFVars
-          ctxTypes := cur.ctxTypes
-        }
-        -- Build `∀ n : Nat, motive n → motive (Nat.succ n)` and intro via native `intro1P`
+        let genGoal ← mkForallFVars (depFVs.map Expr.fvar) gTy
+        let gLevel ← getLevel genGoal
+        let motive ← mkLambdaFVars #[Expr.fvar targetFv] genGoal
+        let basePiTy := motive.beta #[Expr.const ``Nat.zero []]
+        let basePiMVar ← mkFreshExprMVar (some basePiTy)
         let stepPiTy ← withLocalDeclD `n (Expr.const ``Nat []) fun nExpr => do
           let ihTy := motive.beta #[nExpr]
           let succTy := motive.beta #[mkApp (Expr.const ``Nat.succ []) nExpr]
           let arr ← mkArrow ihTy succTy
           mkForallFVars #[nExpr] arr
         let stepPiMVar ← mkFreshExprMVar (some stepPiTy)
-        let recApp := mkApp4 (Expr.const ``Nat.rec [gLevel]) motive baseMVar stepPiMVar (Expr.fvar targetFv)
-        cur.mvarId.assign recApp
+        let recApp := mkApp4 (Expr.const ``Nat.rec [gLevel]) motive basePiMVar stepPiMVar (Expr.fvar targetFv)
+        cur.mvarId.assign (mkAppN recApp (depFVs.map Expr.fvar))
+        -- Base branch: intro generalized dependent hypotheses
+        let (baseAdded, baseMv) ← introManyP basePiMVar.mvarId! depFVs.size
+        let mut bFVs := cur.ctxFVars
+        let mut bTys := cur.ctxTypes
+        for (fv, ty) in baseAdded do
+          bFVs := bFVs.push fv
+          bTys := bTys.push ty
+        let baseEntry : HoleEntry := {
+          mvarId := baseMv, parent := some curId
+          ctxFVars := bFVs, ctxTypes := bTys
+        }
+        -- Step branch: intro n, IH, and generalized dependent hypotheses
         let (nFv, mv1) ← stepPiMVar.mvarId!.intro1P
         let ihTy := motive.beta #[Expr.fvar nFv]
-        let (ihFv, stepMVar) ← mv1.intro1P
-        let bId := sess.nextHole
-        let sId := sess.nextHole + 1
+        let (ihFv, mv2) ← mv1.intro1P
+        let (stepAdded, stepMv) ← introManyP mv2 depFVs.size
+        let mut sFVs := (cur.ctxFVars.push nFv).push ihFv
+        let mut sTys := (cur.ctxTypes.push (Expr.const ``Nat [])).push ihTy
+        for (fv, ty) in stepAdded do
+          sFVs := sFVs.push fv
+          sTys := sTys.push ty
         let stepEntry : HoleEntry := {
-          mvarId := stepMVar
-          parent := some curId
-          ctxFVars := (cur.ctxFVars.push nFv).push ihFv
-          ctxTypes := (cur.ctxTypes.push (Expr.const ``Nat [])).push ihTy
+          mvarId := stepMv, parent := some curId
+          ctxFVars := sFVs, ctxTypes := sTys
         }
-        return (bId, sId, baseEntry, stepEntry)
+        return (sess.nextHole, sess.nextHole + 1, baseEntry, stepEntry)
       let deltaStart := cur.ctxFVars.size
       let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[baseId, stepId] })
-        |>.insert baseId baseEntry
-        |>.insert stepId stepEntry
+        |>.insert baseId baseEntry |>.insert stepId stepEntry
       let sess' := { sess with holes := holes', focus := some baseId, nextHole := stepId + 1 }
       let hdrBase ← formatGoalItem sess' baseId deltaStart
       let hdrStep ← formatGoalItem sess' stepId deltaStart
       return (sess', s!"OK [ {hdrBase} {hdrStep} ]")
+
+    -- 7. List A induction with unconditional dependent generalization (Example 6.9!)
+    if targetTy.isAppOfArity ``List 1 then
+      let elemTy := targetTy.appArg!
+      let depIdxs := computeDepIndices cur k
+      let depFVs := depIdxs.map fun j => cur.ctxFVars[j]!
+      let (baseId, stepId, baseEntry, stepEntry) ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        let genGoal ← mkForallFVars (depFVs.map Expr.fvar) gTy
+        let motive ← mkLambdaFVars #[Expr.fvar targetFv] genGoal
+        let nilE ← mkAppOptM ``List.nil #[some elemTy]
+        let basePiTy := motive.beta #[nilE]
+        let basePiMVar ← mkFreshExprMVar (some basePiTy)
+        let listTy ← mkAppM ``List #[elemTy]
+        let stepPiTy ← withLocalDeclD `h elemTy fun hExpr => do
+          withLocalDeclD `t listTy fun tExpr => do
+            let ihTy := motive.beta #[tExpr]
+            let consE ← mkAppM ``List.cons #[hExpr, tExpr]
+            let consTy := motive.beta #[consE]
+            let arr ← mkArrow ihTy consTy
+            mkForallFVars #[hExpr, tExpr] arr
+        let stepPiMVar ← mkFreshExprMVar (some stepPiTy)
+        let recApp ← mkAppOptM ``List.rec #[some elemTy, some motive, some basePiMVar, some stepPiMVar, some (Expr.fvar targetFv)]
+        cur.mvarId.assign (mkAppN recApp (depFVs.map Expr.fvar))
+        -- Base (nil) branch: intro generalized dependent hypotheses
+        let (baseAdded, baseMv) ← introManyP basePiMVar.mvarId! depFVs.size
+        let mut bFVs := cur.ctxFVars
+        let mut bTys := cur.ctxTypes
+        for (fv, ty) in baseAdded do
+          bFVs := bFVs.push fv
+          bTys := bTys.push ty
+        let baseEntry : HoleEntry := {
+          mvarId := baseMv, parent := some curId
+          ctxFVars := bFVs, ctxTypes := bTys
+        }
+        -- Step (cons) branch: intro head, tail, IH, and generalized dependent hypotheses
+        let (hFv, mv1) ← stepPiMVar.mvarId!.intro1P
+        let (tFv, mv2) ← mv1.intro1P
+        let ihTy := motive.beta #[Expr.fvar tFv]
+        let (ihFv, mv3) ← mv2.intro1P
+        let (stepAdded, stepMv) ← introManyP mv3 depFVs.size
+        let mut sFVs := ((cur.ctxFVars.push hFv).push tFv).push ihFv
+        let mut sTys := ((cur.ctxTypes.push elemTy).push listTy).push ihTy
+        for (fv, ty) in stepAdded do
+          sFVs := sFVs.push fv
+          sTys := sTys.push ty
+        let stepEntry : HoleEntry := {
+          mvarId := stepMv, parent := some curId
+          ctxFVars := sFVs, ctxTypes := sTys
+        }
+        return (sess.nextHole, sess.nextHole + 1, baseEntry, stepEntry)
+      let deltaStart := cur.ctxFVars.size
+      let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[baseId, stepId] })
+        |>.insert baseId baseEntry |>.insert stepId stepEntry
+      let sess' := { sess with holes := holes', focus := some baseId, nextHole := stepId + 1 }
+      let hdrBase ← formatGoalItem sess' baseId deltaStart
+      let hdrStep ← formatGoalItem sess' stepId deltaStart
+      return (sess', s!"OK [ {hdrBase} {hdrStep} ]")
+
+    -- 8. Bool case split with unconditional dependent generalization
+    if targetTy.isConstOf ``Bool then
+      let depIdxs := computeDepIndices cur k
+      let depFVs := depIdxs.map fun j => cur.ctxFVars[j]!
+      let (tId, fId, tEntry, fEntry) ← cur.mvarId.withContext do
+        let gTy ← cur.mvarId.getType
+        let genGoal ← mkForallFVars (depFVs.map Expr.fvar) gTy
+        let gLevel ← getLevel genGoal
+        let motive ← mkLambdaFVars #[Expr.fvar targetFv] genGoal
+        let falsePiTy := motive.beta #[Expr.const ``Bool.false []]
+        let truePiTy := motive.beta #[Expr.const ``Bool.true []]
+        let falsePiMVar ← mkFreshExprMVar (some falsePiTy)
+        let truePiMVar ← mkFreshExprMVar (some truePiTy)
+        let recApp := mkApp4 (Expr.const ``Bool.rec [gLevel]) motive falsePiMVar truePiMVar (Expr.fvar targetFv)
+        cur.mvarId.assign (mkAppN recApp (depFVs.map Expr.fvar))
+        let (tAdded, tMv) ← introManyP truePiMVar.mvarId! depFVs.size
+        let mut tFVs := cur.ctxFVars
+        let mut tTys := cur.ctxTypes
+        for (fv, ty) in tAdded do
+          tFVs := tFVs.push fv
+          tTys := tTys.push ty
+        let (fAdded, fMv) ← introManyP falsePiMVar.mvarId! depFVs.size
+        let mut fFVs := cur.ctxFVars
+        let mut fTys := cur.ctxTypes
+        for (fv, ty) in fAdded do
+          fFVs := fFVs.push fv
+          fTys := fTys.push ty
+        return (
+          sess.nextHole,
+          sess.nextHole + 1,
+          { mvarId := tMv, parent := some curId, ctxFVars := tFVs, ctxTypes := tTys : HoleEntry },
+          { mvarId := fMv, parent := some curId, ctxFVars := fFVs, ctxTypes := fTys : HoleEntry }
+        )
+      let deltaStart := cur.ctxFVars.size
+      let holes' := (sess.holes.insert curId { cur with isOpen := false, touched := true, children := #[tId, fId] })
+        |>.insert tId tEntry |>.insert fId fEntry
+      let sess' := { sess with holes := holes', focus := some tId, nextHole := fId + 1 }
+      let hdrT ← formatGoalItem sess' tId deltaStart
+      let hdrF ← formatGoalItem sess' fId deltaStart
+      return (sess', s!"OK [ {hdrT} {hdrF} ]")
+
     return (sess, "FAIL E_UNSUP")
 
-  -- TRY ?cur := term
+  -- TRY ?cur := term (supports linear fresh holes `?h`, `refl`, `decide`, etc.)
   if op == "TRY" then
     if toks.size < 4 then return (sess, "FAIL E_TERM")
     let some hid := parsePrefixedIdx "?" toks[1]! | return (sess, "FAIL E_TERM")
@@ -847,8 +1664,19 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     if toks[2]! != ":=" then return (sess, "FAIL E_TERM")
     let .ok (rhsSt, p1) := parseSTermAt toks 3 | return (sess, "FAIL E_TERM")
     if p1 != toks.size then return (sess, "FAIL E_TERM")
+    -- Forbid bare-hole identity `TRY ?cur := ?k`
+    if let .atom rs := rhsSt then
+      if (parsePrefixedIdx "?" rs).isSome then
+        return (sess, "FAIL E_TERM")
     let cur := sess.holes.get! curId
-    let ec : ElabCtx := { sid := sess.sid, lemmas := sess.lemmas, ctxFVars := cur.ctxFVars }
+    let spawnRef ← IO.mkRef ({ nextHole := sess.nextHole, spawned := #[] } : HoleSpawnState)
+    let ec : ElabCtx := {
+      sid := sess.sid
+      lemmas := sess.lemmas
+      ctxFVars := cur.ctxFVars
+      ctxTypes := cur.ctxTypes
+      holeRef? := some spawnRef
+    }
     let ok ← cur.mvarId.withContext do
       let gTy ← cur.mvarId.getType
       match ← elabSTerm ec rhsSt (some gTy) with
@@ -860,22 +1688,43 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
         return Except.ok ()
     match ok with
     | .error e => return (sess, s!"FAIL {e}")
-    | .ok () => return ← closeHoleAndAdvance sess curId
+    | .ok () =>
+      let spawnSt ← spawnRef.get
+      if spawnSt.spawned.isEmpty then
+        return ← closeHoleAndAdvance sess curId
+      else
+        let mut childIds : Array Nat := #[]
+        let mut holes' := sess.holes
+        for sp in spawnSt.spawned do
+          childIds := childIds.push sp.id
+          holes' := holes'.insert sp.id {
+            mvarId := sp.mvarId
+            parent := some curId
+            ctxFVars := sp.ctxFVars
+            ctxTypes := sp.ctxTypes
+          }
+        holes' := holes'.insert curId { cur with isOpen := false, touched := true, children := childIds }
+        let sess' := { sess with holes := holes', focus := some childIds[0]!, nextHole := spawnSt.nextHole }
+        let mut hdrs : Array String := #[]
+        for sp in spawnSt.spawned do
+          hdrs := hdrs.push (← formatGoalItem sess' sp.id sp.deltaStart)
+        return (sess', "OK [ " ++ String.intercalate " " hdrs.toList ++ " ]")
 
   -- UNFOLD Lk [$j]
   if op == "UNFOLD" then
     if toks.size != 2 && toks.size != 3 then return (sess, "FAIL E_TERM")
     let some lid := parsePrefixedIdx "L" toks[1]! | return (sess, "FAIL E_TERM")
     let some lem := sess.lemmas.get? lid | return (sess, "FAIL E_TERM")
+    let some lemVal := lem.val? | return (sess, "FAIL E_UNSUP")
     let some curId := sess.focus | return (sess, "FAIL E_TERM")
     let cur := sess.holes.get! curId
     if toks.size == 2 then
-      -- Goal form
+      -- Goal form (β-normalizes without eager ι-reduction so Example 6.7 prints `(add (succ $1) N0)`)
       let res ← cur.mvarId.withContext do
         let gTy ← cur.mvarId.getType
-        let (unfolded, count) := replaceConstSyntactic gTy lem.constName lem.val
+        let (unfolded, count) := replaceConstSyntactic gTy lem.constName lemVal
         if count == 0 then return Except.error "E_UNIF"
-        let normTy ← betaIotaNorm unfolded
+        let normTy ← betaNorm unfolded
         let nextMVar ← mkFreshExprMVar (some normTy)
         if !(← isDefEq normTy gTy) then return Except.error "E_TYPE"
         cur.mvarId.assign nextMVar
@@ -902,9 +1751,9 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       let hypFv := cur.ctxFVars[j]!
       let hypTy := cur.ctxTypes[j]!
       let res ← cur.mvarId.withContext do
-        let (unfolded, count) := replaceConstSyntactic hypTy lem.constName lem.val
+        let (unfolded, count) := replaceConstSyntactic hypTy lem.constName lemVal
         if count == 0 then return Except.error "E_UNIF"
-        let normHypTy ← betaIotaNorm unfolded
+        let normHypTy ← betaNorm unfolded
         if !(← isDefEq normHypTy hypTy) then return Except.error "E_TYPE"
         let gTy ← cur.mvarId.getType
         let arrTy ← mkArrow normHypTy gTy
@@ -942,7 +1791,7 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
         | some k => if k >= 1 then pure (some k) else return (sess, "FAIL E_TERM")
         | none => return (sess, "FAIL E_TERM")
       else return (sess, "FAIL E_TERM")
-    let ec : ElabCtx := { sid := sess.sid, lemmas := sess.lemmas, ctxFVars := cur.ctxFVars }
+    let ec : ElabCtx := { sid := sess.sid, lemmas := sess.lemmas, ctxFVars := cur.ctxFVars, ctxTypes := cur.ctxTypes }
     let res ← cur.mvarId.withContext do
       let .ok eqE ← elabSTerm ec eqSt | return Except.error "E_TYPE"
       let eqTy ← whnf (← inferType eqE)
@@ -965,7 +1814,6 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       | .ok (motive, newGoalTy) =>
         let nextMVar ← mkFreshExprMVar (some newGoalTy)
         let eqSym ← mkEqSymm eqE
-        -- Build `(Eq.subst (motive := motive) (Eq.symm eq) nextMVar) : motive lhsNorm ≡ gTy`
         let pf ← mkEqNDRec motive nextMVar eqSym
         let pfTy ← inferType pf
         if !(← isDefEq pfTy gTy) then return Except.error "E_TYPE"
@@ -987,7 +1835,7 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       let hdr ← formatGoalItem sess' childId cur.ctxFVars.size
       return (sess', s!"OK [ {hdr} ]")
 
-  -- QED — Real Lean 4 Kernel Certification!
+  -- QED — Real Lean 4 Kernel Certification (zero `sorry`)!
   if op == "QED" then
     if toks.size != 1 then return (sess, "FAIL E_TERM")
     if sess.focus.isSome || (findOpenDFS sess.holes 0).isSome then
@@ -998,7 +1846,6 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     if pf.hasExprMVar || pf.hasSorry then
       return (sess, "FAIL E_TERM")
     try
-      -- Certify with Lean's real kernel typechecker (no sorry, genuine CIC check)!
       let thmName := Name.mkStr3 "TraceTTUser" s!"s{sess.sid}" "QED"
       let decl := Declaration.thmDecl {
         name := thmName
@@ -1014,7 +1861,84 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
   return (sess, "FAIL E_UNSUP")
 
 -- ============================================================================
--- 8. Persistent Multi-Session Stdio RPC Loop
+-- 9. Hybrid Oracle RPC Helpers (`QUERY_GOAL`, `ACCEPT_ORACLE`, `ACCEPT_ORACLE_LEMMA`)
+-- ============================================================================
+
+/-- Export active hole's lemmas, context types, and goal type in canonical v11 text
+    so Rust's fuzzed `smt.rs` / `fuzz.rs` can solve Track-A-encodable Prop obligations directly. -/
+def execQueryGoal (sess : SessionState) : MetaM String := do
+  let some curId := sess.focus | return "ERR no_focus"
+  let cur := sess.holes.get! curId
+  cur.mvarId.withContext do
+    let gTy ← cur.mvarId.getType
+    let isPropGoal ← isProp gTy
+    let pcBase : PrintCtx := { lemmaRev := sess.lemmaRev, ctxFVars := cur.ctxFVars, expandStepRel := true }
+    let mut lemParts : Array String := #[]
+    for lid in sess.lemmaOrder do
+      if let some lem := sess.lemmas.get? lid then
+        let pcClosed : PrintCtx := { lemmaRev := sess.lemmaRev, ctxFVars := #[], expandStepRel := true }
+        let tyS ← printExprV11 pcClosed lem.ty
+        let valS ← match lem.val? with
+          | some v => printExprV11 pcClosed v
+          | none => pure "_"
+        lemParts := lemParts.push s!"{lid}|{tyS}|{valS}"
+    let mut ctxParts : Array String := #[]
+    for ty in cur.ctxTypes do
+      ctxParts := ctxParts.push (← printExprV11 pcBase ty)
+    let goalS ← printExprV11 pcBase gTy
+    let propFlag := if isPropGoal then "1" else "0"
+    let mut fields : Array String := #["GOALDATA", s!"{curId}", propFlag, s!"{lemParts.size}"]
+    fields := fields ++ lemParts
+    fields := fields.push s!"{ctxParts.size}"
+    fields := fields ++ ctxParts
+    fields := fields.push goalS
+    return String.intercalate "\t" fields.toList
+
+def execAcceptOracle (sess : SessionState) (holeId : Nat) : MetaM (SessionState × String) := do
+  let some curId := sess.focus | return (sess, "FAIL E_TERM")
+  if holeId != curId then return (sess, "FAIL E_TERM")
+  let cur := sess.holes.get! curId
+  let ok ← cur.mvarId.withContext do
+    let gTy ← cur.mvarId.getType
+    if !(← isProp gTy) then return false
+    let pf := mkApp (Expr.const ``TraceTT.smtAxiom []) gTy
+    cur.mvarId.assign pf
+    return true
+  if !ok then return (sess, "FAIL E_TYPE")
+  let sess1 := { sess with trackedAxioms := sess.trackedAxioms + 1 }
+  closeHoleAndAdvance sess1 curId
+
+def execAcceptOracleLemma (sess : SessionState) (lid : Nat) (propStr : String) : MetaM (SessionState × String) := do
+  if sess.lemmas.contains lid then return (sess, "FAIL E_TERM")
+  let toks := lexV11 propStr
+  let .ok (propSt, p1) := parseSTermAt toks 0 | return (sess, "FAIL E_TERM")
+  if p1 != toks.size then return (sess, "FAIL E_TERM")
+  let ec : ElabCtx := { sid := sess.sid, lemmas := sess.lemmas, ctxFVars := #[] }
+  let .ok propE ← elabSTerm ec propSt | return (sess, "FAIL E_TYPE")
+  if !(← isProp propE) then return (sess, "FAIL E_TYPE")
+  let cname := lemmaName sess.sid lid
+  let decl := Declaration.thmDecl {
+    name := cname
+    levelParams := []
+    type := propE
+    value := mkApp (Expr.const ``TraceTT.smtAxiom []) propE
+  }
+  try
+    addDecl decl
+  catch _ =>
+    return (sess, "FAIL E_TYPE")
+  let lem : LemmaEntry := { constName := cname, ty := propE, val? := none, decl := decl }
+  let sess' := {
+    sess with
+    lemmas := sess.lemmas.insert lid lem
+    lemmaOrder := sess.lemmaOrder.push lid
+    lemmaRev := sess.lemmaRev.insert cname lid
+    trackedAxioms := sess.trackedAxioms + 1
+  }
+  return (sess', "OK")
+
+-- ============================================================================
+-- 10. Persistent Multi-Session Stdio RPC Loop
 -- ============================================================================
 
 def fmtMetaReply (sess : SessionState) (reply : String) : String :=
@@ -1042,7 +1966,7 @@ def runServer : MetaM Unit := do
     let verb := parts[0]!
     if verb == "NEW" && parts.length >= 2 then
       let sid := parts[1]!.toNat!
-      sessions := sessions.insert sid { sid := sid }
+      sessions := sessions.insert sid { sid := sid, mctx := {} }
       stdout.putStrLn "OK"
       stdout.flush
     else if verb == "DROP" && parts.length >= 2 then
@@ -1055,9 +1979,8 @@ def runServer : MetaM Unit := do
       let mid := parts[2]!.toNat!
       match sessions.get? sid with
       | some sess =>
-        let ms ← saveState
         let snap : SessionSnap := {
-          metaState := ms
+          mctx := sess.mctx
           goalStarted := sess.goalStarted
           qedDone := sess.qedDone
           rootMVar := sess.rootMVar
@@ -1080,10 +2003,9 @@ def runServer : MetaM Unit := do
       | some sess =>
         match sess.saved.get? mid with
         | some snap =>
-          snap.metaState.restore
-          -- Keep permanent lemmas (Zone 1/2) intact while restoring proof-tree state!
           let sess' := {
             sess with
+            mctx := snap.mctx
             goalStarted := snap.goalStarted
             qedDone := snap.qedDone
             rootMVar := snap.rootMVar
@@ -1102,14 +2024,56 @@ def runServer : MetaM Unit := do
       | none =>
         stdout.putStrLn "ERR unknown_session"
         stdout.flush
+    else if verb == "QUERY_GOAL" && parts.length >= 2 then
+      let sid := parts[1]!.toNat!
+      match sessions.get? sid with
+      | some sess =>
+        setMCtx sess.mctx
+        let out ← try execQueryGoal sess catch _ => pure "ERR query_failed"
+        stdout.putStrLn out
+        stdout.flush
+      | none =>
+        stdout.putStrLn "ERR unknown_session"
+        stdout.flush
+    else if verb == "ACCEPT_ORACLE" && parts.length >= 3 then
+      let sid := parts[1]!.toNat!
+      let hid := parts[2]!.toNat!
+      match sessions.get? sid with
+      | some sess =>
+        setMCtx sess.mctx
+        let (sess', reply) ← try execAcceptOracle sess hid catch _ => pure (sess, "FAIL E_TYPE")
+        let sess'' := { sess' with mctx := ← getMCtx }
+        sessions := sessions.insert sid sess''
+        stdout.putStrLn (fmtMetaReply sess'' reply)
+        stdout.flush
+      | none =>
+        stdout.putStrLn "ERR unknown_session"
+        stdout.flush
+    else if verb == "ACCEPT_ORACLE_LEMMA" && parts.length >= 4 then
+      let sid := parts[1]!.toNat!
+      let lid := parts[2]!.toNat!
+      let propStr := String.intercalate " " (parts.drop 3)
+      match sessions.get? sid with
+      | some sess =>
+        setMCtx sess.mctx
+        let (sess', reply) ← try execAcceptOracleLemma sess lid propStr catch _ => pure (sess, "FAIL E_TYPE")
+        let sess'' := { sess' with mctx := ← getMCtx }
+        sessions := sessions.insert sid sess''
+        stdout.putStrLn (fmtMetaReply sess'' reply)
+        stdout.flush
+      | none =>
+        stdout.putStrLn "ERR unknown_session"
+        stdout.flush
     else if verb == "STEP" && parts.length >= 3 then
       let sid := parts[1]!.toNat!
       let cmdStr := String.intercalate " " (parts.drop 2)
       match sessions.get? sid with
       | some sess =>
-        let (sess', reply) ← execStep sess cmdStr
-        sessions := sessions.insert sid sess'
-        stdout.putStrLn (fmtMetaReply sess' reply)
+        setMCtx sess.mctx
+        let (sess', reply) ← try execStep sess cmdStr catch _ => pure (sess, "FAIL E_TYPE")
+        let sess'' := { sess' with mctx := ← getMCtx }
+        sessions := sessions.insert sid sess''
+        stdout.putStrLn (fmtMetaReply sess'' reply)
         stdout.flush
       | none =>
         stdout.putStrLn "ERR unknown_session"

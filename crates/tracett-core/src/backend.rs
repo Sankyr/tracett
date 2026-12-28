@@ -1,8 +1,9 @@
 //! Pluggable kernel backend abstraction (`TrackA` native Rust vs. `Lean` 4 `MetaM` IPC).
 //!
-//! Uses TraceTT v11's canonical text format over a persistent line-oriented stdio
-//! subprocess (`tracett-lean`) so zero extra Rust crates are required and all 3-zone
-//! `BACK`/`BAN`/`WIT` logic and 256-token LL(2) masking remain unified in `tracett-core`.
+//! Uses TraceTT v11's canonical text format over a sharded pool of persistent
+//! line-oriented stdio subprocesses (`tracett-lean`) so zero extra Rust crates are
+//! required, single-session tests lazily spawn just 1 worker, and concurrent rollouts
+//! scale cleanly across 4–8 warm Lean processes.
 
 use crate::ast::Reply;
 use crate::parser::parse_reply_tokens;
@@ -35,12 +36,28 @@ pub struct BackendStepResult {
     pub reply: Reply,
 }
 
+/// Snapshot of the focused Lean hole exported for Rust's verified `O_SMT`/`O_FUZZ` bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanGoalData {
+    pub hole_id: usize,
+    pub is_prop: bool,
+    /// `(lemma_id, type_v11, optional_def_v11)` in definition order.
+    pub lemmas: Vec<(usize, String, Option<String>)>,
+    /// Context types `$0..$(d-1)` in canonical v11 text.
+    pub ctx_types: Vec<String>,
+    /// Active hole goal type in canonical v11 text.
+    pub goal: String,
+}
+
 /// Trait implemented by external/pluggable verification kernels (e.g., Lean 4 `MetaM`).
 pub trait KernelBackend: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> BackendKind;
     fn save_mark(&mut self, mark_id: usize) -> Result<(), String>;
     fn restore_mark(&mut self, mark_id: usize) -> Result<BackendStepMeta, String>;
     fn step_cmd_str(&mut self, cmd_str: &str) -> Result<BackendStepResult, String>;
+    fn query_goal(&mut self) -> Result<LeanGoalData, String>;
+    fn accept_oracle(&mut self, hole_id: usize) -> Result<BackendStepResult, String>;
+    fn accept_oracle_lemma(&mut self, lemma_id: usize, prop_str: &str) -> Result<BackendStepResult, String>;
 }
 
 struct LeanWorker {
@@ -182,14 +199,12 @@ fn detect_elan_sysroot(lean_dir: &Path) -> Option<PathBuf> {
     let tc_file = lean_dir.join("lean-toolchain");
     if let Ok(raw) = std::fs::read_to_string(&tc_file) {
         let tc = raw.trim();
-        // Elan maps `leanprover/lean4:v4.37.1` -> `leanprover--lean4---v4.37.1`
         let mangled = tc.replace('/', "--").replace(':', "---");
         let candidate = toolchains_dir.join(&mangled);
         if candidate.exists() {
             return Some(candidate);
         }
     }
-    // Fallback: pick first lean4 toolchain directory under ~/.elan/toolchains
     if let Ok(entries) = std::fs::read_dir(&toolchains_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -201,15 +216,29 @@ fn detect_elan_sysroot(lean_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-static LEAN_WORKER: OnceLock<Mutex<Option<LeanWorker>>> = OnceLock::new();
+const DEFAULT_LEAN_POOL_SIZE: usize = 4;
+
+fn lean_pool() -> &'static Vec<Mutex<Option<LeanWorker>>> {
+    static LEAN_POOL: OnceLock<Vec<Mutex<Option<LeanWorker>>>> = OnceLock::new();
+    LEAN_POOL.get_or_init(|| {
+        let size = std::env::var("TRACETT_LEAN_WORKERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(DEFAULT_LEAN_POOL_SIZE);
+        (0..size).map(|_| Mutex::new(None)).collect()
+    })
+}
+
 static NEXT_LEAN_SID: AtomicUsize = AtomicUsize::new(1);
 
-fn with_lean_worker<T, F>(f: F) -> Result<T, String>
+fn with_lean_worker<T, F>(worker_idx: usize, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut LeanWorker) -> Result<T, String>,
 {
-    let lock = LEAN_WORKER.get_or_init(|| Mutex::new(None));
-    let mut guard = lock
+    let pool = lean_pool();
+    let slot = &pool[worker_idx % pool.len()];
+    let mut guard = slot
         .lock()
         .map_err(|_| "Lean worker mutex poisoned".to_string())?;
     let need_spawn = match guard.as_mut() {
@@ -276,32 +305,95 @@ fn parse_meta_and_reply(line: &str) -> Result<BackendStepResult, String> {
     Ok(BackendStepResult { meta, reply })
 }
 
-/// Persistent Lean 4 `MetaM` session backed by the shared warm `tracett-lean` worker process.
+fn parse_goal_data(line: &str) -> Result<LeanGoalData, String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() < 6 || fields[0] != "GOALDATA" {
+        return Err(format!("malformed Lean GOALDATA response: `{}`", line));
+    }
+    let hole_id = fields[1]
+        .parse::<usize>()
+        .map_err(|e| format!("invalid hole_id `{}`: {}", fields[1], e))?;
+    let is_prop = fields[2] == "1";
+    let n_lemmas = fields[3]
+        .parse::<usize>()
+        .map_err(|e| format!("invalid n_lemmas `{}`: {}", fields[3], e))?;
+    let mut pos = 4;
+    if pos + n_lemmas >= fields.len() {
+        return Err("truncated GOALDATA lemmas".to_string());
+    }
+    let mut lemmas = Vec::with_capacity(n_lemmas);
+    for _ in 0..n_lemmas {
+        let entry = fields[pos];
+        pos += 1;
+        let mut parts = entry.splitn(3, '|');
+        let lid = parts
+            .next()
+            .ok_or("missing lemma id")?
+            .parse::<usize>()
+            .map_err(|e| format!("invalid lemma id: {}", e))?;
+        let ty = parts.next().ok_or("missing lemma ty")?.to_string();
+        let val_raw = parts.next().ok_or("missing lemma val")?;
+        let val = if val_raw == "_" {
+            None
+        } else {
+            Some(val_raw.to_string())
+        };
+        lemmas.push((lid, ty, val));
+    }
+    let n_ctx = fields[pos]
+        .parse::<usize>()
+        .map_err(|e| format!("invalid n_ctx `{}`: {}", fields[pos], e))?;
+    pos += 1;
+    if pos + n_ctx + 1 != fields.len() {
+        return Err(format!(
+            "GOALDATA field count mismatch (expected {}, got {})",
+            pos + n_ctx + 1,
+            fields.len()
+        ));
+    }
+    let mut ctx_types = Vec::with_capacity(n_ctx);
+    for _ in 0..n_ctx {
+        ctx_types.push(fields[pos].to_string());
+        pos += 1;
+    }
+    let goal = fields[pos].to_string();
+    Ok(LeanGoalData {
+        hole_id,
+        is_prop,
+        lemmas,
+        ctx_types,
+        goal,
+    })
+}
+
+/// Persistent Lean 4 `MetaM` session backed by a slot in the warm `LeanWorkerPool`.
 #[derive(Debug)]
 pub struct LeanBackend {
     sid: usize,
+    worker_idx: usize,
 }
 
 impl LeanBackend {
     pub fn new() -> Result<Self, String> {
         let sid = NEXT_LEAN_SID.fetch_add(1, Ordering::Relaxed);
-        let resp = with_lean_worker(|w| w.rpc(&format!("NEW {}", sid)))?;
+        let pool_len = lean_pool().len();
+        let worker_idx = (sid - 1) % pool_len;
+        let resp = with_lean_worker(worker_idx, |w| w.rpc(&format!("NEW {}", sid)))?;
         if resp != "OK" {
             return Err(format!("Lean NEW {} failed: {}", sid, resp));
         }
-        Ok(Self { sid })
+        Ok(Self { sid, worker_idx })
     }
 }
 
 impl Drop for LeanBackend {
     fn drop(&mut self) {
         let sid = self.sid;
-        if let Some(lock) = LEAN_WORKER.get() {
-            if let Ok(mut guard) = lock.lock() {
-                if let Some(w) = guard.as_mut() {
-                    if w.is_alive() {
-                        let _ = w.rpc(&format!("DROP {}", sid));
-                    }
+        let pool = lean_pool();
+        if let Ok(mut guard) = pool[self.worker_idx % pool.len()].lock() {
+            if let Some(w) = guard.as_mut() {
+                if w.is_alive() {
+                    let _ = w.rpc(&format!("DROP {}", sid));
                 }
             }
         }
@@ -315,7 +407,9 @@ impl KernelBackend for LeanBackend {
 
     fn save_mark(&mut self, mark_id: usize) -> Result<(), String> {
         let sid = self.sid;
-        let resp = with_lean_worker(|w| w.rpc(&format!("SAVE {} {}", sid, mark_id)))?;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("SAVE {} {}", sid, mark_id))
+        })?;
         if resp == "OK" {
             Ok(())
         } else {
@@ -325,14 +419,42 @@ impl KernelBackend for LeanBackend {
 
     fn restore_mark(&mut self, mark_id: usize) -> Result<BackendStepMeta, String> {
         let sid = self.sid;
-        let resp = with_lean_worker(|w| w.rpc(&format!("RESTORE {} {}", sid, mark_id)))?;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("RESTORE {} {}", sid, mark_id))
+        })?;
         let parsed = parse_meta_and_reply(&resp)?;
         Ok(parsed.meta)
     }
 
     fn step_cmd_str(&mut self, cmd_str: &str) -> Result<BackendStepResult, String> {
         let sid = self.sid;
-        let resp = with_lean_worker(|w| w.rpc(&format!("STEP {} {}", sid, cmd_str)))?;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("STEP {} {}", sid, cmd_str))
+        })?;
+        parse_meta_and_reply(&resp)
+    }
+
+    fn query_goal(&mut self) -> Result<LeanGoalData, String> {
+        let sid = self.sid;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("QUERY_GOAL {}", sid))
+        })?;
+        parse_goal_data(&resp)
+    }
+
+    fn accept_oracle(&mut self, hole_id: usize) -> Result<BackendStepResult, String> {
+        let sid = self.sid;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("ACCEPT_ORACLE {} {}", sid, hole_id))
+        })?;
+        parse_meta_and_reply(&resp)
+    }
+
+    fn accept_oracle_lemma(&mut self, lemma_id: usize, prop_str: &str) -> Result<BackendStepResult, String> {
+        let sid = self.sid;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("ACCEPT_ORACLE_LEMMA {} {} {}", sid, lemma_id, prop_str))
+        })?;
         parse_meta_and_reply(&resp)
     }
 }

@@ -468,16 +468,19 @@ fn mask_term_position(
                 Token::Let => FrameKind::Binder { expected: 3, bind_after: 2, count: 0 },
                 Token::Fst | Token::Snd | Token::Inl | Token::Inr | Token::Dne
                 | Token::Not | Token::Bnot | Token::Cost | Token::Sym | Token::Succ
-                | Token::Ipos | Token::Ineg => FrameKind::FixedArgs { expected: 1, count: 0 },
+                | Token::Ipos | Token::Ineg | Token::List | Token::Nil | Token::Len
+                | Token::StepRel => FrameKind::FixedArgs { expected: 1, count: 0 },
                 Token::Arrow | Token::Pair | Token::Absurd | Token::And | Token::Or
                 | Token::Iff | Token::Code | Token::Lt | Token::Le | Token::SLt | Token::SLe
-                | Token::Eqb | Token::Concat | Token::Cong | Token::Trans => {
+                | Token::Eqb | Token::Concat | Token::Cong | Token::Trans | Token::Cons
+                | Token::Map | Token::Zip => {
                     FrameKind::FixedArgs { expected: 2, count: 0 }
                 }
-                Token::Ite | Token::Eq | Token::Subst => {
+                Token::Ite | Token::Eq | Token::Subst | Token::Get | Token::Set
+                | Token::Fold | Token::Slice => {
                     FrameKind::FixedArgs { expected: 3, count: 0 }
                 }
-                Token::Eqv => FrameKind::FixedArgs { expected: 4, count: 0 },
+                Token::Eqv | Token::Reach | Token::Inv => FrameKind::FixedArgs { expected: 4, count: 0 },
                 Token::CVar => FrameKind::CodeCVar { done: false },
                 Token::CConst => FrameKind::CodeCConst { done: false },
                 Token::CLet => FrameKind::CodeCLet { count: 0 },
