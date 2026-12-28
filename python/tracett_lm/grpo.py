@@ -1788,6 +1788,251 @@ class TrackBGradualOODCurriculum:
             self.stage = 0
 
 
+# ============================================================================
+# Milestone 6 Phase 6.1: Joint Track A + B Curriculum & Forced-Failure Injection
+# ============================================================================
+
+def _extract_track_a_code_type(setup_cmds: list[str]) -> str | None:
+    """Extract the `(Code In Out)` type from a Track-A `GOAL ?0 : (sig (Code ...) ...)` command."""
+    for cmd in setup_cmds:
+        if cmd.startswith("GOAL ?0 : (sig (Code "):
+            start = cmd.index("(Code ")
+            depth = 0
+            for idx in range(start, len(cmd)):
+                if cmd[idx] == "(":
+                    depth += 1
+                elif cmd[idx] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return cmd[start : idx + 1]
+    return None
+
+
+def _build_forced_failure_prefix(
+    prob: dict[str, Any],
+    *,
+    backend: str,
+    rng: random.Random,
+    wit_policy: str = "latest_1",
+) -> list[str]:
+    """Construct 1..3 kernel-verified forced-failure prefix turns (`FAIL E_TEST WIT` / `BAN`)
+    for a Track-A or Track-B problem without modifying `prob` in-place.
+
+    Returns `[]` cleanly if no quick verified failure prefix applies to `prob`.
+    """
+    setup = list(prob["setup_cmds"])
+    if backend == "track_a":
+        code_ty = _extract_track_a_code_type(setup)
+        if not code_ty:
+            return []
+        # Extract output type from `(Code <InTy> <OutTy>)` (handles both scalar and `(sig ...)` inputs)
+        inner = code_ty[len("(Code ") : -1].strip()
+        # Split into `<InTy>` and `<OutTy>` balancing parens
+        if inner.startswith("("):
+            depth = 0
+            split_i = -1
+            for idx, ch in enumerate(inner):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        split_i = idx + 1
+                        break
+            if split_i < 0:
+                return []
+            in_ty = inner[:split_i].strip()
+            out_ty = inner[split_i:].strip()
+        else:
+            parts = inner.split(None, 1)
+            if len(parts) != 2:
+                return []
+            in_ty, out_ty = parts[0].strip(), parts[1].strip()
+
+        wrong_exprs: list[str] = []
+        if in_ty == out_ty:
+            wrong_exprs.append("(c_var N0)")
+        if out_ty in ("BV8", "BV16", "BV32", "BV64"):
+            wrong_exprs.append(f"(c_const (bv {out_ty} N0))")
+            wrong_exprs.append(f"(c_const (bv {out_ty} N1))")
+            if in_ty == out_ty:
+                wrong_exprs.append("(c_op bnot (c_var N0))")
+        if not wrong_exprs:
+            return []
+        rng.shuffle(wrong_exprs)
+        target_k = rng.randint(1, min(2, len(wrong_exprs)))
+        prefix: list[str] = []
+        sess = tracett_core.Session(backend="track_a", wit_policy=wit_policy, max_turns=64)
+        for c in setup:
+            if sess.step_str(c).startswith("FAIL"):
+                return []
+        injected = 0
+        for expr in wrong_exprs:
+            if injected >= target_k:
+                break
+            step_cmd = f"STEP @0 : {code_ty} := {expr}"
+            fuzz_cmd = "CALL _ := O_FUZZ ?1"
+            back_cmd = "BACK @0"
+            for try_cmd in (
+                "TRY ?0 := (pair @0 (pair ?1 decide))",
+                "TRY ?0 := (pair @0 (pair decide ?1))",
+            ):
+                sh = tracett_core.Session(backend="track_a", wit_policy=wit_policy, max_turns=64)
+                for c in setup + prefix:
+                    sh.step_str(c)
+                if sh.step_str(step_cmd).startswith("FAIL"):
+                    break
+                if sh.step_str(try_cmd).startswith("FAIL"):
+                    continue
+                frep = sh.step_str(fuzz_cmd)
+                if not (frep.startswith("FAIL E_TEST") and "WIT [" in frep):
+                    continue
+                brep = sh.step_str(back_cmd)
+                if brep.startswith("BAN") and not sh.terminated:
+                    for rc in (step_cmd, try_cmd, fuzz_cmd, back_cmd):
+                        sess.step_str(rc)
+                    prefix.extend([step_cmd, try_cmd, fuzz_cmd, back_cmd])
+                    injected += 1
+                    break
+        return prefix if injected >= 1 else []
+
+    if backend == "lean":
+        from tracett_lm.datagen_track_b import fmt_int
+
+        fam_l = str(prob.get("family", "")).lower()
+        sess = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
+        for c in setup:
+            if sess.step_str(c).startswith("FAIL"):
+                return []
+        # 1. Reachability invariants: inject 1..3 buggy inductive-step `CALL _ := O_SMT` -> `FAIL E_TEST WIT`
+        if "reach" in fam_l or "statespace" in fam_l or "inv" in fam_l:
+            prefix = []
+            for _ in range(2):
+                if sess.step_str("INTRO").startswith("FAIL"):
+                    return []
+                prefix.append("INTRO")
+            k_fail = rng.randint(1, 3)
+            base_b = rng.randint(30, 80)
+            injected = 0
+            for i in range(k_fail):
+                bad_b = base_b + i * 7
+                cmd = (
+                    f"CALL _ := O_SMT (pi Int (pi Int (-> (Eq _ ^1 {fmt_int(bad_b)}) "
+                    f"(-> (L0 ^1 ^0) (Eq _ ^0 {fmt_int(bad_b)})))))"
+                )
+                rep = sess.step_str(cmd)
+                if rep.startswith("FAIL E_TEST WIT"):
+                    prefix.append(cmd)
+                    injected += 1
+            return prefix if injected >= 1 and not sess.terminated else []
+
+        # 2. Nat/List induction with `L0`: inject premature `IND $0` -> `TRY refl` -> `RW $2` -> `BACK ?1`
+        if any(c.startswith("LEARN L0") for c in setup):
+            if sess.step_str("INTRO").startswith("FAIL") or sess.focus is None:
+                return []
+            h_dec = sess.focus
+            cand = ["IND $0", f"TRY ?{h_dec + 1} := refl", "RW $2", f"BACK ?{h_dec}"]
+            saw_fail = False
+            saw_ban = False
+            for rc in cand:
+                rep = sess.step_str(rc)
+                if rep.startswith("FAIL"):
+                    saw_fail = True
+                elif rep.startswith("BAN"):
+                    saw_ban = True
+                elif not rep.startswith("OK"):
+                    return []
+            if saw_fail and saw_ban and sess.focus == h_dec and not sess.terminated:
+                return ["INTRO"] + cand
+        return []
+
+    return []
+
+
+class JointABGradualOODCurriculum:
+    """Alternating 1:1 Joint Track-A + Track-B Gradual OOD Curriculum with optional forced-failure seeding.
+
+    Odd steps sample Track-A (`backend="track_a"`, `GradualOODCurriculum`), even steps sample
+    Track-B (`backend="lean"`, `TrackBGradualOODCurriculum`), maintaining independent AZR frontier
+    buffers and 3-rung stage advancement for both domains while strictly excluding all frozen
+    Track-A/B ID & OOD eval sets, all 9 Spec Worked Examples, and all 30 Lean Init transfer theorems.
+    """
+
+    def __init__(
+        self,
+        *,
+        seed: int = 42,
+        eval_exclude_keys: set[str] | None = None,
+        forced_fail_prob: float = 0.0,
+        wit_policy: str = "latest_1",
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.forced_fail_prob = float(forced_fail_prob)
+        self.wit_policy = str(wit_policy)
+        excl = set(eval_exclude_keys or ())
+        # Always exclude ALL 9 Spec Worked Examples (Track A + Track B) and all 30 Lean Init theorems
+        try:
+            from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+            for ex in SPEC_WORKED_EXAMPLES:
+                excl.add("\n".join(ex["setup_cmds"]))
+        except Exception:
+            pass
+        try:
+            from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+            for row in LEAN_INIT_TRANSFER_BENCHMARK:
+                excl.add("\n".join(row["setup_cmds"]))
+        except Exception:
+            pass
+
+        self.track_a = GradualOODCurriculum(seed=seed, eval_exclude_keys=excl)
+        self.track_b = TrackBGradualOODCurriculum(seed=seed + 1000, eval_exclude_keys=excl)
+        self._last_backend: str = "track_a"
+
+    @property
+    def frontier_buffer(self) -> list[dict[str, Any]]:
+        return self.track_a.frontier_buffer + self.track_b.frontier_buffer
+
+    def active_backend_for_step(self, step: int) -> str:
+        return "track_a" if (step % 2 == 1) else "lean"
+
+    def sample_batch_for_step(self, step: int, batch_size: int) -> tuple[str, list[dict[str, Any]]]:
+        backend = self.active_backend_for_step(step)
+        self._last_backend = backend
+        sub = self.track_a if backend == "track_a" else self.track_b
+        raw_batch = sub.sample_batch(batch_size)
+        out: list[dict[str, Any]] = []
+        for prob in raw_batch:
+            p_copy = dict(prob)
+            if self.forced_fail_prob > 0.0 and not p_copy.get("forced_prefix_cmds"):
+                if self.rng.random() < self.forced_fail_prob:
+                    fpref = _build_forced_failure_prefix(
+                        p_copy, backend=backend, rng=self.rng, wit_policy=self.wit_policy
+                    )
+                    if fpref:
+                        p_copy["forced_prefix_cmds"] = fpref
+                        p_copy["seeded_forced_fail"] = True
+            out.append(p_copy)
+        return backend, out
+
+    def update_frontier(
+        self,
+        problems: list[dict[str, Any]],
+        groups: list[list[EpisodeRollout]],
+        *,
+        backend: str | None = None,
+    ) -> None:
+        b = backend or self._last_backend
+        # Strip temporary forced_prefix_cmds before storing clean problem in frontier replay buffer
+        clean_probs = [
+            {k: v for k, v in p.items() if k not in ("forced_prefix_cmds", "seeded_forced_fail")}
+            for p in problems
+        ]
+        if b == "track_a":
+            self.track_a.update_frontier(clean_probs, groups)
+        else:
+            self.track_b.update_frontier(clean_probs, groups)
+
+
 class AZRCurriculum:
     """AZR-style Proposer-Solver curriculum with frontier replay buffer (0 < pass_rate < 1)."""
 
@@ -1890,6 +2135,7 @@ def train_grpo(
     smt_timeout_ms: int = 3000,
     backend: str = "track_a",
     wit_policy: str = "all",
+    forced_fail_prob: float = 0.0,
 ) -> dict[str, Any]:
     """Run Stage-2 Sign-Aware (or Naive) GRPO self-play starting from `model`."""
     device_obj = torch.device(device)
@@ -1925,8 +2171,15 @@ def train_grpo(
                         row = json.loads(line)
                         exclude_keys.add("\n".join(row["setup_cmds"]))
 
-    curriculum: AZRCurriculum | GradualOODCurriculum | TrackBGradualOODCurriculum
-    if curriculum_mode == "track_b_ood":
+    curriculum: AZRCurriculum | GradualOODCurriculum | TrackBGradualOODCurriculum | JointABGradualOODCurriculum
+    if curriculum_mode == "joint_ab_ood":
+        curriculum = JointABGradualOODCurriculum(
+            seed=seed,
+            eval_exclude_keys=exclude_keys,
+            forced_fail_prob=forced_fail_prob,
+            wit_policy=wit_policy,
+        )
+    elif curriculum_mode == "track_b_ood":
         curriculum = TrackBGradualOODCurriculum(seed=seed, eval_exclude_keys=exclude_keys)
     elif curriculum_mode == "gradual_ood":
         curriculum = GradualOODCurriculum(seed=seed, eval_exclude_keys=exclude_keys)
@@ -1940,19 +2193,42 @@ def train_grpo(
     else:
         raise ValueError(f"Unknown curriculum_mode: {curriculum_mode!r}")
 
+    forced_rng = random.Random(seed + 7777)
     history: list[dict[str, Any]] = []
     t0 = time.time()
 
     for step in range(1, num_steps + 1):
         step_t0 = time.time()
-        batch_probs = curriculum.sample_batch(problems_per_step)
+        if isinstance(curriculum, JointABGradualOODCurriculum):
+            step_backend, batch_probs = curriculum.sample_batch_for_step(step, problems_per_step)
+            step_max_turns = min(max_turns, 14) if step_backend == "track_a" else max(max_turns, 18)
+            step_max_cmd_tokens = max_cmd_tokens if step_backend == "track_a" else min(max_cmd_tokens, 96)
+        else:
+            step_backend = backend
+            step_max_turns = max_turns
+            step_max_cmd_tokens = max_cmd_tokens
+            raw_batch = curriculum.sample_batch(problems_per_step)
+            batch_probs = []
+            for prob in raw_batch:
+                p_copy = dict(prob)
+                if forced_fail_prob > 0.0 and not p_copy.get("forced_prefix_cmds"):
+                    if forced_rng.random() < forced_fail_prob:
+                        fpref = _build_forced_failure_prefix(
+                            p_copy, backend=step_backend, rng=forced_rng, wit_policy=wit_policy
+                        )
+                        if fpref:
+                            p_copy["forced_prefix_cmds"] = fpref
+                            p_copy["seeded_forced_fail"] = True
+                batch_probs.append(p_copy)
+
+        seeded_fail_count = sum(1 for p in batch_probs if p.get("seeded_forced_fail"))
         groups = collect_batched_rollouts(
             model,
             batch_probs,
             group_size=group_size,
             device=device_obj,
-            max_turns=max_turns,
-            max_cmd_tokens=max_cmd_tokens,
+            max_turns=step_max_turns,
+            max_cmd_tokens=step_max_cmd_tokens,
             temperature=temperature,
             rollout_temperatures=rollout_temperatures,
             post_ban_temperature=post_ban_temperature,
@@ -1962,10 +2238,17 @@ def train_grpo(
             flat_cot=flat_cot,
             seed=seed + step * 1009,
             smt_timeout_ms=smt_timeout_ms,
-            backend=backend,
+            backend=step_backend,
             wit_policy=wit_policy,
         )
-        curriculum.update_frontier(batch_probs, groups)
+        if isinstance(curriculum, JointABGradualOODCurriculum):
+            curriculum.update_frontier(batch_probs, groups, backend=step_backend)
+        else:
+            clean_probs = [
+                {k: v for k, v in p.items() if k not in ("forced_prefix_cmds", "seeded_forced_fail")}
+                for p in batch_probs
+            ]
+            curriculum.update_frontier(clean_probs, groups)
 
         upd = grpo_update_step(
             model,
@@ -1999,6 +2282,8 @@ def train_grpo(
 
         rec: dict[str, Any] = {
             "step": step,
+            "step_backend": step_backend,
+            "seeded_forced_fail": seeded_fail_count,
             "solve_rate": solve_rate,
             "mean_reward": mean_reward,
             "back_episodes": len(back_eps),
@@ -2011,7 +2296,17 @@ def train_grpo(
             **upd,
         }
         stage_info = ""
-        if isinstance(curriculum, (GradualOODCurriculum, TrackBGradualOODCurriculum)):
+        if isinstance(curriculum, JointABGradualOODCurriculum):
+            sub_cur = curriculum.track_a if step_backend == "track_a" else curriculum.track_b
+            rec["curriculum_stage"] = sub_cur.stage
+            rec["rung_ema"] = {str(k): round(v, 3) for k, v in sub_cur.rung_ema.items()}
+            tag = "A" if step_backend == "track_a" else "B"
+            stage_info = (
+                f" | [{tag}:stg{sub_cur.stage} "
+                f"R1={sub_cur.rung_ema[1]*100:.0f}% R2={sub_cur.rung_ema[2]*100:.0f}% "
+                f"R3={sub_cur.rung_ema[3]*100:.0f}% ff={seeded_fail_count}]"
+            )
+        elif isinstance(curriculum, (GradualOODCurriculum, TrackBGradualOODCurriculum)):
             rec["curriculum_stage"] = curriculum.stage
             rec["rung_ema"] = {str(k): round(v, 3) for k, v in curriculum.rung_ema.items()}
             stage_info = (
@@ -2028,6 +2323,7 @@ def train_grpo(
             flush=True,
         )
 
+    saved_backend = "joint_ab" if curriculum_mode == "joint_ab_ood" else backend
     if checkpoint_out is not None:
         out_p = Path(checkpoint_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2038,8 +2334,9 @@ def train_grpo(
                 "model_state_dict": raw_model.state_dict(),
                 "grpo_step": num_steps,
                 "rollback_mode": rollback_mode,
-                "backend": backend,
+                "backend": saved_backend,
                 "wit_policy": wit_policy,
+                "forced_fail_prob": forced_fail_prob,
                 "strip_wit": strip_wit,
                 "flat_cot": flat_cot,
                 "history": history,
@@ -2049,8 +2346,9 @@ def train_grpo(
 
     return {
         "rollback_mode": rollback_mode,
-        "backend": backend,
+        "backend": saved_backend,
         "wit_policy": wit_policy,
+        "forced_fail_prob": forced_fail_prob,
         "strip_wit": strip_wit,
         "flat_cot": flat_cot,
         "num_steps": num_steps,
@@ -2093,9 +2391,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-turns", type=int, default=14)
     p.add_argument("--max-cmd-tokens", type=int, default=140)
     p.add_argument("--rollback-mode", type=str, default="sign_aware", choices=["sign_aware", "naive"])
-    p.add_argument("--curriculum", type=str, default="azr", choices=["azr", "gradual_ood", "track_b_ood"])
-    p.add_argument("--backend", type=str, default="track_a", choices=["track_a", "lean"])
+    p.add_argument("--curriculum", type=str, default="azr", choices=["azr", "gradual_ood", "track_b_ood", "joint_ab_ood"])
+    p.add_argument("--backend", type=str, default="track_a", choices=["track_a", "lean", "joint_ab"])
     p.add_argument("--wit-policy", type=str, default="all")
+    p.add_argument("--forced-fail-prob", type=float, default=0.0, help="Probability of pre-seeding 1..3 forced failures per sampled problem.")
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
     p.add_argument("--hard-prob", type=float, default=0.70)
@@ -2142,6 +2441,7 @@ def main() -> None:
         seed=args.seed,
         backend=args.backend,
         wit_policy=args.wit_policy,
+        forced_fail_prob=args.forced_fail_prob,
     )
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

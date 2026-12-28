@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (93 tests: 64 Track-A/Joint + 29 Track-B, ~21s)
+# 4. Run the full Python test suite on CPU (98 tests: 64 Track-A/Joint + 34 Track-B/Joint-GRPO, ~19s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3 Track A & Milestone 5.3 Track B)
@@ -62,8 +62,9 @@ TraceTT/
 ├── docs/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
 │   ├── MILESTONE5_HANDOFF.md           # Milestone 5 Track-B Lean 4 implementation plan
+│   ├── MILESTONE6_HANDOFF.md           # Milestone 6 Joint RLVR, test-time search, lemma invention, & scaling plan
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
-│   ├── experiments/                    # Experiment & ablation reports (01–11)
+│   ├── experiments/                    # Experiment & ablation reports (01–12)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── lean/                               # Pure Lean 4 core Track-B MetaM server (zero Mathlib)
 │   ├── lean-toolchain                  # Pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`)
@@ -106,7 +107,8 @@ TraceTT/
 │       ├── lean_bench_transfer.py      # 30 curated Lean 4 Init.Core / Init.Data.Nat / Init.Data.List & Inv transfer theorems
 │       ├── eval_phase54.py             # Experiment 10 Track-B GRPO head-to-head & Lean 4 transfer evaluator
 │       ├── joint_ab.py                 # Experiment 11 Joint Track A+B balanced shard builder & unified evaluator
-│       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + AZR/Gradual OOD curricula (Track A + B)
+│       ├── eval_phase61.py             # Experiment 12 Joint Track A+B GRPO, zero-axiom, & k_fail=4 evaluator
+│       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + Track A/B/Joint curricula & forced-fail seeding
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
 │       ├── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
 │       ├── workbench.py                # Interactive HTTP workbench backend (Track A + Lean 4 Track B), pretty-printer, & model assistant
@@ -114,7 +116,7 @@ TraceTT/
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B), Joint A+B, ablations, & workbench (81 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B+Joint), ablations, & workbench (84 tests)
 ```
 
 ---
@@ -477,6 +479,20 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
   - **Statistically significant bidirectional positive OOD transfer:**
     * **Track A → Track B (`Real Lean 4 Init 30`):** Jumps **`46.7% → 83.3%` (`14/30 → 25/30`, `+36.6%`, `b=12, c=1, p = 0.00342`)** — beating even Stage-2 Track-B GRPO (`21/30`) without a single step of RL, with **`0` tracked axioms across all `21/26` pure-kernel proofs** (`Init.Data.List` `8/8`, `StateSpace.Inv` `4/4`, `Init.Data.Nat` `7/8`) and lifting Track-B ID `500` to **`95.6%` (`478/500`)**!
     * **Track B → Track A (`Frozen OOD 180`):** Jumps **`12.2% → 17.8%` (`22/180 → 32/180`, `+5.6%`, `b=11, c=1, p = 0.00635`; `ood_bithack_mask_compose`: `19/30 → 29/30`)** while holding Track-A ID `500` at **`97.6%` (`488/500`, `0.00%` `E_TERM`)**.
+
+---
+
+## Milestone 6 — Joint RLVR, Test-Time Search, Lemma Invention, & Scaling *(In Progress — Phase 6.1 Complete)*
+
+### Phase 6.1 — Joint Track A + Track B Stage-2 Sign-Aware GRPO *(Complete)*
+
+- **`--curriculum joint_ab_ood` & `--forced-fail-prob 0.15` ([`python/tracett_lm/grpo.py`](python/tracett_lm/grpo.py), [`python/tracett_lm/eval_phase61.py`](python/tracett_lm/eval_phase61.py)):** Alternates 1:1 Rust Track-A (`GradualOODCurriculum`) and Lean 4 Track-B (`TrackBGradualOODCurriculum`) steps with kernel-verified pre-seeded forced-failure prefixes, `wit_policy="latest_1"`, Spec Section 7 domain-aware oracle gating, and `max_diff < 1e-4` on-policy log-prob parity across both backends ([`tests/lm/test_joint_grpo.py`](tests/lm/test_joint_grpo.py)).
+- **[Experiment 12 — Joint Track A + Track B Stage-2 Sign-Aware GRPO](docs/experiments/12_joint_ab_grpo.md):**
+  - Trained flagship `checkpoints/grpo_joint_ab_plain_12l_256d.pt` (`60` steps = `2,880` live episodes, `28m 00s`, **`1.97 GB` peak VRAM**) from `sft_joint_ab_plain_12l_256d.pt`.
+  - **Surgically healed Track-A Rung-1 `140` to a new project-wide record:** **`70.0% → 80.7%` (`98/140 → 113/140`, `+10.7%`, `b=16, c=1, p = 0.000275`, `0.00%` `E_TERM`)** — healing `r1_bor_bor_mul_pow2` from `5/20 → 18/20` and beating every single-domain Track-A model (`sft_v2_plain` `78.6%`, `grpo_v3` `80.0%`).
+  - **Strongest overall single 9.71M flagship checkpoint:** **9/9** Spec Worked Examples (`0.00%` `E_TERM`), **`97.4%`** Track-A ID `500` (`0.00%` `E_TERM`), **`17.8%`** Track-A OOD `180` (`p = 0.00635` vs. specialist), **`97.5%` (`195/200`)** Track-A Deep `k_fail = 4` under `wit_policy="latest_1"` (`modular_cut` `49/50 = 98%`!), **`95.4%`** Track-B ID `500`, **`0.00%` `E_TERM`** on Track-B OOD `180`, **`80.0%` (`24/30`)** on Real Lean 4 `Init` 30 with **`0` tracked axioms across all `20/26` solved pure-kernel proofs**, and zero RL regression on `reach_k4` (`61/100 → 61/100`, `p = 1.00`).
+
+**Next (Phase 6.2):** Test-Time Compute Scaling & Verifier-Guided Search (`Best-of-N` vs. cross-attempt `BAN` escalation vs. Best-First Tree Search on Track-A OOD `180`, Track-B OOD `180`, and Real Lean 4 `Init` 30).
 
 > **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) and [`docs/MILESTONE5_HANDOFF.md`](docs/MILESTONE5_HANDOFF.md).
 
