@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -111,6 +112,67 @@ def summarize_groups(groups: list[list[EpisodeRollout]]) -> dict[str, Any]:
     }
 
 
+def wilson_ci(k: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Exact two-sided Wilson score confidence interval (default 95%, z=1.96)."""
+    if n <= 0:
+        return (0.0, 0.0)
+    k_clamped = max(0, min(k, n))
+    p = k_clamped / float(n)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)
+    lo = 0.0 if k_clamped == 0 else max(0.0, center - half)
+    hi = 1.0 if k_clamped == n else min(1.0, center + half)
+    return (lo, hi)
+
+
+def mcnemar_exact(outcomes_a: list[bool], outcomes_b: list[bool]) -> dict[str, Any]:
+    """Exact two-sided paired McNemar's test (binomial on discordant pairs b vs. c).
+
+    `b` (`a_only`): A passed and B failed.
+    `c` (`b_only`): A failed and B passed.
+    """
+    if len(outcomes_a) != len(outcomes_b):
+        raise ValueError(f"Mismatched outcome lengths: {len(outcomes_a)} vs {len(outcomes_b)}")
+    n = len(outcomes_a)
+    both_pass = 0
+    both_fail = 0
+    b = 0  # A pass, B fail
+    c = 0  # A fail, B pass
+    for a, bb in zip(outcomes_a, outcomes_b):
+        if a and bb:
+            both_pass += 1
+        elif a and not bb:
+            b += 1
+        elif not a and bb:
+            c += 1
+        else:
+            both_fail += 1
+    discordant = b + c
+    if discordant == 0:
+        p_val = 1.0
+    else:
+        lo = min(b, c)
+        tail_num = sum(math.comb(discordant, i) for i in range(lo + 1))
+        p_val = min(1.0, 2.0 * math.ldexp(float(tail_num), -discordant))
+    rate_a = (both_pass + b) / float(n) if n > 0 else 0.0
+    rate_b = (both_pass + c) / float(n) if n > 0 else 0.0
+    return {
+        "n": n,
+        "a_pass": both_pass + b,
+        "b_pass": both_pass + c,
+        "rate_a": rate_a,
+        "rate_b": rate_b,
+        "delta_a_minus_b": rate_a - rate_b,
+        "both_pass": both_pass,
+        "both_fail": both_fail,
+        "b": b,
+        "c": c,
+        "p_value": p_val,
+    }
+
+
 def evaluate_policy_batched(
     model: TraceTTLM,
     problems: list[dict[str, Any]],
@@ -126,10 +188,12 @@ def evaluate_policy_batched(
     batch_problems: int = 8,
     device: str | torch.device = "cuda",
     seed: int = 42,
+    return_outcomes: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a policy across `problems` in GPU/CPU-batched chunks."""
     all_groups: list[list[EpisodeRollout]] = []
     by_family: dict[str, list[list[EpisodeRollout]]] = {}
+    outcomes: list[dict[str, Any]] = []
     for start in range(0, len(problems), batch_problems):
         chunk = problems[start : start + batch_problems]
         groups = collect_batched_rollouts(
@@ -150,12 +214,30 @@ def evaluate_policy_batched(
         for p, g in zip(chunk, groups):
             all_groups.append(g)
             by_family.setdefault(p["family"], []).append(g)
+            if return_outcomes:
+                ep0 = g[0]
+                outcomes.append(
+                    {
+                        "id": p["id"],
+                        "family": p["family"],
+                        "passed": bool(any(ep.succeeded for ep in g)),
+                        "pass_count": sum(1 for ep in g if ep.succeeded),
+                        "k": len(g),
+                        "e_term_count": sum(ep.e_term_count for ep in g),
+                        "dup_ban_count": sum(ep.dup_ban_count for ep in g),
+                        "had_back": bool(any(ep.had_back for ep in g)),
+                        "peak_prompt_tokens": max(ep.peak_prompt_tokens for ep in g),
+                        "turns_ep0": len(ep0.turns),
+                    }
+                )
 
     report = summarize_groups(all_groups)
     report["k"] = k
     report["strip_wit"] = strip_wit
     report["flat_cot"] = flat_cot
     report["per_family"] = {fam: summarize_groups(gs) for fam, gs in sorted(by_family.items())}
+    if return_outcomes:
+        report["problem_outcomes"] = outcomes
     return report
 
 
@@ -466,8 +548,9 @@ def evaluate_forced_recovery_condition(
     batch_problems: int = 10,
     device: str | torch.device = "cuda",
     seed: int = 42,
+    return_outcomes: bool = False,
 ) -> dict[str, Any]:
-    """Run one (entry × condition) arm of Experiment 05/06 Forced-Recovery Ablation."""
+    """Run one (entry × condition) arm of Experiment 05/06/07 Forced-Recovery Ablation."""
     assert entry in ("post_back", "pre_back")
     assert condition in ("three_zone_wit", "three_zone_no_wit", "flat_cot")
 
@@ -495,6 +578,7 @@ def evaluate_forced_recovery_condition(
     reproposed_wrong_eps = 0
     emitted_back_eps = 0
     total_eps = 0
+    outcomes: list[dict[str, Any]] = []
 
     for start in range(0, len(probs), batch_problems):
         chunk_p = probs[start : start + batch_problems]
@@ -524,6 +608,7 @@ def evaluate_forced_recovery_condition(
                 tracett_core.py_detokenize(list(tracett_core.py_tokenize(ws))).strip()
                 for ws in wrong_list
             }
+            any_reproposed = False
             for ep in g:
                 total_eps += 1
                 if ep.had_back:
@@ -537,6 +622,20 @@ def evaluate_forced_recovery_condition(
                             break
                 if reproposed:
                     reproposed_wrong_eps += 1
+                    any_reproposed = True
+            if return_outcomes:
+                outcomes.append(
+                    {
+                        "id": it["id"],
+                        "family": it["family"],
+                        "passed": bool(any(ep.succeeded for ep in g)),
+                        "pass_count": sum(1 for ep in g if ep.succeeded),
+                        "k": len(g),
+                        "e_term_count": sum(ep.e_term_count for ep in g),
+                        "reproposed_wrong": any_reproposed,
+                        "peak_prompt_tokens": max(ep.peak_prompt_tokens for ep in g),
+                    }
+                )
 
     elapsed_s = time.time() - t0
     peak_vram_gb = (
@@ -556,6 +655,8 @@ def evaluate_forced_recovery_condition(
     report["episodes_per_sec"] = round(total_eps / max(1e-6, elapsed_s), 2)
     report["peak_vram_gb"] = round(peak_vram_gb, 3)
     report["per_family"] = {fam: summarize_groups(gs) for fam, gs in sorted(by_family.items())}
+    if return_outcomes:
+        report["problem_outcomes"] = outcomes
     return report
 
 

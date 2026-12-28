@@ -16,11 +16,18 @@ from tracett_lm.ablations import (
     build_forced_recovery_problems,
     evaluate_forced_recovery_condition,
     evaluate_policy_batched,
+    mcnemar_exact,
     run_ablation_3zone_vs_flat,
     run_ablation_grpo_sign_vs_naive,
     run_ablation_wit,
     slice_forced_recovery_depth,
     summarize_groups,
+    wilson_ci,
+)
+from tracett_lm.fullset_eval import (
+    attach_wilson_cis,
+    build_disjoint_rung1_eval,
+    compare_outcomes_paired,
 )
 from tracett_lm.grpo import (
     AZRCurriculum,
@@ -649,6 +656,51 @@ def test_rung1_gold_cmds_and_forced_recovery_depth6() -> None:
     )
     assert len(d6_items) == 2
     assert all(len(it["wrong_step_cmds"]) == 6 and len(set(it["wrong_step_cmds"])) == 6 for it in d6_items)
+
+
+def test_wilson_ci_mcnemar_exact_and_paired_outcomes() -> None:
+    """Verify exact 95% Wilson CI, exact two-sided McNemar test, and paired outcome tracking."""
+    # Wilson CI edge cases and known reference value (50/100 -> ~[0.4038, 0.5962])
+    assert wilson_ci(0, 0) == (0.0, 0.0)
+    lo0, hi0 = wilson_ci(0, 100)
+    assert lo0 == 0.0 and 0.03 < hi0 < 0.04
+    lo100, hi100 = wilson_ci(100, 100)
+    assert hi100 == 1.0 and 0.96 < lo100 < 0.97
+    lo50, hi50 = wilson_ci(50, 100)
+    assert lo50 == pytest.approx(0.4038, abs=1e-3)
+    assert hi50 == pytest.approx(0.5962, abs=1e-3)
+
+    # Exact McNemar's test: b=8, c=0 -> 2 * (1/2)^8 = 2/256 = 0.0078125
+    a = [True] * 10 + [True] * 8 + [False] * 2
+    b = [True] * 10 + [False] * 8 + [False] * 2
+    mc = mcnemar_exact(a, b)
+    assert mc["b"] == 8 and mc["c"] == 0
+    assert mc["both_pass"] == 10 and mc["both_fail"] == 2
+    assert mc["p_value"] == pytest.approx(2.0 / 256.0, rel=1e-12)
+    assert mcnemar_exact([True, False], [True, False])["p_value"] == 1.0
+
+    # Paired outcomes + Wilson attachment + disjoint Rung-1 eval builder
+    r1 = build_disjoint_rung1_eval(per_template=2, seed=99)
+    assert len(r1) == 2 * len(RUNG1_TEMPLATES)
+    assert len({"\n".join(p["setup_cmds"]) for p in r1}) == len(r1)
+
+    model = _make_tiny_model(seed=91)
+    rep_a = evaluate_policy_batched(
+        model, r1[:4], k=1, temperature=0.0, max_turns=1, device="cpu", return_outcomes=True
+    )
+    rep_b = evaluate_policy_batched(
+        model, r1[:4], k=1, temperature=0.0, max_turns=1, strip_wit=True, device="cpu", return_outcomes=True
+    )
+    attach_wilson_cis(rep_a)
+    attach_wilson_cis(rep_b)
+    assert len(rep_a["problem_outcomes"]) == 4
+    assert "wilson_95" in rep_a and len(rep_a["wilson_95"]) == 2
+    cmp_res = compare_outcomes_paired(
+        rep_a["problem_outcomes"], rep_b["problem_outcomes"], label_a="a", label_b="b"
+    )
+    assert cmp_res["overall"]["n"] == 4
+    assert set(cmp_res["per_family"].keys()) == {o["family"] for o in rep_a["problem_outcomes"]}
+
 
 
 

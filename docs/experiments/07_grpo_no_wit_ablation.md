@@ -168,3 +168,92 @@ Experiment 07 resolves the `WIT` vs. `no_wit` question cleanly and unexpectedly:
 3. **Architectural Implication (Refining [`docs/BACKLOG.md`](../BACKLOG.md)):**
    - The true bottleneck of full v11 `WIT` is **not** showing a counterexample on the latest mistake — it is **unbounded `O(k_fail)` accumulation** of stale hex `WIT [...]` clauses across 4–6 historical `BAN` tombstones.
    - This directly promotes **Recency-Bounded `WIT` (keep `WIT [...]` only on the latest `1` `BAN` in Zone 2, strip `WIT` from older `BAN`s)** from a speculative idea to the **top-priority protocol upgrade** for Milestone 5 (Track B / Lean 4 `MetaM`) and deeper OOD search: it preserves fresh counterexample disambiguation for `multi_arg_dag` / `k_fail = 1–3` / RL discovery while bounding witness context to `O(1)` (`~20` tokens) so `k_fail = 4–6` retains `no_wit`'s `0.00%` `E_TERM`, speed, and VRAM scaling.
+
+---
+
+## 5. Full-Set Tight-CI Verification Pass (Greedy `k=1, T=0.0`, Exact Paired McNemar's Tests)
+
+To eliminate small-`n` sampling noise from Sections 3B–3D (where Disjoint Rung-1 had `n=4/template`, Frozen OOD had `n=10/template`, and Deep ID `modular_cut` had `n=10`), we ran a dedicated full-set native greedy (`k=1, T=0.0`) evaluation pass (`4,080` episodes, `41m13s` on the RTX 2070 SUPER) via [`python/tracett_lm/fullset_eval.py`](../../python/tracett_lm/fullset_eval.py), saving per-problem pass/fail booleans to `checkpoints/exp07_fullset_eval.json` and computing **95% Wilson score confidence intervals** and **exact two-sided paired McNemar's tests** (discordant counts `b` = A passes / B fails vs. `c` = A fails / B passes).
+
+```bash
+.venv/bin/python -m tracett_lm.fullset_eval \
+  --out-json checkpoints/exp07_fullset_eval.json \
+  --batch-problems 20 --device cuda
+```
+
+### A. Full-Benchmark Headline Accuracies & 95% Wilson Confidence Intervals
+
+| Benchmark (Full Set) | `sft_v2` (`WIT`) | `grpo_v3` (`WIT`) | `sft_v2_no_wit` | `grpo_v3_no_wit` |
+|---|---|---|---|---|
+| **Frozen ID `500`** (`125×4`) | `491/500` **98.2%** `[96.6, 99.1]` *(0.17% E_TERM, 256.2 tok)* | `492/500` **98.4%** `[96.9, 99.2]` *(0.03% E_TERM, 244.8 tok)* | `483/500` **96.6%** `[94.6, 97.9]` *(0.00% E_TERM, 252.2 tok)* | `483/500` **96.6%** `[94.6, 97.9]` *(0.00% E_TERM, 250.6 tok)* |
+| **Disjoint Rung-1 `140`** (`20×7`) | `101/140` **72.1%** `[64.2, 78.9]` *(0.35% E_TERM, 51 dup)* | `112/140` **80.0%** `[72.6, 85.8]` *(**0.00%** E_TERM, 43 dup)* | `92/140` **65.7%** `[57.5, 73.1]` *(0.00% E_TERM, 47 dup)* | `96/140` **68.6%** `[60.5, 75.7]` *(0.08% E_TERM, **32** dup)* |
+| **Full Frozen OOD `180`** (`30×6`) | `18/180` **10.0%** `[6.4, 15.3]` *(4.85% E_TERM, 177 dup, 130 back)* | `21/180` **11.7%** `[7.8, 17.2]` *(0.09% E_TERM, 124 dup, 131 back)* | `20/180` **11.1%** `[7.3, 16.5]` *(0.35% E_TERM, 171 dup, 150 back)* | `23/180` **12.8%** `[8.7, 18.4]` *(0.09% E_TERM, **111** dup, 140 back)* |
+| **Deep ID `200` (`k_fail=4`, `50×4`)** | — | `183/200` **91.5%** `[86.8, 94.6]` *(0.27% E_TERM, 0.0% rep, 515.3 tok, 2.11 ep/s, 1.18 GB)* | — | `193/200` **96.5%** `[93.0, 98.3]` *(**0.00%** E_TERM, 1.0% rep, **443.6** tok, **2.59 ep/s**, **0.96 GB**)* |
+| **Deep ID `200` (`k_fail=6`, `50×4`)** | — | `153/200` **76.5%** `[70.2, 81.8]` *(1.01% E_TERM, **1.0%** rep, 674.6 tok, 0.97 ep/s, 1.63 GB)* | — | `150/200` **75.0%** `[68.6, 80.5]` *(**0.57%** E_TERM, 3.5% rep, **573.3** tok, **1.36 ep/s**, **1.18 GB**)* |
+
+### B. Exact Two-Sided Paired McNemar's Tests (Headline Comparisons)
+
+| Benchmark | Comparison (A vs. B) | Rate A vs. Rate B | Delta (A − B) | Discordant (`b` / `c`) | Exact `p`-value | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| **Frozen ID `500`** | `grpo_v3` vs. `sft_v2` (`WIT` RL) | 98.4% vs. 98.2% | +0.2% | `2 / 1` | `1.000` | Zero ID regression |
+| | `grpo_v3_no_wit` vs. `sft_v2_no_wit` (`no_wit` RL) | 96.6% vs. 96.6% | 0.0% | `1 / 1` | `1.000` | Zero ID regression |
+| | **`grpo_v3` (`WIT`) vs. `grpo_v3_no_wit`** | **98.4% vs. 96.6%** | **+1.8%** | **`10 / 1`** | **`0.0117`** | **Significant `WIT` win (`p < 0.05`)** |
+| | `sft_v2` (`WIT`) vs. `sft_v2_no_wit` | 98.2% vs. 96.6% | +1.6% | `9 / 1` | **`0.0215`** | **Significant `WIT` win (`p < 0.05`)** |
+| **Disjoint Rung-1 `140`** | **`grpo_v3` vs. `sft_v2` (`WIT` RL lift)** | **80.0% vs. 72.1%** | **+7.9%** | **`11 / 0`** | **`0.00098`** | **Highly significant RL lift (`p < 0.001`)** |
+| | `grpo_v3_no_wit` vs. `sft_v2_no_wit` (`no_wit` RL lift) | 68.6% vs. 65.7% | +2.9% | `4 / 0` | `0.125` | Positive (`4/0`), not significant |
+| | **`grpo_v3` (`WIT`) vs. `grpo_v3_no_wit`** | **80.0% vs. 68.6%** | **+11.4%** | **`16 / 0`** | **`3.05e-5`** | **Overwhelming `WIT` win (`p < 1e-4`)** |
+| | `sft_v2` (`WIT`) vs. `sft_v2_no_wit` | 72.1% vs. 65.7% | +6.4% | `11 / 2` | **`0.0225`** | **Significant `WIT` win (`p < 0.05`)** |
+| **Frozen OOD `180`** | `grpo_v3` vs. `sft_v2` (`WIT` RL lift) | 11.7% vs. 10.0% | +1.7% | `4 / 1` | `0.375` | Not significant (`E_TERM` `4.85% → 0.09%`) |
+| | `grpo_v3_no_wit` vs. `sft_v2_no_wit` (`no_wit` RL lift) | 12.8% vs. 11.1% | +1.7% | `3 / 0` | `0.250` | Not significant (`dup_ban` `-35%`) |
+| | `grpo_v3` (`WIT`) vs. `grpo_v3_no_wit` | 11.7% vs. 12.8% | -1.1% | `0 / 2` | `0.500` | **Statistical tie** |
+| **Deep ID `200` (`k=4`)** | `grpo_v3` (`WIT`) vs. `grpo_v3_no_wit` | 91.5% vs. **96.5%** | -5.0% | `7 / 17` | `0.0639` | Borderline overall; **`modular_cut` `p = 0.0039`** |
+| **Deep ID `200` (`k=6`)** | `grpo_v3` (`WIT`) vs. `grpo_v3_no_wit` | 76.5% vs. 75.0% | +1.5% | `21 / 18` | `0.749` | Overall tie (opposite family effects cancel) |
+
+### C. Full-Set Per-Family / Per-Template Breakdowns & Paired `p`-Values
+
+#### 1. Frozen ID `500` (`n = 125` per family)
+| Family (`n=125`) | `sft_v2` | `grpo_v3` (`WIT`) | `sft_v2_no_wit` | `grpo_v3_no_wit` | `WIT` vs. `no_wit` RL (`b/c`, `p`) |
+|---|---:|---:|---:|---:|---|
+| `cross_width` | 125/125 (100.0%) | 125/125 (100.0%) | 125/125 (100.0%) | 125/125 (100.0%) | `0/0`, `p=1.0` |
+| `modular_cut` | 121/125 (96.8%) | **121/125 (96.8%)** | 117/125 (93.6%) | 116/125 (92.8%) | `5/0`, `p=0.0625` |
+| `multi_arg_dag` | 125/125 (100.0%) | 125/125 (100.0%) | 124/125 (99.2%) | 124/125 (99.2%) | `1/0`, `p=1.0` |
+| `unary_bithack` | 120/125 (96.0%) | **121/125 (96.8%)** | 117/125 (93.6%) | 118/125 (94.4%) | `4/1`, `p=0.375` |
+
+#### 2. Disjoint Rung-1 `140` (`n = 20` per template) & Full Frozen OOD `180` (`n = 30` per template)
+| Template | `sft_v2` | `grpo_v3` (`WIT`) | `sft_v2_no_wit` | `grpo_v3_no_wit` | `WIT` RL (`b/c`, `p`) | `WIT` vs. `no_wit` RL (`b/c`, `p`) |
+|---|---:|---:|---:|---:|---|---|
+| `ood_bithack_mask_compose` (R1 `n=20`) | 11/20 (55.0%) | **14/20 (70.0%)** | 12/20 (60.0%) | 13/20 (65.0%) | `3/0`, `p=0.25` | `1/0`, `p=1.0` |
+| **`r1_bor_bor_mul_pow2` (R1 `n=20`)** | 10/20 (50.0%) | **18/20 (90.0%)** | 4/20 (20.0%) | 6/20 (30.0%) | **`8/0`, `p=0.0078`** | **`12/0`, `p=0.00049`** |
+| `r1_bxor_bxor_mul_pow2` (R1 `n=20`) | 20/20 (100.0%) | **20/20 (100.0%)** | 18/20 (90.0%) | 18/20 (90.0%) | `0/0`, `p=1.0` | `2/0`, `p=0.50` |
+| `r1_sub_add_mul_pow2` (R1 `n=20`) | 20/20 (100.0%) | **20/20 (100.0%)** | 18/20 (90.0%) | 19/20 (95.0%) | `0/0`, `p=1.0` | `1/0`, `p=1.0` |
+| `r1_add_add_const_fold`, `r1_relu_sub_c` (`n=20`) | 20/20 (100.0%) | 20/20 (100.0%) | 20/20 (100.0%) | 20/20 (100.0%) | `0/0`, `p=1.0` | `0/0`, `p=1.0` |
+| `r1_div_pow2_add_add_fold` (R1 `n=20`) | 0/20 (0.0%) | 0/20 (0.0%) | 0/20 (0.0%) | 0/20 (0.0%) | `0/0`, `p=1.0` | `0/0`, `p=1.0` |
+| `ood_bithack_mask_compose` (OOD `n=30`) | 16/30 (53.3%) | **20/30 (66.7%)** | 17/30 (56.7%) | **20/30 (66.7%)** | `4/0`, `p=0.125` | `0/0`, `p=1.0` (exact tie) |
+| `ood_shift_add_const_fold` (OOD `n=30`) | 0/30 (0.0%) | 0/30 (0.0%) | 1/30 (3.3%) | 1/30 (3.3%) | `0/0`, `p=1.0` | `0/1`, `p=1.0` |
+| `ood_triple_const_fold` (OOD `n=30`) | 2/30 (6.7%) | 1/30 (3.3%) | 2/30 (6.7%) | 2/30 (6.7%) | `0/1`, `p=1.0` | `0/1`, `p=1.0` |
+| Remaining 3 Frozen OOD templates (`n=30`) | 0/30 (0.0%) | 0/30 (0.0%) | 0/30 (0.0%) | 0/30 (0.0%) | `0/0`, `p=1.0` | `0/0`, `p=1.0` |
+
+#### 3. Expanded Deep ID Forced Recovery (`n = 200`, `50` per family × `4`, `post_back`)
+| Depth & Family (`n=50`) | `grpo_v3` (`WIT`) (95% CI) | `grpo_v3_no_wit` (95% CI) | Delta (`WIT − no_wit`) | Discordant (`b/c`) | Exact `p`-value |
+|---|---:|---:|---:|---:|---:|
+| **`k_fail = 4` — Overall (`n=200`)** | 183/200 (91.5%) `[86.8, 94.6]` | **193/200 (96.5%)** `[93.0, 98.3]` | -5.0% | `7 / 17` | `0.0639` |
+| — `cross_width` | 46/50 (92.0%) `[81.2, 96.8]` | **50/50 (100.0%)** `[92.9, 100.0]` | -8.0% | `0 / 4` | `0.125` |
+| — **`modular_cut`** | 41/50 (82.0%) `[69.2, 90.2]` | **50/50 (100.0%)** `[92.9, 100.0]` | **-18.0%** | **`0 / 9`** | **`0.00391`** |
+| — `multi_arg_dag` | 46/50 (92.0%) `[81.2, 96.8]` | 45/50 (90.0%) `[78.6, 95.7]` | +2.0% | `5 / 4` | `1.000` |
+| — `unary_bithack` | **50/50 (100.0%)** `[92.9, 100.0]` | 48/50 (96.0%) `[86.5, 98.9]` | +4.0% | `2 / 0` | `0.500` |
+| **`k_fail = 6` — Overall (`n=200`)** | 153/200 (76.5%) `[70.2, 81.8]` | 150/200 (75.0%) `[68.6, 80.5]` | +1.5% | `21 / 18` | `0.749` |
+| — `cross_width` | 44/50 (88.0%) `[76.2, 94.4]` | **46/50 (92.0%)** `[81.2, 96.8]` | -4.0% | `3 / 5` | `0.727` |
+| — `modular_cut` | 37/50 (74.0%) `[60.4, 84.1]` | 37/50 (74.0%) `[60.4, 84.1]` | 0.0% | `1 / 1` | `1.000` |
+| — **`multi_arg_dag`** | **31/50 (62.0%)** `[48.2, 74.1]` | 21/50 (42.0%) `[29.4, 55.8]` | **+20.0%** | **`15 / 5`** | **`0.0414`** |
+| — `unary_bithack` | 41/50 (82.0%) `[69.2, 90.2]` | **46/50 (92.0%)** `[81.2, 96.8]` | -10.0% | `2 / 7` | `0.180` |
+
+### D. What Changed vs. What Strengthened at Full `n`
+
+1. **`WIT`'s advantage on clean ID & Rung-1 OOD is statistically rock-solid:**
+   - What looked like a `98.0%` tie on `ID100` separated cleanly on **Frozen ID `500`**: `grpo_v3` (`WIT`) reached **`98.4%` (`492/500`)** vs. `grpo_v3_no_wit`'s `96.6%` (`483/500`, **`b=10, c=1, p = 0.0117`**), with zero RL regression in either arm (`p = 1.0`).
+   - On **Disjoint Rung-1 `140`**, `WIT` RL delivered a highly significant **`+7.9%` lift (`72.1% → 80.0%`, `b=11, c=0, p = 0.00098`)** — driven by `r1_bor_bor_mul_pow2` (`50% → 90%`, `b=8, c=0, p = 0.0078`) — and outperformed `grpo_v3_no_wit` by **`+11.4%` (`80.0%` vs. `68.6%`, `b=16, c=0, p = 3.05e-5`)**.
+2. **The small-`n` `OOD60` lead for `no_wit` was noise:** On **Full Frozen OOD `180`**, `grpo_v3` (`11.7%`) and `grpo_v3_no_wit` (`12.8%`) are a **statistical tie (`b=0, c=2, p = 0.50`)** — both hit the exact same `20/30` (`66.7%`) on `ood_bithack_mask_compose`, and `ood_shift_add_const_fold`'s earlier `9.1%` (`1/11`) shrank to a single problem (`1/30 = 3.3%`).
+3. **Both halves of the Deep-ID mechanistic split reached statistical significance (`n = 50/family`):**
+   - At **`k_fail = 4`**, `no_wit` significantly outperformed `WIT` on **`modular_cut` (`100.0%` vs. `82.0%`, `b=0, c=9, p = 0.00391`)**, driving a `+5.0%` overall advantage (`96.5%` vs. `91.5%`, `p = 0.0639`) with `0.00%` `E_TERM`, **`+23%` higher throughput** (`2.59` vs. `2.11 ep/s`), and **`-19%` VRAM**.
+   - At **`k_fail = 6`**, **`WIT` significantly outperformed `no_wit` on `multi_arg_dag` (`62.0%` vs. `42.0%`, `b=15, c=5, p = 0.0414`)**, cancelling `no_wit`'s `+10%` `unary_bithack` edge (`92%` vs. `82%`, `p = 0.180`) into an overall greedy tie (`76.5%` vs. `75.0%`, `p = 0.749`) — while `no_wit` still ran **`+40%` faster** (`1.36` vs. `0.97 ep/s`), saved **`-101` tokens**, cut `E_TERM` by **`-44%`**, and used **`-27%` less VRAM** (`1.18` vs. `1.63 GB`).
+4. **Bottom line:** Full-set paired statistics decisively confirm that **keeping `WIT` matters for accuracy** (`p = 0.0117` ID, `p = 3.05e-5` Rung-1 OOD, `p = 0.0414` deep `multi_arg_dag`), while **pruning stale historical `WIT`s matters for long-prefix / deep-search robustness and efficiency** (`p = 0.0039` `modular_cut` at `k_fail=4`, `+40%` speed & `-27%` VRAM at `k_fail=6`) — making **Recency-Bounded `WIT` (latest 1 `BAN` in Zone 2)** the clear winning synthesis.
