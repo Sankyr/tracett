@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (98 tests: 64 Track-A/Joint + 34 Track-B/Joint-GRPO, ~19s)
+# 4. Run the full Python test suite on CPU (100 tests: 65 Track-A/Joint + 35 Track-B/Joint/Search, ~21s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3 Track A & Milestone 5.3 Track B)
@@ -64,7 +64,7 @@ TraceTT/
 │   ├── MILESTONE5_HANDOFF.md           # Milestone 5 Track-B Lean 4 implementation plan
 │   ├── MILESTONE6_HANDOFF.md           # Milestone 6 Joint RLVR, test-time search, lemma invention, & scaling plan
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
-│   ├── experiments/                    # Experiment & ablation reports (01–12)
+│   ├── experiments/                    # Experiment & ablation reports (01–13)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── lean/                               # Pure Lean 4 core Track-B MetaM server (zero Mathlib)
 │   ├── lean-toolchain                  # Pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`)
@@ -108,6 +108,7 @@ TraceTT/
 │       ├── eval_phase54.py             # Experiment 10 Track-B GRPO head-to-head & Lean 4 transfer evaluator
 │       ├── joint_ab.py                 # Experiment 11 Joint Track A+B balanced shard builder & unified evaluator
 │       ├── eval_phase61.py             # Experiment 12 Joint Track A+B GRPO, zero-axiom, & k_fail=4 evaluator
+│       ├── search.py                   # Phase 6.2 GPU-batched test-time search (Best-of-N, BAN Escalation, Verifier BFS-Tree)
 │       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + Track A/B/Joint curricula & forced-fail seeding
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
 │       ├── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
@@ -116,7 +117,7 @@ TraceTT/
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B+Joint), ablations, & workbench (84 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B+Joint), Joint A+B, search, ablations, & workbench (86 tests)
 ```
 
 ---
@@ -482,7 +483,7 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 
 ---
 
-## Milestone 6 — Joint RLVR, Test-Time Search, Lemma Invention, & Scaling *(In Progress — Phase 6.1 Complete)*
+## Milestone 6 — Joint RLVR, Test-Time Search, Lemma Invention, & Scaling *(In Progress — Phases 6.1–6.2 Complete)*
 
 ### Phase 6.1 — Joint Track A + Track B Stage-2 Sign-Aware GRPO *(Complete)*
 
@@ -492,7 +493,14 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
   - **Surgically healed Track-A Rung-1 `140` to a new project-wide record:** **`70.0% → 80.7%` (`98/140 → 113/140`, `+10.7%`, `b=16, c=1, p = 0.000275`, `0.00%` `E_TERM`)** — healing `r1_bor_bor_mul_pow2` from `5/20 → 18/20` and beating every single-domain Track-A model (`sft_v2_plain` `78.6%`, `grpo_v3` `80.0%`).
   - **Strongest overall single 9.71M flagship checkpoint:** **9/9** Spec Worked Examples (`0.00%` `E_TERM`), **`97.4%`** Track-A ID `500` (`0.00%` `E_TERM`), **`17.8%`** Track-A OOD `180` (`p = 0.00635` vs. specialist), **`97.5%` (`195/200`)** Track-A Deep `k_fail = 4` under `wit_policy="latest_1"` (`modular_cut` `49/50 = 98%`!), **`95.4%`** Track-B ID `500`, **`0.00%` `E_TERM`** on Track-B OOD `180`, **`80.0%` (`24/30`)** on Real Lean 4 `Init` 30 with **`0` tracked axioms across all `20/26` solved pure-kernel proofs**, and zero RL regression on `reach_k4` (`61/100 → 61/100`, `p = 1.00`).
 
-**Next (Phase 6.2):** Test-Time Compute Scaling & Verifier-Guided Search (`Best-of-N` vs. cross-attempt `BAN` escalation vs. Best-First Tree Search on Track-A OOD `180`, Track-B OOD `180`, and Real Lean 4 `Init` 30).
+### Phase 6.2 — Test-Time Compute Scaling & Verifier-Guided Search *(Complete)*
+
+- **[`python/tracett_lm/search.py`](python/tracett_lm/search.py) & [Experiment 13 — Test-Time Compute Scaling](docs/experiments/13_test_time_compute_scaling.md):** Compares three GPU-batched search algorithms using flagship `grpo_joint_ab_plain_12l_256d.pt` (`wit_policy="latest_1"`) across **Track-A OOD `180`**, **Track-B OOD `180`**, and **Real Lean 4 `Init` `30`** at matched kernel-step budgets `B ∈ {16, 64, 256}` (plus `k ∈ {1, 4, 16, 64}`):
+  - **Real Lean 4 `Init` `30` (`0` tracked axioms on all pure proofs):** Arm A (`Best-of-N`) scales **`80.0% → 90.0%` (`24/30 → 27/30`, `k=1 → 16`, solving `8/8` `Nat`, `8/8` `List`, `4/4` `StateSpace.Inv`, and unlocking `Init.Core.And.comm`!)**, Arm B (`BAN` Escalation) reaches `26/30 (86.7%)`, and Arm C (`BFS-Tree`) hits `25/30 (83.3%)` in just **`9.6s`** (`8.6` avg steps — solving `List.cons_inj_head` in `14` steps vs. `139`).
+  - **Track-A Frozen OOD `180`:** **Arm B (`BAN` Escalation)** achieves the best accuracy at `B = 256` (**`36/180 = 20.0%`**, beating Arm A at `B = 256` `34/180`, Arm A at `k = 64` `35/180` in `37%` less time, and Arm C `33/180`).
+  - **Track-B Frozen OOD `180`:** **Arm C (`BFS-Tree`)** matches/beats all arms (**`79/180 = 43.9%`**) in **`42.6s` (`9.25` avg steps)** — **`70×` fewer kernel steps and `17.6×` faster** than Arm A `k = 64` (`750.7s`) by pruning zero-support dead-end trees immediately.
+
+**Next (Phase 6.3):** Autonomous mid-branch `LEARN L1`/`L2` helper-lemma invention in Zone 2 (`Nat.add_comm`, `List.reverse_reverse`, `ood_double_unfold_nat`) and expanded external benchmarks (`100+` Lean 4 theorems + `50+` LLVM/Souper BV targets).
 
 > **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) and [`docs/MILESTONE5_HANDOFF.md`](docs/MILESTONE5_HANDOFF.md).
 
