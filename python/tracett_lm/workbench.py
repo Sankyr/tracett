@@ -1223,13 +1223,20 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
     is_grpo = "grpo" in lower
     default_strip_wit = "no_wit" in lower or "nowit" in lower
     default_flat_cot = "flat_cot" in lower or "flatcot" in lower
+    inferred_backend = (
+        "joint_ab"
+        if ("joint_ab" in lower or "joint" in lower)
+        else "lean"
+        if ("track_b" in lower or "lean" in lower)
+        else "track_a"
+    )
 
     meta: dict[str, Any] = {
         "name": ckpt_path.name,
         "path": str(ckpt_path),
         "size_mb": round(ckpt_path.stat().st_size / (1024 * 1024), 1),
         "stage": "GRPO" if is_grpo else "SFT",
-        "backend": "lean" if "track_b" in lower or "lean" in lower else "track_a",
+        "backend": inferred_backend,
         "use_mudd": True,
         "use_xsa": True,
         "default_strip_wit": default_strip_wit,
@@ -1245,6 +1252,8 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
             meta["use_mudd"] = bool(mcfg["use_mudd"])
         if "use_xsa" in mcfg:
             meta["use_xsa"] = bool(mcfg["use_xsa"])
+        if raw.get("backend") in ("track_a", "lean", "joint_ab"):
+            meta["backend"] = str(raw["backend"])
         if "strip_wit" in raw:
             meta["default_strip_wit"] = bool(raw["strip_wit"])
         if "flat_cot" in raw:
@@ -1259,6 +1268,10 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
         pass
 
     tags: list[str] = [meta["stage"]]
+    if meta["backend"] == "joint_ab":
+        tags.append("Joint A+B")
+    elif meta["backend"] == "lean":
+        tags.append("Track-B")
     if meta["default_flat_cot"]:
         tags.append("flat_cot")
     elif meta["default_strip_wit"]:
@@ -1440,6 +1453,35 @@ class ModelManager:
 # Live Workbench Session State & Problem Catalog
 # ============================================================================
 
+WORKBENCH_DATASET_SPECS: dict[str, dict[str, str | None]] = {
+    "sft_v1": {
+        "label": "Track A: Frozen ID Eval (sft_v1)",
+        "backend": "track_a",
+        "rel_path": "data/sft_v1/eval_problems.jsonl",
+    },
+    "sft_v2_ood": {
+        "label": "Track A: Frozen OOD Eval (sft_v2)",
+        "backend": "track_a",
+        "rel_path": "data/sft_v2/ood_eval_problems.jsonl",
+    },
+    "track_b_id": {
+        "label": "Track B (Lean 4): Frozen ID Eval (500)",
+        "backend": "lean",
+        "rel_path": "data/track_b_v1/eval_problems.jsonl",
+    },
+    "track_b_ood": {
+        "label": "Track B (Lean 4): Frozen OOD Eval (180)",
+        "backend": "lean",
+        "rel_path": "data/track_b_v1/ood_eval_problems.jsonl",
+    },
+    "lean_init_30": {
+        "label": "Track B (Lean 4): Init.Core / Init.Data (30)",
+        "backend": "lean",
+        "rel_path": None,
+    },
+}
+
+
 @dataclass
 class WorkbenchState:
     """Holds the active `tracett_core.Session`, problem metadata, history, and model manager."""
@@ -1462,24 +1504,35 @@ class WorkbenchState:
         self.model_manager = ModelManager(checkpoints_dir=ckpt_dir)
         self.load_problem(SPEC_WORKED_EXAMPLES[0])
 
-    def _load_jsonl_dataset(self, key: str, rel_path: str) -> list[dict[str, Any]]:
+    def _load_dataset_source(self, key: str) -> list[dict[str, Any]]:
         if key not in self._datasets_cache:
-            path = self.root_dir / rel_path
+            spec = WORKBENCH_DATASET_SPECS.get(key)
             rows: list[dict[str, Any]] = []
-            if path.exists():
-                with path.open("r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            rows.append(json.loads(line))
+            if key == "lean_init_30":
+                from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+
+                rows = [dict(r) for r in LEAN_INIT_TRANSFER_BENCHMARK]
+            elif spec is not None and spec["rel_path"]:
+                path = self.root_dir / spec["rel_path"]
+                if path.exists():
+                    with path.open("r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line:
+                                rows.append(json.loads(line))
             self._datasets_cache[key] = rows
         return self._datasets_cache[key]
 
     def get_catalog(self) -> dict[str, Any]:
-        id_rows = self._load_jsonl_dataset("sft_v1", "data/sft_v1/eval_problems.jsonl")
-        ood_rows = self._load_jsonl_dataset("sft_v2_ood", "data/sft_v2/ood_eval_problems.jsonl")
-        id_fams = sorted({r["family"] for r in id_rows})
-        ood_fams = sorted({r["family"] for r in ood_rows})
+        datasets_payload: dict[str, Any] = {}
+        for key, spec in WORKBENCH_DATASET_SPECS.items():
+            rows = self._load_dataset_source(key)
+            datasets_payload[key] = {
+                "label": spec["label"],
+                "backend": spec["backend"],
+                "count": len(rows),
+                "families": sorted({r["family"] for r in rows}),
+            }
         assert self.model_manager is not None
         return {
             "worked_examples": [
@@ -1497,20 +1550,7 @@ class WorkbenchState:
                 {"id": "track_a", "label": "Track A (Rust Kernel)"},
                 {"id": "lean", "label": "Track B (Lean 4 MetaM)"},
             ],
-            "datasets": {
-                "sft_v1": {
-                    "label": "Frozen ID Eval (sft_v1)",
-                    "backend": "track_a",
-                    "count": len(id_rows),
-                    "families": id_fams,
-                },
-                "sft_v2_ood": {
-                    "label": "Frozen OOD Eval (sft_v2)",
-                    "backend": "track_a",
-                    "count": len(ood_rows),
-                    "families": ood_fams,
-                },
-            },
+            "datasets": datasets_payload,
             "checkpoints": self.model_manager.list_checkpoints(),
             "cuda_available": bool(torch.cuda.is_available()),
             "cuda_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
@@ -1526,8 +1566,7 @@ class WorkbenchState:
         query: str | None = None,
         limit: int = 80,
     ) -> list[dict[str, Any]]:
-        rel = "data/sft_v1/eval_problems.jsonl" if source == "sft_v1" else "data/sft_v2/ood_eval_problems.jsonl"
-        rows = self._load_jsonl_dataset(source, rel)
+        rows = self._load_dataset_source(source)
         out: list[dict[str, Any]] = []
         q = (query or "").strip().lower()
         for idx, r in enumerate(rows):
@@ -1535,13 +1574,14 @@ class WorkbenchState:
                 continue
             if q and q not in r.get("id", "").lower() and q not in " ".join(r.get("setup_cmds", [])).lower():
                 continue
-            l0 = r["setup_cmds"][0] if r.get("setup_cmds") else ""
+            setup = r.get("setup_cmds", [])
+            preview_cmd = next((c for c in setup if c.startswith("GOAL ")), setup[0] if setup else "")
             out.append(
                 {
                     "index": idx,
                     "id": r["id"],
                     "family": r["family"],
-                    "preview": pretty_print_cmd(l0),
+                    "preview": pretty_print_cmd(preview_cmd),
                 }
             )
             if len(out) >= limit:
@@ -1581,8 +1621,10 @@ class WorkbenchState:
                 backend=eff_backend,
             )
 
-        rel = "data/sft_v1/eval_problems.jsonl" if source == "sft_v1" else "data/sft_v2/ood_eval_problems.jsonl"
-        rows = self._load_jsonl_dataset(source, rel)
+        spec = WORKBENCH_DATASET_SPECS.get(source)
+        if spec is None:
+            raise ValueError(f"Unknown problem source: {source!r}")
+        rows = self._load_dataset_source(source)
         pool = [r for r in rows if not family or r.get("family") == family]
         if not pool:
             raise ValueError(f"No problems found in {source} for family={family!r}")
@@ -1591,17 +1633,18 @@ class WorkbenchState:
         else:
             row = next((r for r in pool if r["id"] == problem_id), pool[0])
         walkthrough = [{"cmd": c, "hint": f"Gold step {i + 1}"} for i, c in enumerate(row.get("gold_cmds", []))]
+        default_backend = str(row.get("backend") or spec["backend"] or "track_a")
         return self.load_problem(
             {
                 "id": row["id"],
                 "title": f"{row['id']} ({row['family']})",
                 "family": row["family"],
-                "backend": "track_a",
-                "description": f"Held-out problem from {source} / {row['family']}.",
+                "backend": default_backend,
+                "description": f"Held-out problem from {spec['label']} / {row['family']}.",
                 "setup_cmds": list(row["setup_cmds"]),
                 "walkthrough": walkthrough,
             },
-            backend=backend or "track_a",
+            backend=backend or default_backend,
         )
 
     def load_problem(self, prob: dict[str, Any], *, backend: str | None = None) -> dict[str, Any]:

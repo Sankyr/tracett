@@ -347,9 +347,12 @@ _HTML = r"""<!DOCTYPE html>
           <div class="row">
             <label class="text-xs muted fw-600">Problem:</label>
             <select id="sel-source" style="min-width:165px;">
-              <option value="spec">Spec Worked Examples</option>
-              <option value="sft_v1">Frozen ID Eval (sft_v1)</option>
-              <option value="sft_v2_ood">Frozen OOD Eval (sft_v2)</option>
+              <option value="spec">Spec Worked Examples (9)</option>
+              <option value="sft_v1">Track A: Frozen ID Eval (sft_v1)</option>
+              <option value="sft_v2_ood">Track A: Frozen OOD Eval (sft_v2)</option>
+              <option value="track_b_id">Track B (Lean 4): Frozen ID Eval (500)</option>
+              <option value="track_b_ood">Track B (Lean 4): Frozen OOD Eval (180)</option>
+              <option value="lean_init_30">Track B (Lean 4): Init.Core / Init.Data (30)</option>
             </select>
             <select id="sel-family" style="display:none; min-width:160px;"></select>
             <select id="sel-problem" style="min-width:250px; max-width:360px;"></select>
@@ -988,8 +991,19 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
       if (!warnEl || !CATALOG || !STATE) return;
       const ckptName = $("sel-ckpt").value;
       const meta = (CATALOG.checkpoints || []).find(c => c.name === ckptName);
-      const mismatch = Boolean(meta && STATE.backend === "lean" && (meta.backend || "track_a") !== "lean");
-      warnEl.style.display = mismatch ? "block" : "none";
+      const ckptBackend = meta ? (meta.backend || "track_a") : "track_a";
+      if (!meta || ckptBackend === "joint_ab" || ckptBackend === STATE.backend) {
+        warnEl.style.display = "none";
+        return;
+      }
+      if (STATE.backend === "lean" && ckptBackend === "track_a") {
+        warnEl.innerHTML =
+          "⚠ Active session uses <strong>Track B (Lean 4 MetaM)</strong>, but the selected checkpoint was trained on <strong>Track A (Rust BV synthesis)</strong>. Logit masking still enforces Track-B grammar, though predictions will reflect Track-A priors.";
+      } else {
+        warnEl.innerHTML =
+          "⚠ Active session uses <strong>Track A (Rust BV synthesis)</strong>, but the selected checkpoint was trained on <strong>Track B (Lean 4 MetaM)</strong>. Logit masking still enforces Track-A grammar, though predictions will reflect Track-B priors.";
+      }
+      warnEl.style.display = "block";
     }
 
     // =========================================================================

@@ -366,3 +366,74 @@ def test_track_b_lean_workbench_example_6_6_and_all_presets(tmp_path: Path) -> N
         server.shutdown()
         server.server_close()
         th.join(timeout=2)
+
+
+def test_workbench_lean_eval_datasets_and_joint_checkpoint_metadata(tmp_path: Path) -> None:
+    # Seed tiny Track-B ID and OOD JSONL eval files under tmp_path/data/track_b_v1/
+    tb_dir = tmp_path / "data" / "track_b_v1"
+    tb_dir.mkdir(parents=True)
+    id_row = {
+        "id": "tb_eval_0000",
+        "family": "nat_induction",
+        "backend": "lean",
+        "setup_cmds": ["GOAL ?0 : (pi Nat (Eq _ (add N0 ^0) ^0))"],
+        "gold_cmds": ["INTRO", "TRY ?1 := refl", "QED"],
+    }
+    ood_row = {
+        "id": "tb_ood_0000",
+        "family": "ood_nat_nested_add_zero",
+        "backend": "lean",
+        "setup_cmds": ["GOAL ?0 : (pi Nat (Eq _ (add N0 (add N0 ^0)) ^0))"],
+        "gold_cmds": ["INTRO", "TRY ?1 := refl", "QED"],
+    }
+    (tb_dir / "eval_problems.jsonl").write_text(json.dumps(id_row) + "\n", encoding="utf-8")
+    (tb_dir / "ood_eval_problems.jsonl").write_text(json.dumps(ood_row) + "\n", encoding="utf-8")
+
+    # Seed Track-B & Joint A+B checkpoints to verify metadata & tag inference
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir()
+    for fname, extra in (
+        ("grpo_track_b_plain_12l_256d.pt", {"backend": "lean", "grpo_step": 50}),
+        ("sft_joint_ab_plain_12l_256d.pt", {"val_loss": 0.017}),
+    ):
+        cfg = ModelConfig.preset("tiny_test")
+        cfg.use_mudd = False
+        cfg.use_xsa = False
+        m = TraceTTLM(cfg)
+        torch.save({"model_config": dataclasses.asdict(cfg), "model_state_dict": m.state_dict(), **extra}, ckpt_dir / fname)
+
+    st = WorkbenchState(root_dir=tmp_path, checkpoints_dir=ckpt_dir)
+    cat = st.get_catalog()
+    assert set(cat["datasets"].keys()) >= {"sft_v1", "sft_v2_ood", "track_b_id", "track_b_ood", "lean_init_30"}
+    assert cat["datasets"]["track_b_id"]["backend"] == "lean"
+    assert cat["datasets"]["track_b_id"]["count"] == 1
+    assert cat["datasets"]["track_b_ood"]["backend"] == "lean"
+    assert cat["datasets"]["track_b_ood"]["count"] == 1
+    assert cat["datasets"]["lean_init_30"]["backend"] == "lean"
+    assert cat["datasets"]["lean_init_30"]["count"] == 30
+
+    ckpts = {c["name"]: c for c in cat["checkpoints"]}
+    assert ckpts["grpo_track_b_plain_12l_256d.pt"]["backend"] == "lean"
+    assert "Track-B" in ckpts["grpo_track_b_plain_12l_256d.pt"]["tags"]
+    assert ckpts["sft_joint_ab_plain_12l_256d.pt"]["backend"] == "joint_ab"
+    assert "Joint A+B" in ckpts["sft_joint_ab_plain_12l_256d.pt"]["tags"]
+
+    # List & load from track_b_id, track_b_ood, and lean_init_30 (auto-switching to backend="lean")
+    items_init = st.list_dataset_problems("lean_init_30", family="Init.Data.Nat")
+    assert len(items_init) == 8
+    s_init = st.load_problem_by_ref(source="lean_init_30", problem_id="Init.Data.Nat.zero_add")
+    assert s_init["backend"] == "lean"
+    assert s_init["next_hint"]["cmd"] == "INTRO"
+    st.execute_command("INTRO")
+    st.execute_command("TRY ?1 := refl")
+    s_done = st.execute_command("QED")
+    assert s_done["succeeded"] is True
+
+    s_id = st.load_problem_by_ref(source="track_b_id", random_pick=True)
+    assert s_id["backend"] == "lean"
+    assert s_id["problem"]["id"] == "tb_eval_0000"
+
+    s_ood = st.load_problem_by_ref(source="track_b_ood", problem_id="tb_ood_0000")
+    assert s_ood["backend"] == "lean"
+    assert s_ood["problem"]["id"] == "tb_ood_0000"
+
