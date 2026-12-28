@@ -176,11 +176,25 @@ _OP_SWAPS: tuple[tuple[str, str], ...] = (
     ("c_op mul", "c_op add"),
     ("c_op mul", "c_op sub"),
     ("c_op mul", "c_op bxor"),
+    ("c_op mul", "c_op band"),
+    ("c_op mul", "c_op bor"),
     ("c_op add", "c_op bxor"),
+    ("c_op add", "c_op band"),
+    ("c_op add", "c_op bor"),
     ("c_op sub", "c_op bxor"),
+    ("c_op sub", "c_op band"),
+    ("c_op sub", "c_op bor"),
     ("c_op bor", "c_op bxor"),
+    ("c_op bor", "c_op add"),
+    ("c_op bor", "c_op sub"),
     ("c_op band", "c_op bxor"),
+    ("c_op band", "c_op add"),
+    ("c_op band", "c_op sub"),
+    ("c_op bxor", "c_op band"),
+    ("c_op bxor", "c_op add"),
+    ("c_op bxor", "c_op sub"),
     ("c_op shl", "c_op lshr"),
+    ("c_op shl", "c_op ashr"),
     ("c_op lshr", "c_op shl"),
     ("c_op ashr", "c_op shl"),
     ("c_op fst", "c_op snd"),
@@ -241,7 +255,10 @@ def _generate_candidate_wrong_steps(gold_step_cmd: str) -> list[str]:
             (val ^ 1) & mask,
             (val ^ 2) & mask,
             (val ^ 4) & mask,
+            (val ^ 8) & mask,
+            (val ^ 16) & mask,
             (val + 3) & mask,
+            (val - 3) & mask,
         ):
             if nv != val:
                 rep = f"(bv {bvt} {_fmt_nat_tok(nv)})"
@@ -252,31 +269,42 @@ def _generate_candidate_wrong_steps(gold_step_cmd: str) -> list[str]:
 
 
 def build_forced_recovery_problems(
-    eval_jsonl_path: str | Path,
+    eval_jsonl_path: str | Path | None = None,
     *,
+    problems_override: list[dict[str, Any]] | None = None,
     n_problems: int = 100,
     n_failures: int = 1,
     family_targets: dict[str, int] | None = None,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Build stratified forced-recovery benchmark items from held-out `eval_problems.jsonl`.
+    """Build stratified forced-recovery benchmark items from `eval_problems.jsonl` or `problems_override`.
 
     Supports `n_failures >= 1` consecutive distinct kernel-verified wrong attempts
     (`STEP -> TRY -> FAIL -> BACK`) per problem, alternating `O_FUZZ` (`E_TEST`) and
     `O_SMT` (`E_CONF`) with verified `WIT [...]`.
     """
     assert n_failures >= 1
-    if family_targets is None:
-        family_targets = {
-            "unary_bithack": 40,
-            "multi_arg_dag": 25,
-            "cross_width": 25,
-            "modular_cut": 10,
-        }
-    all_rows = load_eval_problems(eval_jsonl_path)
+    if problems_override is not None:
+        all_rows = list(problems_override)
+    elif eval_jsonl_path is not None:
+        all_rows = load_eval_problems(eval_jsonl_path)
+    else:
+        raise ValueError("Must provide either eval_jsonl_path or problems_override")
+
     by_fam: dict[str, list[dict[str, Any]]] = {}
     for row in all_rows:
         by_fam.setdefault(row["family"], []).append(row)
+
+    if family_targets is None:
+        if problems_override is not None:
+            family_targets = {fam: len(rows) for fam, rows in by_fam.items()}
+        else:
+            family_targets = {
+                "unary_bithack": 40,
+                "multi_arg_dag": 25,
+                "cross_width": 25,
+                "modular_cut": 10,
+            }
 
     rng = random.Random(seed)
     items: list[dict[str, Any]] = []

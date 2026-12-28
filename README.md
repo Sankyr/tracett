@@ -22,7 +22,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (56 tests, ~15s)
+# 4. Run the full Python test suite on CPU (58 tests, ~17s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
@@ -51,7 +51,7 @@ TraceTT/
 ├── docs/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
-│   ├── experiments/                    # Experiment & ablation reports (01–06)
+│   ├── experiments/                    # Experiment & ablation reports (01–07)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── crates/
 │   ├── tracett-core/                   # Pure-Rust v1.0-alpha Track-A kernel
@@ -85,7 +85,7 @@ TraceTT/
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Examples 6.1, 6.4, 6.5, 6.8)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, & ablations (45 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, & ablations (53 tests)
 ```
 
 ---
@@ -383,7 +383,7 @@ Running the 120K+ fuzzer immediately paid for itself by catching three subtle bu
 2. **[`python/tracett_lm/ablations.py`](python/tracett_lm/ablations.py) — Unified 4-Ablation Evaluation Harness**
    - Implements `evaluate_policy_batched`, `run_ablation_3zone_vs_flat` (Ablation a), `run_ablation_wit` (`strip_wit_from_tokens`, Ablation b), `run_ablation_arch` (`12l_256d` vs. `8l_320d`, Ablation c), and `run_ablation_grpo_sign_vs_naive` (Ablation d).
 
-3. **[`tests/lm/test_grpo_and_ablations.py`](tests/lm/test_grpo_and_ablations.py) — Milestone 4 & 4.5 CPU Unit Tests (`12` tests; `56/56` repo total)**
+3. **[`tests/lm/test_grpo_and_ablations.py`](tests/lm/test_grpo_and_ablations.py) — Milestone 4 & 4.5 CPU Unit Tests (`14` tests; `58/58` repo total)**
    - Verifies the full 6-role × 3-sign credit-assignment truth table, `WIT` stripping, `_EpisodeTracker` `RECOVERY_BACK` vs. `UNFORCED_BACK` relabeling on live `tracett_core.Session` traces, reward monotonicity, **exact on-policy log-prob parity (`max_diff < 1e-4`)** across standard, mixed-temperature (`--rollout-temps`), and post-`BAN` boosted (`--post-ban-temp`) turns, `GradualOODCurriculum` 3-rung stage transitions, AZR exclusion/frontier replay, and end-to-end CPU smoke runs of `train_grpo` and `ablations.py`.
 
 ### Experiment Reports (RTX 2070 SUPER)
@@ -396,6 +396,7 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 - **[Experiment 04 — Milestone 4.5: Gradual Compositional OOD RLVR & Post-`BAN` Recovery (`grpo_v3`)](docs/experiments/04_ood_rlvr_curriculum.md):** Starting from `sft_v2` (`G=16`, 3-rung `GradualOODCurriculum`, `--rollout-temps 0.9,1.25`, `--post-ban-temp 1.3`, 2,400 live episodes), boosts disjoint Rung-1 OOD compositions **`71.4% -> 79.5%` `pass@1`** (`75.0% -> 82.1%` `pass@4`; `r1_bor_bor_mul_pow2`: `56.2% -> 100.0%`), lifts frozen OOD 60 greedy `pass@1` **`8.3% -> 10.0%`** (`ood_bithack_mask_compose`: `50% -> 60%`) while eliminating OOD greedy `E_TERM` (`4.65% -> 0.00%`), cuts OOD `dup_ban` by **47%** (`333 -> 175`), unlocks `25` live post-`BACK` recoveries during RL (up to `10/10` in a single batch), and holds **`98.0%` greedy `pass@1` (`0.00%` `E_TERM`)** on frozen `sft_v1`.
 - **[Experiment 05 — Forced-Recovery Ablation (3-Zone + `WIT` vs. 3-Zone no-`WIT` vs. Flat CoT)](docs/experiments/05_forced_recovery_3zone_wit.md):** Eval-time perturbation study across 100 stratified held-out forced-recovery problems (`51` `E_TEST` + `49` `E_CONF`, both `post_back` and `pre_back` entries, 24 arms / 6,000 episodes): both `sft_v2` and `grpo_v3` emit `BACK` **`100.0%`** autonomously with **`0.0%`** banned-attempt repetition and recover to **`98.0%` greedy `pass@1`** (`grpo_v3` **`98.5%` `pass@1` / `100.0%` `pass@4`**, `0.00%` `E_TERM`).
 - **[Experiment 06 — Matched-Training 3-Zone vs. Flat CoT Multi-Failure Depth Ablation (`k_fail ∈ {0..4}`)](docs/experiments/06_matched_3zone_vs_flat_cot.md):** Trains matched fresh `12l_256d` checkpoints natively on `three_zone` (`val_loss=0.0194`), `three_zone_no_wit` (`0.0197`), and `flat_cot` (`0.0196`) over the exact same `20K` train / `1K` val problems and `1,891,743` target tokens. While matched `flat_cot` ties 3-Zone at in-distribution depths (`k_fail = 1, 2`: `99.0%`), by OOD depth **`k_fail = 4`** Flat CoT's `3.0×–4.2×` faster context growth (`1,088` vs. `441–523` tokens) drops greedy `pass@1` to **`83.0%`** (`-12.0%` vs. `three_zone_no_wit` **`95.0%`**, `-8.0%` vs. `three_zone_wit` **`91.0%`**), spikes `E_TERM` (`3.03%` vs. `0.00%–0.69%`), uses **2.57× more VRAM** (`4.80 GB` vs. `1.87 GB` at `k=4`), and runs **3.25× slower** (`276.5s` vs. `85.1s`).
+- **[Experiment 07 — Matched Stage-2 Sign-Aware GRPO without `WIT` (`grpo_v3_no_wit` vs. `grpo_v3_ood_curriculum`)](docs/experiments/07_grpo_no_wit_ablation.md):** Trains a matched `50`-step (`2,400`-episode) `--strip-wit` GRPO run from `sft_v2_no_wit_12l_256d.pt` and evaluates all 4 checkpoints natively across unsaturated OOD and deep-failure (`k_fail ∈ {3..6}`) regimes, revealing a sharp mechanistic split that directly motivates recency-bounded `WIT` in [`docs/BACKLOG.md`](docs/BACKLOG.md): `no_wit` slashes RL `E_TERM` by **`-95.5%`** (`269 → 12`), unlocks **`+72%` more live RL recoveries** (`43` vs. `25`), hits the highest Frozen OOD 60 score (**`11.7%`** greedy & `pass@4`, `-62%` `dup_ban`), and wins deep scaling at **`k_fail = 6`** (**`85.0%` vs. `81.0%` `pass@4`**, **`0.00%` vs. `1.22%` greedy `E_TERM`**, **`97.5%` vs. `85.0%`** on `unary_bithack`, `-102` tok, `-16%` VRAM); meanwhile `WIT` wins Rung-1 RL lift (**`82.1%` vs. `67.9%`** greedy, driven by `r1_bor_bor_mul_pow2` `25% → 100%`), `k_fail = 3` (`100.0%` vs. `98.0%`), and multi-input **`multi_arg_dag` at `k_fail = 5–6` (`+24%` / `+8%` `pass@4`)**. Both hold **`98.0%` greedy `pass@1` (`0.00%` `E_TERM`)** on frozen `sft_v1`.
 
 ---
 

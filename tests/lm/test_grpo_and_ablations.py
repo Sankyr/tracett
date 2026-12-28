@@ -32,6 +32,7 @@ from tracett_lm.grpo import (
     RUNG2_TEMPLATES,
     RUNG3_TEMPLATES,
     TurnRecord,
+    WIT_ID,
     _EpisodeTracker,
     _propose_hard_hex_problem,
     collect_batched_rollouts,
@@ -544,6 +545,111 @@ def test_forced_recovery_ablation_cpu(tmp_path: Path) -> None:
         )
         peaks.append(rep["avg_peak_prompt_tokens"])
     assert peaks[0] < peaks[1] < peaks[2] < peaks[3]
+
+
+def test_strip_wit_mixed_temp_post_ban_on_policy_parity() -> None:
+    """Verify exact on-policy logprob parity (max_diff < 1e-4) with strip_wit=True + mixed-T + post-BAN boost."""
+    model = _make_tiny_model(seed=73)
+    # Pre-seed a real kernel-verified FAIL + WIT + BACK -> BAN (with WIT) tombstone in Zone 2!
+    prob_with_ban_wit = {
+        "id": "ban_wit_strip_parity",
+        "family": "unary_bithack",
+        "setup_cmds": [
+            "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N3)))",
+            "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))",
+        ],
+        "forced_prefix_cmds": [
+            "STEP @0 : (Code BV8 BV8) := (c_op add (c_var N0) (c_const (bv BV8 N2)))",
+            "TRY ?0 := (pair @0 (pair ?1 ?2))",
+            "CALL ?1 := O_SMT",
+            "BACK @0",
+        ],
+    }
+    prob_clean = _sample_simple_problems(1)[0]
+
+    groups = collect_batched_rollouts(
+        model,
+        [prob_clean, prob_with_ban_wit],
+        group_size=4,
+        device="cpu",
+        max_turns=2,
+        max_cmd_tokens=18,
+        rollout_temperatures=[0.9, 1.25],
+        post_ban_temperature=1.3,
+        top_p=0.98,
+        use_mask=True,
+        strip_wit=True,
+        seed=88,
+    )
+    assert len(groups) == 2
+
+    # Clean problem: mixed temperature ladder [0.9, 0.9, 1.25, 1.25], no WIT
+    clean_temps_turn0 = [ep.turns[0].temperature for ep in groups[0]]
+    assert clean_temps_turn0 == [0.9, 0.9, 1.25, 1.25]
+
+    # Pre-BAN problem with strip_wit=True: BAN_ID is preserved (triggers T=1.3), WIT_ID is stripped!
+    for ep in groups[1]:
+        assert BAN_ID in ep.turns[0].prompt_tokens
+        assert WIT_ID not in ep.turns[0].prompt_tokens
+        assert ep.turns[0].temperature == pytest.approx(1.3)
+
+    # Exact on-policy parity across ALL turns when strip_wit=True
+    checked = 0
+    model.eval()
+    with torch.inference_mode():
+        for g in groups:
+            for ep in g:
+                for turn in ep.turns:
+                    assert WIT_ID not in turn.prompt_tokens
+                    if not turn.cmd_tokens:
+                        continue
+                    new_lp = compute_turn_policy_logprobs(
+                        model,
+                        turn,
+                        device=torch.device("cpu"),
+                        temperature=None,
+                        amp_dtype=torch.float32,
+                        use_amp=False,
+                    )
+                    assert isinstance(new_lp, torch.Tensor)
+                    old_lp = torch.tensor(turn.old_logprobs, dtype=torch.float32)
+                    max_diff = float((new_lp - old_lp).abs().max().item())
+                    assert max_diff < 1e-4, f"strip_wit mixed-T / post-BAN parity mismatch: {max_diff}"
+                    checked += len(turn.cmd_tokens)
+    assert checked > 0
+
+
+def test_rung1_gold_cmds_and_forced_recovery_depth6() -> None:
+    """Verify Rung-1 gold_cmds solve cleanly in tracett_core and support forced recovery (k_fail=2 & 6)."""
+    rng = random.Random(314)
+    r1_probs = [sample_rung1_problem(rng, i, tmpl) for i, tmpl in enumerate(RUNG1_TEMPLATES)]
+    for p in r1_probs:
+        sess = tracett_core.Session(max_turns=32)
+        for cmd in p["setup_cmds"] + p["gold_cmds"]:
+            rep = sess.step_str(cmd)
+            assert not rep.startswith("FAIL"), f"{p['id']} failed on {cmd!r}: {rep!r}"
+        assert sess.succeeded, f"{p['id']} gold_cmds did not reach QED"
+
+    # Forced recovery on in-memory Rung-1 problems (n_failures=2)
+    r1_items = build_forced_recovery_problems(
+        problems_override=r1_probs,
+        n_problems=len(r1_probs),
+        n_failures=2,
+        seed=42,
+    )
+    assert len(r1_items) == len(r1_probs)
+    assert all(len(it["wrong_step_cmds"]) == 2 and len(set(it["wrong_step_cmds"])) == 2 for it in r1_items)
+
+    # Depth-6 forced recovery on a sample problem
+    d6_items = build_forced_recovery_problems(
+        problems_override=r1_probs[:2],
+        n_problems=2,
+        n_failures=6,
+        seed=42,
+    )
+    assert len(d6_items) == 2
+    assert all(len(it["wrong_step_cmds"]) == 6 and len(set(it["wrong_step_cmds"])) == 6 for it in d6_items)
+
 
 
 

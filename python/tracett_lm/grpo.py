@@ -1120,11 +1120,19 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
         kind = rng.choice(RUNG1_TEMPLATES)
     if kind == "ood_bithack_mask_compose":
         spec = sample_ood_problem(rng, "ood_bithack_mask_compose")
+        gold_cmds = [
+            f"STEP @0 : (Code {spec.in_type} {spec.out_type}) := {spec.gold_code}",
+            "TRY ?0 := (pair @0 (pair ?1 ?2))",
+            "CALL ?1 := O_SMT",
+            "TRY ?2 := decide",
+            "QED",
+        ]
         return {
             "id": f"r1_bithack_mask_{idx:05d}",
             "family": "ood_bithack_mask_compose",
             "rung": 1,
             "setup_cmds": list(spec.setup_cmds),
+            "gold_cmds": gold_cmds,
         }
 
     w = rng.choice(BV_WIDTHS)
@@ -1137,6 +1145,11 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
         while ((c1 - c2) & mask) == 0:
             c2 = _rand_nonzero_bv(rng, w)
         spec_expr = f"(sub (add (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        folded = (c1 - c2) & mask
+        gold_code = (
+            f"(c_op add (c_op shl (c_var N0) (c_const {fmt_bv(w, k)})) "
+            f"(c_const {fmt_bv(w, folded)}))"
+        )
         bound = 3
     elif kind == "r1_bor_bor_mul_pow2":
         k = rng.randint(1, w - 1)
@@ -1144,6 +1157,11 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
         while (c1 | c2) == mask or (c1 | c2) == (c1 & c2):
             c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
         spec_expr = f"(bor (bor (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        folded = c1 | c2
+        gold_code = (
+            f"(c_op bor (c_op shl (c_var N0) (c_const {fmt_bv(w, k)})) "
+            f"(c_const {fmt_bv(w, folded)}))"
+        )
         bound = 3
     elif kind == "r1_bxor_bxor_mul_pow2":
         k = rng.randint(1, w - 1)
@@ -1151,12 +1169,19 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
         while (c1 ^ c2) == 0:
             c2 = _rand_nonzero_bv(rng, w)
         spec_expr = f"(bxor (bxor (mul ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        folded = c1 ^ c2
+        gold_code = (
+            f"(c_op bxor (c_op shl (c_var N0) (c_const {fmt_bv(w, k)})) "
+            f"(c_const {fmt_bv(w, folded)}))"
+        )
         bound = 3
     elif kind == "r1_add_add_const_fold":
         c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
         while ((c1 + c2) & mask) == 0:
             c2 = _rand_nonzero_bv(rng, w)
         spec_expr = f"(add (add ^0 {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        folded = (c1 + c2) & mask
+        gold_code = f"(c_op add (c_var N0) (c_const {fmt_bv(w, folded)}))"
         bound = 2
     elif kind == "r1_div_pow2_add_add_fold":
         k = rng.randint(1, w - 1)
@@ -1164,10 +1189,19 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
         while ((c1 + c2) & mask) == 0:
             c2 = _rand_nonzero_bv(rng, w)
         spec_expr = f"(add (add (div ^0 {fmt_bv(w, 1 << k)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        folded = (c1 + c2) & mask
+        gold_code = (
+            f"(c_op add (c_op lshr (c_var N0) (c_const {fmt_bv(w, k)})) "
+            f"(c_const {fmt_bv(w, folded)}))"
+        )
         bound = 3
     else:  # r1_relu_sub_c
         c = _rand_nonzero_bv(rng, w)
         spec_expr = f"(sub (ite (sltb ^0 {fmt_bv(w, 0)}) {fmt_bv(w, 0)} ^0) {fmt_bv(w, c)})"
+        gold_code = (
+            f"(c_op sub (c_op band (c_var N0) (c_op bnot (c_op ashr (c_var N0) (c_const {fmt_bv(w, w - 1)})))) "
+            f"(c_const {fmt_bv(w, c)}))"
+        )
         bound = 5
 
     l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} {spec_expr})"
@@ -1175,7 +1209,20 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
     sess = tracett_core.Session()
     assert sess.step_str(l0) == "OK", f"Invalid R1 L0: {l0}"
     assert sess.step_str(goal) == "OK", f"Invalid R1 GOAL: {goal}"
-    return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 1, "setup_cmds": [l0, goal]}
+    gold_cmds = [
+        f"STEP @0 : (Code {bvt} {bvt}) := {gold_code}",
+        "TRY ?0 := (pair @0 (pair ?1 ?2))",
+        "CALL ?1 := O_SMT",
+        "TRY ?2 := decide",
+        "QED",
+    ]
+    return {
+        "id": f"{kind}_{idx:05d}",
+        "family": kind,
+        "rung": 1,
+        "setup_cmds": [l0, goal],
+        "gold_cmds": gold_cmds,
+    }
 
 
 def sample_rung2_problem(rng: random.Random, idx: int, kind: str | None = None) -> dict[str, Any]:
@@ -1583,6 +1630,8 @@ def train_grpo(
                 "model_state_dict": raw_model.state_dict(),
                 "grpo_step": num_steps,
                 "rollback_mode": rollback_mode,
+                "strip_wit": strip_wit,
+                "flat_cot": flat_cot,
                 "history": history,
             },
             out_p,
@@ -1590,6 +1639,8 @@ def train_grpo(
 
     return {
         "rollback_mode": rollback_mode,
+        "strip_wit": strip_wit,
+        "flat_cot": flat_cot,
         "num_steps": num_steps,
         "elapsed_s": round(time.time() - t0, 2),
         "final_solve_rate": history[-1]["solve_rate"] if history else 0.0,
