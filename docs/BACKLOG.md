@@ -2,6 +2,8 @@
 
 Structured reminders for protocol, model, and ablation ideas that should **not** disturb the frozen v11 Track-A baseline yet, but should be revisited when their trigger conditions are reached.
 
+> **Milestone 5 Implementation Blueprint:** See [`docs/MILESTONE5_HANDOFF.md`](MILESTONE5_HANDOFF.md) for the full agent-ready Track-B (Lean 4 `MetaM` backend) architecture, phased roadmap (`5.0–5.4`), exit gates, and known pitfalls.
+
 ---
 
 ## 1. Hybrid `WIT` Policies (Recency-Bounded / Ephemeral / On-Demand Counterexamples)
