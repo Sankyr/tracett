@@ -306,7 +306,10 @@ class _EpisodeTracker:
         max_turns: int,
     ) -> None:
         focus_before = self.session.focus
-        rep_toks_raw, rep_text = self.session.step_tokens(cmd_prefix)
+        if any(t >= 252 for t in cmd_prefix):
+            rep_toks_raw, rep_text = self.session.step_tokens([])
+        else:
+            rep_toks_raw, rep_text = self.session.step_tokens(cmd_prefix)
         rep_toks = list(rep_toks_raw)
         cmd_with_nl = list(cmd_prefix) + [NEWLINE_ID]
         sampled_cmd_tokens = list(cmd_prefix) + ([NEWLINE_ID] if emitted_nl else [])
