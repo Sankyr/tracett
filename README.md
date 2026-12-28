@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (91 tests: 63 Track-A + 28 Track-B, ~28s)
+# 4. Run the full Python test suite on CPU (93 tests: 64 Track-A/Joint + 29 Track-B, ~21s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3 Track A & Milestone 5.3 Track B)
@@ -63,7 +63,7 @@ TraceTT/
 │   ├── tracett_v11_spec.md             # Frozen v11 specification
 │   ├── MILESTONE5_HANDOFF.md           # Milestone 5 Track-B Lean 4 implementation plan
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
-│   ├── experiments/                    # Experiment & ablation reports (01–10)
+│   ├── experiments/                    # Experiment & ablation reports (01–11)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── lean/                               # Pure Lean 4 core Track-B MetaM server (zero Mathlib)
 │   ├── lean-toolchain                  # Pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`)
@@ -105,6 +105,7 @@ TraceTT/
 │       ├── eval_track_b.py             # Experiment 09 Track-B full-set ID/OOD & Hybrid WIT ablation runner
 │       ├── lean_bench_transfer.py      # 30 curated Lean 4 Init.Core / Init.Data.Nat / Init.Data.List & Inv transfer theorems
 │       ├── eval_phase54.py             # Experiment 10 Track-B GRPO head-to-head & Lean 4 transfer evaluator
+│       ├── joint_ab.py                 # Experiment 11 Joint Track A+B balanced shard builder & unified evaluator
 │       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + AZR/Gradual OOD curricula (Track A + B)
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
 │       ├── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
@@ -113,7 +114,7 @@ TraceTT/
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B), ablations, & workbench (79 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B), Joint A+B, ablations, & workbench (81 tests)
 ```
 
 ---
@@ -468,6 +469,14 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
   - **Real Lean 4 `Init.Core`/`Init.Data` Transfer (`n = 30`, strictly unseen):** Jumped **`46.7% → 70.0%` greedy `pass@1`** (`14/30 → 21/30`, **`+23.3%`**, exact paired McNemar `b=7, c=0, p=0.0156`) and **`53.3% → 76.7%` `pass@4`** (`16/30 → 23/30`, `b=7, c=0, p=0.0156`), with **0 regressions** and **`0` tracked axioms** across all `17/26` solved pure-kernel proofs (`Nat.zero_add`, `Nat.add_zero`, `Nat.mul_one`, `List.nil_append`, `List.append_nil`, `List.cons_inj_head`, `StateSpace.Counter.*`).
   - **Disjoint Track-B R1+R2 Generalization (`n = 130`):** Jumped **`47.7% → 68.5%` greedy `pass@1`** (`62/130 → 89/130`, **`+20.8%`**, `b=35, c=8, p=4.19e-5`), tripling greedy post-`BACK` recovery (`13.2% → 41.2%`).
   - **Zero ID Regression:** Preserved **5/5** Spec Worked Examples (`0.00%` `E_TERM`), **`95.0%` (`475/500`)** Frozen ID `500` (`100%` on `nat_induction`, `list_induction`, `reach_invariants`), and **`50.0%` (`90/180`)** Frozen OOD `180` while eliminating OOD greedy `E_TERM` (`2.21% → 0.00%`).
+
+### Capstone — Joint Track A + Track B Single 9.71M Model *(Complete)*
+
+- **[`python/tracett_lm/joint_ab.py`](python/tracett_lm/joint_ab.py) & [Experiment 11 — Joint Track A + Track B Capstone](docs/experiments/11_joint_track_a_and_b.md):** Merges `data/sft_v2/` + `data/track_b_v1/` (`48,348` interleaved segments, `track_b_weight_scale=2.5`, 98.6% packing efficiency at `block_size=2048`) and trains a **single 9.71M `Plain 12l_256d` checkpoint** (`checkpoints/sft_joint_ab_plain_12l_256d.pt`, 39m08s, `2.38 GB` VRAM) matching both specialists' val losses (`Track-A 0.0187 vs 0.0184`, `Track-B 0.0078 vs 0.0078`).
+  - **ALL 9 / 9 Spec Worked Examples (`6.1`–`6.9`) solved greedily by one 9.71M model** (`4/4` Rust Track-A + `5/5` Lean 4 Track-B, `0.00%` `E_TERM`).
+  - **Statistically significant bidirectional positive OOD transfer:**
+    * **Track A → Track B (`Real Lean 4 Init 30`):** Jumps **`46.7% → 83.3%` (`14/30 → 25/30`, `+36.6%`, `b=12, c=1, p = 0.00342`)** — beating even Stage-2 Track-B GRPO (`21/30`) without a single step of RL, with **`0` tracked axioms across all `21/26` pure-kernel proofs** (`Init.Data.List` `8/8`, `StateSpace.Inv` `4/4`, `Init.Data.Nat` `7/8`) and lifting Track-B ID `500` to **`95.6%` (`478/500`)**!
+    * **Track B → Track A (`Frozen OOD 180`):** Jumps **`12.2% → 17.8%` (`22/180 → 32/180`, `+5.6%`, `b=11, c=1, p = 0.00635`; `ood_bithack_mask_compose`: `19/30 → 29/30`)** while holding Track-A ID `500` at **`97.6%` (`488/500`, `0.00%` `E_TERM`)**.
 
 > **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) and [`docs/MILESTONE5_HANDOFF.md`](docs/MILESTONE5_HANDOFF.md).
 
