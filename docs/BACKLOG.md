@@ -38,3 +38,10 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 - `no_wit` (compact `BAN` only)
 - **Recency-only `WIT` (latest `1` `BAN` in Zone 2)**
 - *(Optional)* Ephemeral Zone-3 `WIT`
+
+---
+
+## 2. Default Architecture for Milestone 5 (`Plain` vs. `MUDD + XSA`)
+
+- **Recommendation ([Experiment 08](experiments/08_mudd_xsa_ablation.md)):** Start Milestone 5 (Track B / Lean 4 `MetaM`) with **`Plain` (`--no-mudd --no-xsa`, RoPE + QK-Norm + SwiGLU)** paired with **Recency-only `WIT`**.
+- **Rationale:** Keeping Zone-2 witness overhead bounded (`O(1)`) keeps inference inside the regime where `Plain` beats `MUDD + XSA` on `val_loss` (`0.0184` vs. `0.0194`), Rung-1 OOD (`78.6%` vs. `72.1%`, `p = 0.0225`), and `k_fail = 4` (`92.0%` vs. `88.5%`), while freeing **`2.7×` training VRAM** (`2.33 GB` vs. `6.28 GB`) and running **`1.6×–2.2×` faster** during KV-cached RL rollouts. Only re-enable **`MUDD + XSA` together** (never `MUDD` without `XSA`, which collapses OOD) if unbounded `3×+` depth extrapolation becomes necessary without recency pruning.
