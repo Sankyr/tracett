@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (70 tests: 63 Track-A + 7 Track-B, ~25s)
+# 4. Run the full Python test suite on CPU (72 tests: 63 Track-A + 9 Track-B, ~20s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
@@ -42,7 +42,7 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 .venv/bin/python -m tracett_lm.ablations --checkpoint checkpoints/grpo_sign_aware.pt \
   --eval-file data/sft_v1/eval_problems.jsonl --ablations 3zone wit grpo_sign arch --device cuda
 
-# 7. Launch the Interactive Local TraceTT Language Workbench (http://127.0.0.1:8765)
+# 7. Launch the Interactive Local TraceTT Language Workbench (Track A Rust + Track B Lean 4, http://127.0.0.1:8765)
 .venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765
 ```
 
@@ -99,12 +99,12 @@ TraceTT/
 │       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + AZR curriculum
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
 │       ├── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
-│       ├── workbench.py                # Interactive local HTTP workbench backend, pretty-printer, & model assistant
-│       └── workbench_ui.py             # Self-contained HTML/CSS/JS UI for the TraceTT Language Workbench
+│       ├── workbench.py                # Interactive HTTP workbench backend (Track A + Lean 4 Track B), pretty-printer, & model assistant
+│       └── workbench_ui.py             # Self-contained HTML/CSS/JS UI for the TraceTT Language Workbench (Rust Track-A / Lean 4 MetaM)
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, ablations, & workbench (58 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, ablations, & workbench (60 tests)
 ```
 
 ---
@@ -434,7 +434,7 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
    - [`crates/tracett-core/src/machine.rs`](crates/tracett-core/src/machine.rs) & [`crates/tracett-core/src/mask.rs`](crates/tracett-core/src/mask.rs): Routes Lean `CALL ?h/Lk/_ := O_SMT` and `O_FUZZ` through Rust's 120K-fuzzed `smt.rs`/`fuzz.rs` (preserving airtight `E_TEST WIT [...]` counterexamples under unencoded `Reach` context in Example 6.3), adds configurable **`WitPolicy`** (`All` | `Latest(k)` | `None`), and enforces exact Track-B `mask.rs` arities while keeping Track A untouched.
    - [`crates/tracett-py/src/lib.rs`](crates/tracett-py/src/lib.rs): Exposes `tracett_core.Session(backend="track_a"|"lean", wit_policy="all"|"latest_1"|"none")` with **`py.detach(...)` GIL release** so Python `ThreadPoolExecutor` rollouts scale cleanly across warm Lean workers.
 3. **Verified Phase 5.2 Exit Gate:**
-   - [`crates/tracett-core/tests/milestone5_track_b.rs`](crates/tracett-core/tests/milestone5_track_b.rs) (`9/9` tests, `0.20s`) and [`tests/worked_examples/test_track_b_py.py`](tests/worked_examples/test_track_b_py.py) (`7/7` tests, `0.56s`) replay **ALL 5 Track-B Spec Worked Examples (`6.2`, `6.3` + buggy-invariant `FAIL E_TEST WIT` recovery, `6.6`, `6.7`, `6.9`)** token-for-token with **100% `logit_mask` legality**, pass the Track-B negative soundness suite (`Or`/`ex` large elim → `E_TYPE`, opaque `UNFOLD` → `E_UNSUP`, premature `QED` → `E_TERM`, `Eq` injectivity & vacuous `refl` → `E_UNIF`, `FOCUS` sibling guard), verify `WitPolicy` (`all` vs. `latest_1` vs. `none`), and keep all Track-A tests green (`29/29` Rust + `70/70` Python).
+   - [`crates/tracett-core/tests/milestone5_track_b.rs`](crates/tracett-core/tests/milestone5_track_b.rs) (`9/9` tests, `0.20s`) and [`tests/worked_examples/test_track_b_py.py`](tests/worked_examples/test_track_b_py.py) (`7/7` tests, `0.56s`) replay **ALL 5 Track-B Spec Worked Examples (`6.2`, `6.3` + buggy-invariant `FAIL E_TEST WIT` recovery, `6.6`, `6.7`, `6.9`)** token-for-token with **100% `logit_mask` legality**, pass the Track-B negative soundness suite (`Or`/`ex` large elim → `E_TYPE`, opaque `UNFOLD` → `E_UNSUP`, premature `QED` → `E_TERM`, `Eq` injectivity & vacuous `refl` → `E_UNIF`, `FOCUS` sibling guard), verify `WitPolicy` (`all` vs. `latest_1` vs. `none`), and keep all Track-A tests green (`29/29` Rust + `72/72` Python, including all 9 Spec Worked Examples live in the interactive Workbench).
    - **Warm `LeanWorkerPool` Throughput (Python `ThreadPoolExecutor`, Example 6.6 + 6.9 loops):**
      * `1` worker: **`3,678` tactic steps/sec** (`311 MB` RSS)
      * `4` workers (default): **`13,080` tactic steps/sec** (`1.24 GB` total RSS — **65× above** the 200 steps/sec target within `< 2 GB` RAM)

@@ -105,9 +105,21 @@ _HTML = r"""<!DOCTYPE html>
       letter-spacing: 0.02em;
     }
     .badge-primary { background: var(--primary); color: var(--primary-foreground); }
+    .badge-lean { background: rgba(52, 211, 153, 0.16); border: 1px solid var(--success); color: var(--success); }
+    .badge-rust { background: var(--accent-soft); border: 1px solid var(--primary); color: var(--primary); }
     .badge-sec { background: var(--secondary); color: var(--secondary-foreground); }
     .badge-err { border: 1px solid var(--error); color: var(--error); background: transparent; }
     .badge-pri-out { border: 1px solid var(--primary); color: var(--primary); background: transparent; }
+    .warn-banner {
+      display: none;
+      margin-top: 8px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--warning);
+      background: rgba(251, 191, 36, 0.10);
+      color: var(--warning);
+      font-size: 11px;
+    }
     .pill {
       padding: 2px 10px;
       border-radius: 999px;
@@ -316,6 +328,7 @@ _HTML = r"""<!DOCTYPE html>
         <div class="row between">
           <div class="row">
             <span class="badge badge-primary mono">TraceTT v11</span>
+            <span id="hdr-backend-badge" class="badge badge-rust mono" title="Active verification kernel">Rust Track-A</span>
             <span class="fw-700" style="font-size:15px;">Interactive Language Workbench</span>
             <span id="hdr-problem-title" class="muted text-xs">Loading…</span>
           </div>
@@ -340,6 +353,10 @@ _HTML = r"""<!DOCTYPE html>
             </select>
             <select id="sel-family" style="display:none; min-width:160px;"></select>
             <select id="sel-problem" style="min-width:250px; max-width:360px;"></select>
+            <select id="sel-backend" title="Active kernel backend (auto-selected by preset; overrideable)">
+              <option value="track_a">Track A (Rust)</option>
+              <option value="lean">Track B (Lean 4)</option>
+            </select>
             <button id="btn-random" title="Pick a random problem matching active source/family">🎲 Random</button>
             <button id="btn-custom">✎ Custom Setup</button>
             <button id="btn-reset">↺ Reset</button>
@@ -400,6 +417,9 @@ _HTML = r"""<!DOCTYPE html>
             <button id="btn-stop-auto" class="btn-danger" style="display:none;">■ Stop</button>
             <button id="btn-unload" class="btn-sm muted" title="Unload checkpoint and free VRAM">Unload</button>
           </div>
+        </div>
+        <div id="model-backend-warn" class="warn-banner">
+          ⚠ Active session uses <strong>Track B (Lean 4 MetaM)</strong>, but the selected checkpoint was trained on <strong>Track A (Rust BV synthesis)</strong>. Logit masking still enforces Track-B grammar, though predictions will reflect Track-A priors.
         </div>
       </div>
     </section>
@@ -470,7 +490,7 @@ _HTML = r"""<!DOCTYPE html>
         <div class="card">
           <div class="card-hdr">
             <span class="fw-600 text-xs">Kernel &amp; Oracle Inspector</span>
-            <span class="mono text-2xs muted">EVAL · O_FUZZ · O_SMT</span>
+            <span id="oracle-hdr-sub" class="mono text-2xs muted">EVAL · O_FUZZ · O_SMT</span>
           </div>
           <div id="oracle-panel" class="card-body"></div>
         </div>
@@ -514,10 +534,23 @@ _HTML = r"""<!DOCTYPE html>
         <button id="btn-custom-close" class="btn-sm">✕</button>
       </div>
       <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="row between">
+          <div class="row">
+            <label class="text-xs muted fw-600">Backend:</label>
+            <select id="custom-backend">
+              <option value="track_a">Track A (Rust Kernel)</option>
+              <option value="lean">Track B (Lean 4 MetaM)</option>
+            </select>
+          </div>
+          <div class="row">
+            <button id="btn-tpl-track-a" class="btn-sm">Track-A BV8 Template</button>
+            <button id="btn-tpl-track-b" class="btn-sm">Track-B Lean 4 Template</button>
+          </div>
+        </div>
         <textarea id="custom-textarea" rows="5" class="mono" style="width:100%; resize:vertical;">LEARN L0 : (-> BV8 BV8) := (lam BV8 (add (add ^0 (bv BV8 N5)) (bv BV8 N3)))
 GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</textarea>
         <div class="row between">
-          <span class="text-2xs muted">Commands are verified immediately by the Rust Track-A kernel.</span>
+          <span id="custom-hint" class="text-2xs muted">Commands are verified immediately by the selected kernel backend.</span>
           <div class="row">
             <button id="btn-custom-cancel">Cancel</button>
             <button id="btn-custom-load" class="btn-primary">Load into Kernel</button>
@@ -598,6 +631,19 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
     function renderState() {
       if (!STATE) return;
       const s = STATE;
+      const isLean = s.backend === "lean";
+      const hdrBadge = $("hdr-backend-badge");
+      hdrBadge.textContent = isLean ? "Lean 4 MetaM" : "Rust Track-A";
+      hdrBadge.className = "badge mono " + (isLean ? "badge-lean" : "badge-rust");
+      if ($("sel-backend").value !== s.backend) {
+        $("sel-backend").value = s.backend;
+      }
+      $("oracle-hdr-sub").textContent = isLean ? "Lean 4 MetaM · decide · O_SMT" : "EVAL · O_FUZZ · O_SMT";
+      $("comp-input").placeholder = isLean
+        ? "Type a Track-B command (e.g. INTRO, IND $0, UNFOLD L0, RW $2, TRY ?2 := refl, CALL ?4 := O_SMT, BACK ?1, QED) or click tokens below…"
+        : "Type a TraceTT command (e.g. STEP @0 : ... , TRY ?0 := ... , CALL ?1 := O_SMT, BACK @0, QED) or click tokens below…";
+      updateModelBackendWarning();
+
       $("hdr-problem-title").textContent = s.problem.title || "";
       $("turn-num").textContent = s.turn;
       $("snap-toks").textContent = s.snapshot.total_tokens;
@@ -887,9 +933,10 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
 
       if (src === "spec") {
         famSel.style.display = "none";
-        probSel.innerHTML = CATALOG.worked_examples.map(ex =>
-          `<option value="${esc(ex.id)}">${esc(ex.title)}</option>`
-        ).join("");
+        probSel.innerHTML = CATALOG.worked_examples.map(ex => {
+          const bTag = ex.backend === "lean" ? "[Lean 4]" : "[Track A]";
+          return `<option value="${esc(ex.id)}">${bTag} ${esc(ex.title)}</option>`;
+        }).join("");
         return;
       }
 
@@ -908,18 +955,22 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
       ).join("");
     }
 
-    async function loadSelectedProblem(randomPick = false) {
+    async function loadSelectedProblem(randomPick = false, backendOverride = null) {
       showError("");
       const src = $("sel-source").value;
       const fam = src === "spec" ? null : ($("sel-family").value || null);
       const pid = $("sel-problem").value;
       try {
-        STATE = await api("/api/problem/load", "POST", {
+        const payload = {
           source: src,
           id: pid,
           family: fam,
           random: randomPick,
-        });
+        };
+        if (backendOverride) {
+          payload.backend = backendOverride;
+        }
+        STATE = await api("/api/problem/load", "POST", payload);
         if (randomPick && STATE.problem && STATE.problem.id) {
           const opt = Array.from($("sel-problem").options).find(o => o.value === STATE.problem.id);
           if (opt) $("sel-problem").value = STATE.problem.id;
@@ -928,7 +979,17 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
         await refreshMaskFromTokens([]);
       } catch (e) {
         showError(e.message);
+        if (STATE) $("sel-backend").value = STATE.backend;
       }
+    }
+
+    function updateModelBackendWarning() {
+      const warnEl = $("model-backend-warn");
+      if (!warnEl || !CATALOG || !STATE) return;
+      const ckptName = $("sel-ckpt").value;
+      const meta = (CATALOG.checkpoints || []).find(c => c.name === ckptName);
+      const mismatch = Boolean(meta && STATE.backend === "lean" && (meta.backend || "track_a") !== "lean");
+      warnEl.style.display = mismatch ? "block" : "none";
     }
 
     // =========================================================================
@@ -946,6 +1007,7 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
       $("chk-flat-cot").checked = Boolean(meta.default_flat_cot);
       const extra = meta.val_loss !== null ? [`val ${meta.val_loss}`] : meta.grpo_step !== null ? [`step ${meta.grpo_step}`] : [];
       tagsEl.innerHTML = [...meta.tags, ...extra].map(t => `<span class="badge badge-sec mono">${esc(t)}</span>`).join("");
+      updateModelBackendWarning();
     }
 
     function getModelParams() {
@@ -1080,6 +1142,26 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
       await loadSelectedProblem(false);
     });
     $("sel-problem").addEventListener("change", () => loadSelectedProblem(false));
+    $("sel-backend").addEventListener("change", async () => {
+      const targetBackend = $("sel-backend").value;
+      if (STATE && STATE.problem && STATE.problem.id === "custom") {
+        try {
+          STATE = await api("/api/problem/load", "POST", {
+            source: "custom",
+            setup_cmds: STATE.problem.setup_cmds,
+            title: STATE.problem.title,
+            backend: targetBackend,
+          });
+          renderState();
+          await refreshMaskFromTokens([]);
+        } catch (e) {
+          showError(e.message);
+          $("sel-backend").value = STATE.backend;
+        }
+      } else {
+        await loadSelectedProblem(false, targetBackend);
+      }
+    });
     $("btn-random").addEventListener("click", () => loadSelectedProblem(true));
     $("btn-reset").addEventListener("click", async () => {
       STATE = await api("/api/session/reset", "POST", {});
@@ -1102,13 +1184,34 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
 
     // Custom problem modal
     const closeModal = () => $("custom-modal").classList.remove("open");
-    $("btn-custom").addEventListener("click", () => $("custom-modal").classList.add("open"));
+    $("btn-custom").addEventListener("click", () => {
+      if (STATE) $("custom-backend").value = STATE.backend || "track_a";
+      $("custom-modal").classList.add("open");
+    });
     $("btn-custom-close").addEventListener("click", closeModal);
     $("btn-custom-cancel").addEventListener("click", closeModal);
+    $("btn-tpl-track-a").addEventListener("click", () => {
+      $("custom-backend").value = "track_a";
+      $("custom-textarea").value =
+        "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add (add ^0 (bv BV8 N5)) (bv BV8 N3)))\n" +
+        "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))";
+    });
+    $("btn-tpl-track-b").addEventListener("click", () => {
+      $("custom-backend").value = "lean";
+      $("custom-textarea").value =
+        "LEARN L0 : (-> Nat Nat) := (lam Nat (add ^0 N0))\n" +
+        "GOAL ?0 : (pi Nat (Eq _ (L0 ^0) ^0))";
+    });
     $("btn-custom-load").addEventListener("click", async () => {
       const lines = $("custom-textarea").value.split("\n").map(s => s.trim()).filter(Boolean);
+      const chosenBackend = $("custom-backend").value;
       try {
-        STATE = await api("/api/problem/load", "POST", { source: "custom", setup_cmds: lines, title: "Custom Problem" });
+        STATE = await api("/api/problem/load", "POST", {
+          source: "custom",
+          setup_cmds: lines,
+          title: "Custom Problem",
+          backend: chosenBackend,
+        });
         closeModal();
         renderState();
         await refreshMaskFromTokens([]);

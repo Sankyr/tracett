@@ -87,7 +87,7 @@ VOCAB_PALETTE_GROUPS: list[dict[str, Any]] = [
 
 
 # ============================================================================
-# Spec Track-A Worked Examples (6.1, 6.4, 6.5, 6.8)
+# Spec Worked Examples (Track A: 6.1, 6.4, 6.5, 6.8 | Track B Lean 4: 6.2, 6.3, 6.6, 6.7, 6.9)
 # ============================================================================
 
 SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
@@ -95,6 +95,7 @@ SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
         "id": "spec_6_1",
         "title": "Example 6.1 — Branchless ReLU (BV32)",
         "family": "unary_bithack",
+        "backend": "track_a",
         "description": "Synthesize branchless ReLU with cost < 4. Demonstrates O_FUZZ refuting lshr at INT_MIN (0x80000000), transactional BACK @0 → Zone-2 BAN, and fixing with ashr + O_SMT + decide.",
         "setup_cmds": [
             "LEARN L0 : (-> BV32 BV32) := (lam BV32 (ite (sltb ^0 (bv BV32 N0)) (bv BV32 N0) ^0))",
@@ -143,6 +144,7 @@ SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
         "id": "spec_6_4",
         "title": "Example 6.4 — Multi-Arg c_let DAG (BV32)",
         "family": "multi_arg_dag",
+        "backend": "track_a",
         "description": "Compute (x + y)² with cost < 3 by sharing (x + y) via c_let (De Bruijn level c_var N1).",
         "setup_cmds": [
             "LEARN L0 : (-> (sig BV32 BV32) BV32) := (lam (sig BV32 BV32) (mul (add (fst ^0) (snd ^0)) (add (fst ^0) (snd ^0))))",
@@ -175,6 +177,7 @@ SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
         "id": "spec_6_5",
         "title": "Example 6.5 — Local Cut & Modular c_app (BV32)",
         "family": "modular_cut",
+        "backend": "track_a",
         "description": "Synthesize 2x + 1 with cost < 3. Demonstrates aborting a false local cut via BACK ?1, then decomposing via a cut hole ?1 and c_app ?2.",
         "setup_cmds": [
             "LEARN L0 : (-> BV32 BV32) := (lam BV32 (add (mul ^0 (bv BV32 N2)) (bv BV32 N1)))",
@@ -227,6 +230,7 @@ SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
         "id": "spec_6_8",
         "title": "Example 6.8 — Cross-Width Byte-Swap (BV16 → BV32)",
         "family": "cross_width",
+        "backend": "track_a",
         "description": "Byte-swap a BV16 value and zero-extend to BV32 using extract, concat, and zext.",
         "setup_cmds": [
             "LEARN L0 : (-> BV16 BV32) := (lam BV16 (zext BV32 (concat (extract N7 N0 ^0) (extract N15 N8 ^0))))",
@@ -253,6 +257,111 @@ SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
                 "cmd": "QED",
                 "hint": "Seal proof!",
             },
+        ],
+    },
+    {
+        "id": "spec_6_2",
+        "title": "Example 6.2 — Or Commutativity (Lean 4)",
+        "family": "prop_logic",
+        "backend": "lean",
+        "description": "Pure kernel propositional deduction in Lean 4: prove ∀ P Q : Prop, (P ∨ Q) → (Q ∨ P) using INTRO, IND $2, inr, and inl (0 axioms).",
+        "setup_cmds": [
+            "GOAL ?0 : (pi Prop (pi Prop (-> (Or ^1 ^0) (Or ^0 ^1))))",
+        ],
+        "walkthrough": [
+            {"cmd": "INTRO", "hint": "Introduce $0 : Prop without shifting inner ^0."},
+            {"cmd": "INTRO", "hint": "Introduce $1 : Prop."},
+            {"cmd": "INTRO", "hint": "Introduce hypothesis $2 : (Or $0 $1)."},
+            {"cmd": "IND $2", "hint": "Case-split on $2 : (Or $0 $1), spawning ?4 ($3 : $0) and ?5 ($3 : $1)."},
+            {"cmd": "TRY ?4 := (inr $3)", "hint": "Prove (Or $1 $0) from $3 : $0 via right injection."},
+            {"cmd": "TRY ?5 := (inl $3)", "hint": "Prove (Or $1 $0) from $3 : $1 via left injection."},
+            {"cmd": "QED", "hint": "Certify the pure proof term in Lean 4's kernel (0 axioms)!"},
+        ],
+    },
+    {
+        "id": "spec_6_3",
+        "title": "Example 6.3 — Int State-Machine Inv/Reach + O_SMT (Lean 4)",
+        "family": "reach_invariants",
+        "backend": "lean",
+        "description": "Prove an Int counter starting at 0 with step x' = x + 1 stays >= 0 via impredicative Reach induction, kernel decide (base), and hybrid Rust Z3 O_SMT (step).",
+        "setup_cmds": [
+            "LEARN L0 : (StepRel Int) := (lam Int (lam Int (Eq _ ^0 (add ^1 (int N1)))))",
+            "GOAL ?0 : (Inv _ L0 (int N0) (lam Int (Le (int N0) ^0)))",
+        ],
+        "walkthrough": [
+            {"cmd": "INTRO", "hint": "Unfold Inv and introduce state $0 : Int."},
+            {"cmd": "INTRO", "hint": "Introduce reachability witness $1 : (Reach _ L0 (int N0) $0)."},
+            {
+                "cmd": "TRY ?2 := ($1 (lam Int (Le (int N0) ^0)) ?3 ?4)",
+                "hint": "Apply the impredicative Reach eliminator with invariant P(x) = (0 <= x), spawning base ?3 and step ?4.",
+            },
+            {"cmd": "TRY ?3 := decide", "hint": "Prove base case 0 <= 0 via Lean kernel Decidable evaluation."},
+            {"cmd": "CALL ?4 := O_SMT", "hint": "Prove inductive step ∀ a b, 0 <= a → b = a + 1 → 0 <= b via Rust Z3 O_SMT."},
+            {"cmd": "QED", "hint": "Certify in Lean 4's kernel (1 tracked SMT axiom)!"},
+        ],
+    },
+    {
+        "id": "spec_6_6",
+        "title": "Example 6.6 — Nat Induction + Tactic Rollback BAN (Lean 4)",
+        "family": "nat_induction",
+        "backend": "lean",
+        "description": "Prove ∀ n : Nat, L0(n) = n where L0(x) = x + 0. Demonstrates premature IND $0 → RW $2 failing E_UNIF → BACK ?1 → tactic BAN ?1 := IND $0 FAIL E_UNIF → UNFOLD L0 → QED.",
+        "setup_cmds": [
+            "LEARN L0 : (-> Nat Nat) := (lam Nat (add ^0 N0))",
+            "GOAL ?0 : (pi Nat (Eq _ (L0 ^0) ^0))",
+        ],
+        "walkthrough": [
+            {"cmd": "INTRO", "hint": "Introduce $0 : Nat."},
+            {"cmd": "IND $0", "hint": "Try Nat induction BEFORE unfolding L0 (spawns base ?2 and step ?3)."},
+            {"cmd": "TRY ?2 := refl", "hint": "Close base case (L0 N0 = N0) by definitional equality refl."},
+            {"cmd": "RW $2", "hint": "Try rewriting by IH $2 — fails E_UNIF because L0 is still folded!"},
+            {"cmd": "BACK ?1", "hint": "Roll back ?1: truncates Zone 3 and records tactic BAN ?1 := IND $0 FAIL E_UNIF!"},
+            {"cmd": "UNFOLD L0", "hint": "Unfold L0 in the goal first → (Eq _ (add $0 N0) $0)."},
+            {"cmd": "IND $0", "hint": "Run Nat induction on the unfolded goal (spawns ?3 and ?4)."},
+            {"cmd": "TRY ?3 := refl", "hint": "Close base case (add N0 N0 = N0) via refl."},
+            {"cmd": "RW $2", "hint": "Rewrite (add $1 N0) using IH $2 after left-constructor ι-reduction → (succ $1 = succ $1)."},
+            {"cmd": "TRY ?5 := refl", "hint": "Close (succ $1 = succ $1) via refl."},
+            {"cmd": "QED", "hint": "Certify in Lean 4's kernel (0 tracked axioms)!"},
+        ],
+    },
+    {
+        "id": "spec_6_7",
+        "title": "Example 6.7 — Hypothesis Unfolding UNFOLD L0 $2 (Lean 4)",
+        "family": "nat_induction",
+        "backend": "lean",
+        "description": "Solve Example 6.6 without rollback by unfolding L0 in both the goal (UNFOLD L0) and the inductive hypothesis (UNFOLD L0 $2 → fresh $3).",
+        "setup_cmds": [
+            "LEARN L0 : (-> Nat Nat) := (lam Nat (add ^0 N0))",
+            "GOAL ?0 : (pi Nat (Eq _ (L0 ^0) ^0))",
+        ],
+        "walkthrough": [
+            {"cmd": "INTRO", "hint": "Introduce $0 : Nat."},
+            {"cmd": "IND $0", "hint": "Induct on $0 while L0 is still folded."},
+            {"cmd": "TRY ?2 := refl", "hint": "Close base case via refl."},
+            {"cmd": "UNFOLD L0", "hint": "Unfold L0 in the step goal → (add (succ $1) N0 = succ $1)."},
+            {"cmd": "UNFOLD L0 $2", "hint": "Unfold L0 in hypothesis $2, binding fresh $3 : (add $1 N0 = $1) without mutating $2."},
+            {"cmd": "RW $3", "hint": "Rewrite with $3 → (succ $1 = succ $1)."},
+            {"cmd": "TRY ?6 := refl", "hint": "Close via refl."},
+            {"cmd": "QED", "hint": "Certify in Lean 4's kernel (0 axioms)!"},
+        ],
+    },
+    {
+        "id": "spec_6_9",
+        "title": "Example 6.9 — List Induction & Eq Discrimination (Lean 4)",
+        "family": "list_induction",
+        "backend": "lean",
+        "description": "Prove ∀ xs ys : List Nat, concat xs ys = [] → xs = []. Demonstrates unconditional generalization of $2 under IND $0 and 1-step cons≠nil discrimination via IND $6.",
+        "setup_cmds": [
+            "GOAL ?0 : (pi (List Nat) (pi (List Nat) (-> (Eq _ (concat ^1 ^0) (nil Nat)) (Eq _ ^1 (nil Nat)))))",
+        ],
+        "walkthrough": [
+            {"cmd": "INTRO", "hint": "Introduce $0 : (List Nat)."},
+            {"cmd": "INTRO", "hint": "Introduce $1 : (List Nat)."},
+            {"cmd": "INTRO", "hint": "Introduce premise $2 : (Eq _ (concat $0 $1) (nil Nat))."},
+            {"cmd": "IND $0", "hint": "Induct on $0 — unconditionally generalizes $2 into both branches ($3 in ?4, $6 in ?5)!"},
+            {"cmd": "TRY ?4 := refl", "hint": "Close nil base case via refl."},
+            {"cmd": "IND $6", "hint": "ι-reduces concat (cons $3 $4) $1 to cons $3 (concat $4 $1) and closes cons = nil via noConfusion in 1 step!"},
+            {"cmd": "QED", "hint": "Certify in Lean 4's kernel (0 axioms)!"},
         ],
     },
 ]
@@ -321,11 +430,22 @@ def _parse_nat_atom(atom: str) -> int | None:
         return int(atom[1:])
     if atom.startswith("<") and atom.endswith(">"):
         inner = atom[1:-1]
+        if inner.startswith("-"):
+            return None
         try:
             return int(inner, 16)
         except ValueError:
             return None
     return None
+
+
+def _parse_signed_atom(atom: str) -> int | None:
+    if atom.startswith("<-") and atom.endswith(">"):
+        try:
+            return -int(atom[2:-1], 16)
+        except ValueError:
+            return None
+    return _parse_nat_atom(atom)
 
 
 def _fmt_num(val: int, *, bv_width: int | None = None) -> str:
@@ -462,13 +582,65 @@ def pretty_print_term(node: Any, env: list[str] | None = None) -> str:
         nval = _parse_nat_atom(node[1]) if isinstance(node[1], str) else None
         return f"BV{nval}" if nval is not None else f"BV<{node[1]}>"
 
-    if head in ("int", "ipos") and len(node) == 2:
+    if head == "int" and len(node) == 2:
+        val = _parse_signed_atom(node[1]) if isinstance(node[1], str) else None
+        return str(val) if val is not None else f"int({pretty_print_term(node[1], loc_env)})"
+
+    if head == "ipos" and len(node) == 2:
         val = _parse_nat_atom(node[1]) if isinstance(node[1], str) else None
-        return str(val) if val is not None else f"{head}({node[1]})"
+        return str(val) if val is not None else f"ipos({pretty_print_term(node[1], loc_env)})"
 
     if head == "ineg" and len(node) == 2:
         val = _parse_nat_atom(node[1]) if isinstance(node[1], str) else None
-        return f"-{val + 1}" if val is not None else f"-({node[1]} + 1)"
+        return f"-{val + 1}" if val is not None else f"-({pretty_print_term(node[1], loc_env)} + 1)"
+
+    if head == "succ" and len(node) == 2:
+        return f"succ({pretty_print_term(node[1], loc_env)})"
+
+    # Track-B Lists & State-Space (Spec Section 4.7, 5.4, Examples 6.3, 6.9)
+    if head == "List" and len(node) == 2:
+        return f"List<{pretty_print_term(node[1], loc_env)}>"
+    if head == "nil" and len(node) == 2:
+        return f"[]<{pretty_print_term(node[1], loc_env)}>"
+    if head == "cons" and len(node) == 3:
+        return f"({pretty_print_term(node[1], loc_env)} :: {pretty_print_term(node[2], loc_env)})"
+    if head == "len" and len(node) == 2:
+        return f"len({pretty_print_term(node[1], loc_env)})"
+    if head == "slice" and len(node) == 4:
+        return (
+            f"{pretty_print_term(node[1], loc_env)}"
+            f"[{pretty_print_term(node[2], loc_env)}:{pretty_print_term(node[3], loc_env)}]"
+        )
+    if head in ("get", "set", "map", "fold", "zip") and len(node) >= 3:
+        args = ", ".join(pretty_print_term(a, loc_env) for a in node[1:])
+        return f"{head}({args})"
+    if head == "StepRel" and len(node) == 2:
+        return f"StepRel<{pretty_print_term(node[1], loc_env)}>"
+    if head == "Reach" and len(node) == 5:
+        return (
+            f"Reach({pretty_print_term(node[2], loc_env)}, "
+            f"{pretty_print_term(node[3], loc_env)} → {pretty_print_term(node[4], loc_env)})"
+        )
+    if head == "Inv" and len(node) == 5:
+        return (
+            f"Inv({pretty_print_term(node[2], loc_env)}, "
+            f"init={pretty_print_term(node[3], loc_env)}, "
+            f"P={pretty_print_term(node[4], loc_env)})"
+        )
+    if head in ("inl", "inr", "sym", "dne") and len(node) == 2:
+        return f"{head}({pretty_print_term(node[1], loc_env)})"
+    if head == "absurd" and len(node) == 3:
+        return f"absurd({pretty_print_term(node[2], loc_env)})"
+    if head in ("trans", "cong") and len(node) == 3:
+        return f"{head}({pretty_print_term(node[1], loc_env)}, {pretty_print_term(node[2], loc_env)})"
+    if head == "subst" and len(node) == 4:
+        return (
+            f"subst({pretty_print_term(node[1], loc_env)}, "
+            f"{pretty_print_term(node[2], loc_env)}, {pretty_print_term(node[3], loc_env)})"
+        )
+    if head == "elim" and len(node) >= 3:
+        args = ", ".join(pretty_print_term(a, loc_env) for a in node[2:])
+        return f"elim({args})"
 
     # Function & dependent types
     if head == "->" and len(node) >= 3:
@@ -613,8 +785,32 @@ def pretty_print_cmd(cmd_text: str) -> str:
     if s.startswith("FOCUS "):
         return f"focus({s[6:].strip()})"
 
+    if s == "INTRO":
+        return "intro() — bind outermost quantifier/premise into $"
+
     if s.startswith("INTRO "):
         return f"intro({s[6:].strip()})"
+
+    if s.startswith("IND "):
+        return f"induction({s[4:].strip()}) — structural induction / case split"
+
+    if s.startswith("UNFOLD "):
+        parts = s[7:].strip().split()
+        if len(parts) == 2:
+            return f"unfold({parts[0]} in {parts[1]})"
+        return f"unfold({s[7:].strip()})"
+
+    if s.startswith("RW "):
+        toks_rw = _lex_sexpr(s[3:].strip())
+        if toks_rw:
+            eq_node, pos = _parse_sexpr_node(toks_rw, 0)
+            eq_h = pretty_print_term(eq_node, [])
+            if pos < len(toks_rw):
+                occ_v = _parse_nat_atom(toks_rw[pos])
+                occ_s = str(occ_v) if occ_v is not None else toks_rw[pos]
+                return f"rewrite({eq_h}, occ={occ_s})"
+            return f"rewrite({eq_h})"
+        return s
 
     if s.startswith("EVAL "):
         expr = _parse_single_expr(s[5:].strip())
@@ -672,6 +868,8 @@ def pretty_print_cmd(cmd_text: str) -> str:
             hid, rhs = sp
             if rhs == "decide":
                 return f"kernel_decide({hid})"
+            if rhs == "refl":
+                return f"solve {hid} := refl ✓"
             rhs_node = _parse_single_expr(rhs)
             if isinstance(rhs_node, list) and rhs_node and rhs_node[0] in ("c_op", "c_var", "c_const", "c_let", "c_app"):
                 return f"solve {hid}(x) = {pretty_print_code(rhs_node, ['x'])}"
@@ -685,6 +883,9 @@ def pretty_print_cmd(cmd_text: str) -> str:
             target, rhs = sp
             if rhs == "O_SMT":
                 return f"z3_prove({target})"
+            if rhs.startswith("O_SMT "):
+                arg_h = pretty_print_term(_parse_single_expr(rhs[6:].strip()), [])
+                return f"z3_check({arg_h})" if target == "_" else f"z3_axiom {target} := {arg_h}"
             if rhs.startswith("O_FUZZ"):
                 arg = rhs[6:].strip()
                 arg_h = pretty_print_term(_parse_single_expr(arg), []) if arg else ""
@@ -693,7 +894,7 @@ def pretty_print_cmd(cmd_text: str) -> str:
         return s
 
     if s.startswith("BAN "):
-        # BAN @0 [: T] := <expr> FAIL <err> [WIT [...]]
+        # BAN (@k : T | ?h) := (<expr> | INTRO | IND $k | RW eq [occ] | UNFOLD ...) [FAIL <err>] [WIT [...]]
         fail_idx = s.find(" FAIL ")
         head_part = s[4:fail_idx].strip() if fail_idx >= 0 else s[4:].strip()
         tail_part = s[fail_idx + 1 :].strip() if fail_idx >= 0 else ""
@@ -702,14 +903,22 @@ def pretty_print_cmd(cmd_text: str) -> str:
             lhs, rhs = sp_assign
             sp_colon = _split_top_level(lhs, ":")
             slot = sp_colon[0].strip() if sp_colon else lhs
-            expr_h = pretty_print_code(_parse_single_expr(rhs), ["x"]) if rhs != "_" else "_"
+            if rhs == "_":
+                expr_h = "_"
+            elif rhs == "INTRO" or rhs.startswith(("IND ", "RW ", "UNFOLD ")):
+                expr_h = pretty_print_cmd(rhs)
+            elif "(Code " in lhs:
+                expr_h = pretty_print_code(_parse_single_expr(rhs), ["x"])
+            else:
+                expr_h = pretty_print_term(_parse_single_expr(rhs), [])
         else:
             slot, expr_h = head_part, ""
         err_m = re.search(r"FAIL\s+(E_[A-Z]+)", tail_part)
-        err_s = err_m.group(1) if err_m else "FAIL"
+        err_s = err_m.group(1) if err_m else ""
         wit_h = pretty_print_wit_clause(tail_part)
         wit_suffix = f" at {wit_h}" if wit_h else ""
-        return f"BANNED {slot}: {expr_h} — {err_s}{wit_suffix}"
+        err_suffix = f" — {err_s}" if err_s else ""
+        return f"BANNED {slot}: {expr_h}{err_suffix}{wit_suffix}"
 
     return pretty_print_term(_parse_single_expr(s), [])
 
@@ -786,7 +995,25 @@ def _parse_ok_goal_headers(reply_text: str) -> list[dict[str, Any]]:
             if end_b > 0:
                 ctx_raw = rest[1:end_b].strip()
                 if ctx_raw:
-                    ctx_items = [c.strip() for c in ctx_raw.split(",") if c.strip()]
+                    # Split top-level `;`-separated context entries `$0 : Nat ; $1 : ...`
+                    c_depth = 0
+                    c_cur: list[str] = []
+                    for ch in ctx_raw:
+                        if ch in "([<":
+                            c_depth += 1
+                            c_cur.append(ch)
+                        elif ch in ")]>":
+                            c_depth = max(0, c_depth - 1)
+                            c_cur.append(ch)
+                        elif ch == ";" and c_depth == 0:
+                            cp = "".join(c_cur).strip()
+                            if cp:
+                                ctx_items.append(cp)
+                            c_cur = []
+                        else:
+                            c_cur.append(ch)
+                    if "".join(c_cur).strip():
+                        ctx_items.append("".join(c_cur).strip())
                 rest = rest[end_b + 1 :].strip()
         sp = _split_top_level(rest, ":")
         if sp:
@@ -1002,6 +1229,7 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
         "path": str(ckpt_path),
         "size_mb": round(ckpt_path.stat().st_size / (1024 * 1024), 1),
         "stage": "GRPO" if is_grpo else "SFT",
+        "backend": "lean" if "track_b" in lower or "lean" in lower else "track_a",
         "use_mudd": True,
         "use_xsa": True,
         "default_strip_wit": default_strip_wit,
@@ -1218,6 +1446,7 @@ class WorkbenchState:
 
     root_dir: Path
     checkpoints_dir: Path | None = None
+    backend: str = "track_a"
     session: Any = None
     problem: dict[str, Any] = field(default_factory=dict)
     flat_history: list[int] = field(default_factory=list)
@@ -1258,19 +1487,26 @@ class WorkbenchState:
                     "id": ex["id"],
                     "title": ex["title"],
                     "family": ex["family"],
+                    "backend": ex.get("backend", "track_a"),
                     "description": ex["description"],
                     "num_walkthrough_steps": len(ex["walkthrough"]),
                 }
                 for ex in SPEC_WORKED_EXAMPLES
             ],
+            "backends": [
+                {"id": "track_a", "label": "Track A (Rust Kernel)"},
+                {"id": "lean", "label": "Track B (Lean 4 MetaM)"},
+            ],
             "datasets": {
                 "sft_v1": {
                     "label": "Frozen ID Eval (sft_v1)",
+                    "backend": "track_a",
                     "count": len(id_rows),
                     "families": id_fams,
                 },
                 "sft_v2_ood": {
                     "label": "Frozen OOD Eval (sft_v2)",
+                    "backend": "track_a",
                     "count": len(ood_rows),
                     "families": ood_fams,
                 },
@@ -1321,24 +1557,28 @@ class WorkbenchState:
         random_pick: bool = False,
         setup_cmds: list[str] | None = None,
         title: str | None = None,
+        backend: str | None = None,
     ) -> dict[str, Any]:
         if source == "spec":
             match = next((ex for ex in SPEC_WORKED_EXAMPLES if ex["id"] == problem_id), SPEC_WORKED_EXAMPLES[0])
-            return self.load_problem(match)
+            return self.load_problem(match, backend=backend)
 
         if source == "custom":
             cmds = [c.strip() for c in (setup_cmds or []) if c.strip()]
             if not cmds:
                 raise ValueError("Provide at least one setup command (e.g. LEARN L0 ... and GOAL ?0 ...).")
+            eff_backend = backend or "track_a"
             return self.load_problem(
                 {
                     "id": "custom",
                     "title": title or "Custom Problem",
                     "family": "custom",
-                    "description": "User-authored TraceTT v11 setup commands.",
+                    "backend": eff_backend,
+                    "description": f"User-authored TraceTT v11 setup commands ({eff_backend}).",
                     "setup_cmds": cmds,
                     "walkthrough": [],
-                }
+                },
+                backend=eff_backend,
             )
 
         rel = "data/sft_v1/eval_problems.jsonl" if source == "sft_v1" else "data/sft_v2/ood_eval_problems.jsonl"
@@ -1356,19 +1596,32 @@ class WorkbenchState:
                 "id": row["id"],
                 "title": f"{row['id']} ({row['family']})",
                 "family": row["family"],
+                "backend": "track_a",
                 "description": f"Held-out problem from {source} / {row['family']}.",
                 "setup_cmds": list(row["setup_cmds"]),
                 "walkthrough": walkthrough,
-            }
+            },
+            backend=backend or "track_a",
         )
 
-    def load_problem(self, prob: dict[str, Any]) -> dict[str, Any]:
-        sess = tracett_core.Session(max_turns=128, smt_timeout_ms=5000)
+    def load_problem(self, prob: dict[str, Any], *, backend: str | None = None) -> dict[str, Any]:
+        eff_backend = backend or prob.get("backend") or "track_a"
+        if eff_backend not in ("track_a", "lean"):
+            raise ValueError(f"Unsupported backend {eff_backend!r} (expected 'track_a' or 'lean').")
+        try:
+            sess = tracett_core.Session(max_turns=128, smt_timeout_ms=5000, backend=eff_backend)
+        except Exception as exc:
+            if eff_backend == "lean":
+                raise RuntimeError(
+                    f"Failed to initialize Lean 4 backend: {exc} "
+                    "(ensure Lean 4 is installed and built via `cd lean && lake build`)."
+                ) from exc
+            raise
         known_holes: dict[str, dict[str, Any]] = {}
         for cmd in prob["setup_cmds"]:
             rep = sess.step_str(cmd)
             if rep.startswith("FAIL"):
-                raise ValueError(f"Setup command failed: {cmd!r} -> {rep!r}")
+                raise ValueError(f"Setup command failed on backend={eff_backend!r}: {cmd!r} -> {rep!r}")
             if cmd.startswith("GOAL "):
                 sp = _split_top_level(cmd[5:].strip(), ":")
                 if sp:
@@ -1380,14 +1633,16 @@ class WorkbenchState:
                         "ctx": [],
                         "status": "open",
                     }
+        self.backend = eff_backend
         self.session = sess
-        self.problem = prob
+        self.problem = {**prob, "backend": eff_backend}
         self.flat_history = list(sess.snapshot_tokens())
         self.turn_log = []
         self.known_holes = known_holes
+        kernel_label = "Lean 4 MetaM" if eff_backend == "lean" else "Rust Track-A"
         self.last_event = {
             "kind": "init",
-            "title": "Problem loaded into Zone 1",
+            "title": f"Problem loaded into Zone 1 ({kernel_label})",
             "detail": prob.get("description", "Ready for your first command or a model suggestion."),
             "flash_z3": False,
             "pop_z2": False,
@@ -1396,10 +1651,11 @@ class WorkbenchState:
         return self.get_state()
 
     def reset(self) -> dict[str, Any]:
-        return self.load_problem(self.problem)
+        return self.load_problem(self.problem, backend=self.backend)
 
     def execute_command(self, cmd_str: str | None = None, cmd_tokens: list[int] | None = None) -> dict[str, Any]:
         t0 = time.time()
+        focus_before = self.session.focus
         if cmd_tokens is not None:
             toks = [int(t) for t in cmd_tokens if int(t) != NEWLINE_ID]
             cmd_text = tracett_core.py_detokenize(toks)
@@ -1438,19 +1694,23 @@ class WorkbenchState:
             # Rebuild known holes from Zone-1 GOAL + surviving Zone-3 OK [...] replies
             self._rebuild_known_holes(snap_parsed)
         else:
-            for g in _parse_ok_goal_headers(rep_text):
-                self.known_holes[g["id"]] = {**g, "status": "open"}
-            # Mark any hole closed by TRY / CALL ?h / QED
+            spawned = _parse_ok_goal_headers(rep_text)
             if rep_text.startswith("OK"):
+                # Mark hole refined/closed by TRY / CALL ?h / INTRO / IND / RW / UNFOLD
                 m_try = re.match(r"(?:TRY|CALL)\s+(\?\d+)\s*:=", cmd_text)
                 if m_try and m_try.group(1) in self.known_holes:
                     self.known_holes[m_try.group(1)]["status"] = "solved"
+                elif cmd_text == "INTRO" or cmd_text.startswith(("IND ", "RW ", "UNFOLD ")):
+                    if focus_before is not None and f"?{focus_before}" in self.known_holes:
+                        self.known_holes[f"?{focus_before}"]["status"] = "solved"
+            for g in spawned:
+                self.known_holes[g["id"]] = {**g, "status": "open"}
             if is_qed:
                 for h in self.known_holes.values():
                     h["status"] = "solved"
 
         wit_eval = None
-        if "WIT [" in rep_text:
+        if self.backend == "track_a" and "WIT [" in rep_text:
             wit_eval = evaluate_wit_counterexample(
                 snap_parsed["zone1"], snap_parsed["zone2"], snap_parsed["zone3"], rep_text
             )
@@ -1507,12 +1767,18 @@ class WorkbenchState:
         for e in snap_parsed["zone3"]:
             if e["kind"] != "turn":
                 continue
-            for g in _parse_ok_goal_headers(e["reply"]):
-                holes[g["id"]] = {**g, "status": "open"}
+            spawned = _parse_ok_goal_headers(e["reply"])
             if e["reply"].startswith("OK"):
                 m_try = re.match(r"(?:TRY|CALL)\s+(\?\d+)\s*:=", e["cmd"])
                 if m_try and m_try.group(1) in holes:
                     holes[m_try.group(1)]["status"] = "solved"
+                elif e["cmd"] == "INTRO" or e["cmd"].startswith(("IND ", "RW ", "UNFOLD ")):
+                    for hid, h in holes.items():
+                        if h["status"] == "open":
+                            h["status"] = "solved"
+                            break
+            for g in spawned:
+                holes[g["id"]] = {**g, "status": "open"}
         self.known_holes = holes
 
     def _build_scope_entries(self, snap_parsed: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1540,13 +1806,20 @@ class WorkbenchState:
         if focus_id is not None:
             fh = self.known_holes.get(f"?{focus_id}")
             if fh:
-                for idx, ctype in enumerate(fh.get("ctx", [])):
+                for idx, centry in enumerate(fh.get("ctx", [])):
+                    sp_c = _split_top_level(centry, ":")
+                    if sp_c:
+                        sigil = sp_c[0].strip()
+                        raw_ty = sp_c[1].strip()
+                    else:
+                        sigil = f"${idx}"
+                        raw_ty = centry
                     scope.append(
                         {
-                            "sigil": f"${idx}",
+                            "sigil": sigil,
                             "kind": "Ctx Var",
-                            "type": pretty_print_term(_parse_single_expr(ctype), []),
-                            "desc": f"Local goal context variable ${idx}",
+                            "type": raw_ty,
+                            "desc": pretty_print_term(_parse_single_expr(raw_ty), []),
                         }
                     )
         # 4. Open holes ?h
@@ -1629,10 +1902,12 @@ class WorkbenchState:
 
         assert self.model_manager is not None
         return {
+            "backend": self.backend,
             "problem": {
                 "id": self.problem.get("id", ""),
                 "title": self.problem.get("title", ""),
                 "family": self.problem.get("family", ""),
+                "backend": self.problem.get("backend", self.backend),
                 "description": self.problem.get("description", ""),
                 "setup_cmds": self.problem.get("setup_cmds", []),
                 "walkthrough_len": len(wt),
@@ -1739,6 +2014,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             random_pick=bool(body.get("random", False)),
                             setup_cmds=body.get("setup_cmds"),
                             title=body.get("title"),
+                            backend=body.get("backend") or None,
                         )
                         self._send_json(res)
                         return

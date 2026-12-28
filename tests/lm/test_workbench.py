@@ -164,11 +164,16 @@ def test_http_api_and_cpu_model_suggestion_smoke(tmp_path: Path) -> None:
 
         # 2. Catalog & initial state
         cat = json.loads(_get("/api/catalog"))
-        assert len(cat["worked_examples"]) == 4
+        assert len(cat["worked_examples"]) == 9
+        by_id = {ex["id"]: ex for ex in cat["worked_examples"]}
+        assert by_id["spec_6_1"]["backend"] == "track_a"
+        assert by_id["spec_6_6"]["backend"] == "lean"
+        assert by_id["spec_6_9"]["backend"] == "lean"
         assert len(cat["checkpoints"]) == 3
 
         st = json.loads(_get("/api/state"))
         assert st["problem"]["id"] == "spec_6_1"
+        assert st["backend"] == "track_a"
 
         # 3. Live logit mask endpoint
         m0 = _post("/api/session/mask", {"tokens": []})
@@ -222,6 +227,141 @@ def test_http_api_and_cpu_model_suggestion_smoke(tmp_path: Path) -> None:
         # 6. Unload cleanly
         unloaded = _post("/api/model/unload", {})
         assert unloaded["loaded_model"]["name"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=2)
+
+
+def test_track_b_pretty_printer_and_tactic_bans() -> None:
+    track_b_examples = [ex for ex in SPEC_WORKED_EXAMPLES if ex.get("backend") == "lean"]
+    assert {ex["id"] for ex in track_b_examples} == {"spec_6_2", "spec_6_3", "spec_6_6", "spec_6_7", "spec_6_9"}
+
+    for ex in track_b_examples:
+        for cmd in ex["setup_cmds"]:
+            h = pretty_print_cmd(cmd)
+            assert h and not h.startswith("("), f"Unexpected raw output for {cmd!r}: {h!r}"
+        for step in ex["walkthrough"]:
+            h = pretty_print_cmd(step["cmd"])
+            assert h, f"Empty pretty output for {step['cmd']!r}"
+
+    # Spot-check Track-B tactic and term pretty renderings
+    assert "intro()" in pretty_print_cmd("INTRO")
+    assert "induction($0)" in pretty_print_cmd("IND $0")
+    assert "rewrite($2)" in pretty_print_cmd("RW $2")
+    assert "rewrite($2, occ=1)" in pretty_print_cmd("RW $2 N1")
+    assert "unfold(L0)" in pretty_print_cmd("UNFOLD L0")
+    assert "unfold(L0 in $2)" in pretty_print_cmd("UNFOLD L0 $2")
+    assert "refl" in pretty_print_cmd("TRY ?2 := refl")
+
+    # Tactic-form BAN renderings
+    ban_ind = pretty_print_cmd("BAN ?1 := IND $0 FAIL E_UNIF")
+    assert "BANNED ?1:" in ban_ind and "induction($0)" in ban_ind and "E_UNIF" in ban_ind
+    ban_rw = pretty_print_cmd("BAN ?3 := RW $2 FAIL E_UNIF")
+    assert "BANNED ?3:" in ban_rw and "rewrite($2)" in ban_rw
+    ban_unf = pretty_print_cmd("BAN ?2 := UNFOLD L0 $1 FAIL E_UNIF")
+    assert "BANNED ?2:" in ban_unf and "unfold(L0 in $1)" in ban_unf
+    assert "BANNED ?1:" in pretty_print_reply("BAN ?1 := IND $0 FAIL E_UNIF")
+
+    # Track-B terms: List, nil, cons, len, map, fold, Reach, Inv, succ, elim, negative int
+    assert "List<Nat>" in pretty_print_cmd("GOAL ?0 : (pi (List Nat) (Eq _ (len ^0) (len (map (lam Nat (succ ^0)) ^0))))")
+    assert "[]<Nat>" in pretty_print_cmd("GOAL ?0 : (Eq _ (cons N1 (nil Nat)) (nil Nat))")
+    assert "::" in pretty_print_cmd("GOAL ?0 : (Eq _ (cons N1 (nil Nat)) (nil Nat))")
+    assert "Inv(" in pretty_print_cmd("GOAL ?0 : (Inv _ L0 (int <-1>) (lam Int (Le (int N0) ^0)))")
+    assert "-1" in pretty_print_cmd("GOAL ?0 : (Inv _ L0 (int <-1>) (lam Int (Le (int N0) ^0)))")
+    assert "Reach(" in pretty_print_cmd("GOAL ?0 : (-> (Reach _ L0 (int N0) (int N1)) Top)")
+    assert "fold(" in pretty_print_cmd("EVAL (fold (lam Nat (lam Nat (add ^1 ^0))) N0 (nil Nat))")
+    assert "elim(" in pretty_print_cmd("TRY ?0 := (elim (lam Nat Nat) $0 N0 (lam Nat (lam Nat ^0)))")
+
+
+def test_track_b_lean_workbench_example_6_6_and_all_presets(tmp_path: Path) -> None:
+    st = WorkbenchState(root_dir=tmp_path, checkpoints_dir=tmp_path)
+
+    # 1. Example 6.6 full end-to-end replay via WorkbenchState on backend='lean'
+    s0 = st.load_problem_by_ref(source="spec", problem_id="spec_6_6")
+    assert s0["backend"] == "lean"
+    assert s0["problem"]["backend"] == "lean"
+    assert len(s0["snapshot"]["zone1"]) == 2
+    assert s0["focus"] == 0
+
+    # Verify Track-B tactics (IND=18, RW=19, UNFOLD=20) are legal in logit_mask on Lean session!
+    m_open = st.get_mask([])
+    assert 18 in m_open["legal_ids"] and 19 in m_open["legal_ids"] and 20 in m_open["legal_ids"]
+
+    ex66 = next(ex for ex in SPEC_WORKED_EXAMPLES if ex["id"] == "spec_6_6")
+    # Step through INTRO -> IND $0 -> TRY ?2 := refl -> RW $2 (FAIL E_UNIF) -> BACK ?1 (BAN)
+    st.execute_command(ex66["walkthrough"][0]["cmd"])  # INTRO
+    st.execute_command(ex66["walkthrough"][1]["cmd"])  # IND $0
+    st.execute_command(ex66["walkthrough"][2]["cmd"])  # TRY ?2 := refl
+    s_fail = st.execute_command(ex66["walkthrough"][3]["cmd"])  # RW $2 -> FAIL E_UNIF
+    assert s_fail["last_event"]["kind"] == "fail"
+    assert s_fail["last_event"]["reply"] == "FAIL E_UNIF"
+    assert s_fail["last_event"]["wit_eval"] is None  # Track-A shadow eval disabled on lean!
+
+    # Check scope decoder parsed `$0 : Nat` cleanly
+    ctx_sigils = {sc["sigil"]: sc["type"] for sc in s_fail["scope"] if sc["kind"] == "Ctx Var"}
+    assert ctx_sigils.get("$0") == "Nat"
+
+    s_back = st.execute_command(ex66["walkthrough"][4]["cmd"])  # BACK ?1
+    assert s_back["last_event"]["flash_z3"] is True
+    assert s_back["last_event"]["reply"] == "BAN ?1 := IND $0 FAIL E_UNIF"
+    assert "BANNED ?1:" in s_back["last_event"]["reply_human"]
+    assert s_back["focus"] == 1
+
+    # Finish Example 6.6 -> QED
+    for step in ex66["walkthrough"][5:]:
+        s_end = st.execute_command(step["cmd"])
+    assert s_end["succeeded"] is True
+    assert s_end["terminated"] is True
+    assert s_end["tracked_axiom_count"] == 0
+    assert s_end["backend"] == "lean"
+
+    # 2. Replay Examples 6.2, 6.3, 6.7, and 6.9 end-to-end on backend='lean'
+    for pid, expected_axioms in (("spec_6_2", 0), ("spec_6_3", 1), ("spec_6_7", 0), ("spec_6_9", 0)):
+        ex = next(e for e in SPEC_WORKED_EXAMPLES if e["id"] == pid)
+        st.load_problem_by_ref(source="spec", problem_id=pid)
+        for step in ex["walkthrough"]:
+            cur_s = st.execute_command(step["cmd"])
+        assert cur_s["succeeded"] is True, f"{pid} did not reach QED"
+        assert cur_s["tracked_axiom_count"] == expected_axioms
+        assert cur_s["last_event"]["wit_eval"] is None
+
+    # 3. Custom Lean problem & HTTP API backend roundtrip
+    server, _ = create_workbench_server(host="127.0.0.1", port=0, root_dir=tmp_path, checkpoints_dir=tmp_path)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _post(path: str, payload: dict) -> dict:
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        res_load = _post(
+            "/api/problem/load",
+            {
+                "source": "custom",
+                "title": "Lean Refl",
+                "backend": "lean",
+                "setup_cmds": ["GOAL ?0 : (pi Nat (Eq _ ^0 ^0))"],
+            },
+        )
+        assert res_load["backend"] == "lean"
+        assert res_load["focus"] == 0
+        m_lean = _post("/api/session/mask", {"tokens": []})
+        assert 18 in m_lean["legal_ids"]  # IND legal on Lean backend
+        _post("/api/session/step", {"cmd": "INTRO"})
+        _post("/api/session/step", {"cmd": "TRY ?1 := refl"})
+        res_qed = _post("/api/session/step", {"cmd": "QED"})
+        assert res_qed["succeeded"] is True
+        assert res_qed["backend"] == "lean"
     finally:
         server.shutdown()
         server.server_close()
