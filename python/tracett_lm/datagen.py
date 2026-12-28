@@ -1845,6 +1845,8 @@ def extract_sft_segments(
     cmds: list[str],
     rolled_back_weight: float = 0.0,
     trace_format: str = "three_zone",
+    backend: str = "track_a",
+    wit_policy: str = "all",
 ) -> list[tuple[list[int], list[float]]]:
     """Replay `cmds` through a fresh `tracett_core.Session` and extract Stage-1 SFT segments.
 
@@ -1854,11 +1856,21 @@ def extract_sft_segments(
       - `three_zone_no_wit`: identical to `three_zone`, stripping `WIT [ ... ]` from replies.
       - `flat_cot`: single continuous chronological `<BOS> ... <EOS>` transcript with no Zone-3
         truncation and identical per-command loss weights (`0.0` on framing/Z1/replies/rolled-back).
+    Supports `backend="track_a"` or `"lean"` and `wit_policy="all"|"latest_<k>"|"none"`.
     """
     if trace_format not in TRACE_FORMATS:
         raise ValueError(f"Unknown trace_format: {trace_format!r}; expected one of {TRACE_FORMATS}")
+    latest_k: int | None = None
+    if wit_policy == "all":
+        pass
+    elif wit_policy == "none":
+        pass
+    elif wit_policy.startswith("latest_") and wit_policy[7:].isdigit():
+        latest_k = int(wit_policy[7:])
+    else:
+        raise ValueError(f"Unknown wit_policy: {wit_policy!r}")
 
-    sess = tracett_core.Session()
+    sess = tracett_core.Session(backend=backend)
     z1: list[_ZoneEntry] = []
     z2: list[_ZoneEntry] = []
     z3: list[_ZoneEntry] = []
@@ -2048,10 +2060,20 @@ def extract_sft_segments(
         # <Z2> + Zone 2 (root BANs and previously trained mid-branch LEARNs: all weight 0.0)
         toks.append(TOK_Z2)
         wts.append(0.0)
+        total_bans = sum(1 for e in seg_z2 if e.kind == "ban") + sum(
+            1 for e in seg_z3 if e.kind == "ban"
+        )
+        ban_seen = 0
         for e in seg_z2:
             et = _entry_tokens(e)
+            ew = [0.0] * len(et)
+            if e.kind == "ban":
+                ban_idx = ban_seen
+                ban_seen += 1
+                if latest_k is not None and ban_idx + latest_k < total_bans:
+                    et, ew = _strip_wit_tokens_and_weights(et, ew)
             toks.extend(et)
-            wts.extend([0.0] * len(et))
+            wts.extend(ew)
 
         # <Z3> + Zone 3
         toks.append(TOK_Z3)
@@ -2059,8 +2081,13 @@ def extract_sft_segments(
         for e in seg_z3:
             if e.kind == "ban":
                 et = _entry_tokens(e)
+                ew = [0.0] * len(et)
+                ban_idx = ban_seen
+                ban_seen += 1
+                if latest_k is not None and ban_idx + latest_k < total_bans:
+                    et, ew = _strip_wit_tokens_and_weights(et, ew)
                 toks.extend(et)
-                wts.extend([0.0] * len(et))
+                wts.extend(ew)
                 continue
 
             if e.eid in seen_eids:
@@ -2092,7 +2119,7 @@ def extract_sft_segments(
             toks.append(TOK_EOS)
             wts.append(1.0)
 
-        if trace_format == "three_zone_no_wit":
+        if trace_format == "three_zone_no_wit" or wit_policy == "none":
             toks, wts = _strip_wit_tokens_and_weights(toks, wts)
 
         assert len(toks) == len(wts)

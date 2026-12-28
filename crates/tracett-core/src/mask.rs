@@ -660,6 +660,9 @@ fn mask_term_position(
 fn advance_parent_frame(stack: &mut [FrameKind], local_depth: &mut usize, code_let_depth: &mut usize) {
     if let Some(top) = stack.last_mut() {
         match top {
+            FrameKind::Empty => {
+                *top = FrameKind::App { count: 1 };
+            }
             FrameKind::Type { done }
             | FrameKind::BvWidthOnly { done }
             | FrameKind::IntLit { done }

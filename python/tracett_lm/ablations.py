@@ -189,6 +189,8 @@ def evaluate_policy_batched(
     device: str | torch.device = "cuda",
     seed: int = 42,
     return_outcomes: bool = False,
+    backend: str = "track_a",
+    wit_policy: str = "all",
 ) -> dict[str, Any]:
     """Evaluate a policy across `problems` in GPU/CPU-batched chunks."""
     all_groups: list[list[EpisodeRollout]] = []
@@ -210,6 +212,8 @@ def evaluate_policy_batched(
             strip_wit=strip_wit,
             flat_cot=flat_cot,
             seed=seed + start,
+            backend=backend,
+            wit_policy=wit_policy,
         )
         for p, g in zip(chunk, groups):
             all_groups.append(g)
@@ -545,17 +549,25 @@ def evaluate_forced_recovery_condition(
     temperature: float = 0.0,
     top_p: float = 0.95,
     max_turns: int = 14,
+    max_cmd_tokens: int = 140,
     batch_problems: int = 10,
     device: str | torch.device = "cuda",
     seed: int = 42,
     return_outcomes: bool = False,
+    backend: str = "track_a",
+    wit_policy: str = "all",
 ) -> dict[str, Any]:
-    """Run one (entry × condition) arm of Experiment 05/06/07 Forced-Recovery Ablation."""
+    """Run one (entry × condition) arm of Experiment 05/06/07/09 Forced-Recovery Ablation."""
     assert entry in ("post_back", "pre_back")
-    assert condition in ("three_zone_wit", "three_zone_no_wit", "flat_cot")
+    assert condition in ("three_zone_wit", "three_zone_no_wit", "three_zone_latest_1", "flat_cot")
 
     strip_wit = condition == "three_zone_no_wit"
     flat_cot = condition == "flat_cot"
+    eff_wit_policy = wit_policy
+    if condition == "three_zone_latest_1" and eff_wit_policy == "all":
+        eff_wit_policy = "latest_1"
+    elif condition == "three_zone_no_wit" and eff_wit_policy == "all":
+        eff_wit_policy = "none"
     prefix_key = "post_back_cmds" if entry == "post_back" else "pre_back_cmds"
 
     probs = [
@@ -563,7 +575,7 @@ def evaluate_forced_recovery_condition(
             "id": it["id"],
             "family": it["family"],
             "setup_cmds": it["setup_cmds"],
-            "forced_prefix_cmds": it[prefix_key],
+            "forced_prefix_cmds": it.get(prefix_key, it.get("forced_prefix_cmds", [])),
         }
         for it in items
     ]
@@ -589,7 +601,7 @@ def evaluate_forced_recovery_condition(
             group_size=k,
             device=device,
             max_turns=max_turns,
-            max_cmd_tokens=140,
+            max_cmd_tokens=max_cmd_tokens,
             temperature=temperature,
             top_p=top_p,
             use_mask=True,
@@ -597,6 +609,8 @@ def evaluate_forced_recovery_condition(
             flat_cot=flat_cot,
             allow_back_in_flat=True,
             seed=seed + start,
+            backend=backend,
+            wit_policy=eff_wit_policy,
         )
         for it, g in zip(chunk_it, groups):
             all_groups.append(g)

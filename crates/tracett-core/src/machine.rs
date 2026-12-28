@@ -1934,6 +1934,10 @@ impl SearchMachine {
 
     /// Build the live 3-zone token snapshot: `<BOS> Zone1 <Z2> Zone2 <Z3> Zone3 [<EOS>]`,
     /// honoring `self.config.wit_policy` (`All` | `Latest(k)` | `None`).
+    ///
+    /// Under `WitPolicy::Latest(k)`, the latest `k` `WIT`-bearing entries across Zone 2
+    /// and Zone 3 (both `BAN` tombstones and diagnostic `FAIL ... WIT` turns) retain their
+    /// `WIT [ ... ]` payload while older entries have their `WIT` stripped.
     pub fn snapshot_tokens(&self) -> Vec<Token> {
         let mut out = Vec::new();
         out.push(Token::Bos);
@@ -1941,29 +1945,45 @@ impl SearchMachine {
             append_zone_entry(e, false, &mut out);
         }
         out.push(Token::Z2);
-        let z2_total_bans = self
-            .zone2
-            .iter()
-            .filter(|e| matches!(e, ZoneEntry::Ban { .. }))
-            .count();
-        let mut z2_ban_seen = 0usize;
+        let entry_has_wit = |e: &ZoneEntry| match e {
+            ZoneEntry::Ban { ban_tokens } => ban_tokens.contains(&Token::Wit),
+            ZoneEntry::Turn { reply_tokens, .. } => reply_tokens.contains(&Token::Wit),
+        };
+        let total_wits = self.zone2.iter().filter(|e| entry_has_wit(e)).count()
+            + self.zone3.iter().filter(|z| entry_has_wit(&z.entry)).count();
+        let mut wit_seen = 0usize;
         for e in &self.zone2 {
-            let strip = match (self.config.wit_policy, e) {
-                (WitPolicy::All, _) => false,
-                (WitPolicy::None, _) => true,
-                (WitPolicy::Latest(k), ZoneEntry::Ban { .. }) => {
-                    let ban_idx = z2_ban_seen;
-                    z2_ban_seen += 1;
-                    ban_idx + k < z2_total_bans
+            let strip = match self.config.wit_policy {
+                WitPolicy::All => false,
+                WitPolicy::None => true,
+                WitPolicy::Latest(k) => {
+                    if entry_has_wit(e) {
+                        let idx = wit_seen;
+                        wit_seen += 1;
+                        idx + k < total_wits
+                    } else {
+                        false
+                    }
                 }
-                (WitPolicy::Latest(_), ZoneEntry::Turn { .. }) => false,
             };
             append_zone_entry(e, strip, &mut out);
         }
         out.push(Token::Z3);
-        let strip_z3 = matches!(self.config.wit_policy, WitPolicy::None);
         for z in &self.zone3 {
-            append_zone_entry(&z.entry, strip_z3, &mut out);
+            let strip = match self.config.wit_policy {
+                WitPolicy::All => false,
+                WitPolicy::None => true,
+                WitPolicy::Latest(k) => {
+                    if entry_has_wit(&z.entry) {
+                        let idx = wit_seen;
+                        wit_seen += 1;
+                        idx + k < total_wits
+                    } else {
+                        false
+                    }
+                }
+            };
+            append_zone_entry(&z.entry, strip, &mut out);
         }
         if self.succeeded {
             out.push(Token::Eos);

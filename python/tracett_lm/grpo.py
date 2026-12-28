@@ -20,6 +20,7 @@ Implements Spec Section 7 & PROJECT_HANDOFF Section 4/6:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import dataclasses
 from dataclasses import dataclass, field
@@ -598,6 +599,8 @@ def collect_batched_rollouts(
     allow_back_in_flat: bool = False,
     seed: int = 0,
     smt_timeout_ms: int = 3000,
+    backend: str = "track_a",
+    wit_policy: str = "all",
 ) -> list[list[EpisodeRollout]]:
     """Collect `group_size` rollouts per problem using batched left-padded KV-cache decoding.
 
@@ -631,6 +634,8 @@ def collect_batched_rollouts(
             sess = tracett_core.Session(
                 max_turns=max(128, max_turns + len(setup_cmds) + len(forced_prefix_cmds) + 4),
                 smt_timeout_ms=smt_timeout_ms,
+                backend=backend,
+                wit_policy=wit_policy,
             )
             for cmd in setup_cmds:
                 rep = sess.step_str(cmd)
@@ -807,17 +812,33 @@ def collect_batched_rollouts(
                     )
                 next_logits_cpu = step_logits[:, -1, :].float().cpu()
 
-            # Step each active session with its sampled command
-            for bi, tr in enumerate(active):
-                tr.record_turn(
-                    prompt_tokens=prompts[bi],
-                    cmd_prefix=cmd_prefixes[bi],
-                    old_logprobs=cmd_logprobs[bi],
-                    packed_masks=cmd_masks[bi],
-                    emitted_nl=emitted_nl[bi],
-                    turn_temperature=turn_temps[bi],
-                    max_turns=max_turns,
-                )
+            # Step each active session with its sampled command (parallelized across warm Lean pool)
+            if backend == "lean" and len(active) > 1:
+                def _step_one(bi_tr: tuple[int, _EpisodeTracker]) -> None:
+                    bi, tr = bi_tr
+                    tr.record_turn(
+                        prompt_tokens=prompts[bi],
+                        cmd_prefix=cmd_prefixes[bi],
+                        old_logprobs=cmd_logprobs[bi],
+                        packed_masks=cmd_masks[bi],
+                        emitted_nl=emitted_nl[bi],
+                        turn_temperature=turn_temps[bi],
+                        max_turns=max_turns,
+                    )
+
+                with ThreadPoolExecutor(max_workers=min(4, len(active))) as pool:
+                    list(pool.map(_step_one, enumerate(active)))
+            else:
+                for bi, tr in enumerate(active):
+                    tr.record_turn(
+                        prompt_tokens=prompts[bi],
+                        cmd_prefix=cmd_prefixes[bi],
+                        old_logprobs=cmd_logprobs[bi],
+                        packed_masks=cmd_masks[bi],
+                        emitted_nl=emitted_nl[bi],
+                        turn_temperature=turn_temps[bi],
+                        max_turns=max_turns,
+                    )
     finally:
         raw_model.train(was_training)
 

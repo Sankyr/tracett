@@ -271,6 +271,8 @@ partial def betaIotaNorm (e : Expr) : MetaM Expr := do
     if rebuilt.isAppOfArity ``TraceTT.natAdd 2 then
       let a := args[0]!
       let b := args[1]!
+      if let (some ka, some kb) := (closedNatVal? a, closedNatVal? b) then
+        return if ka + kb == 0 then Expr.const ``Nat.zero [] else mkNatLit (ka + kb)
       if let some 0 := closedNatVal? a then
         return b
       if a.isAppOfArity ``Nat.succ 1 then
@@ -278,13 +280,16 @@ partial def betaIotaNorm (e : Expr) : MetaM Expr := do
         return mkApp (Expr.const ``Nat.succ []) inner
       if let some k := closedNatVal? a then
         if k > 0 then
-          let pred := if k == 1 then Expr.const ``Nat.zero [] else mkNatLit (k - 1)
-          let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) pred b)
-          return mkApp (Expr.const ``Nat.succ []) inner
+          let mut cur := b
+          for _ in [0:k] do
+            cur := mkApp (Expr.const ``Nat.succ []) cur
+          return cur
     -- Nat.mul left-constructor ι-rules
     if rebuilt.isAppOfArity ``TraceTT.natMul 2 then
       let a := args[0]!
       let b := args[1]!
+      if let (some ka, some kb) := (closedNatVal? a, closedNatVal? b) then
+        return if ka * kb == 0 then Expr.const ``Nat.zero [] else mkNatLit (ka * kb)
       if let some 0 := closedNatVal? a then
         return Expr.const ``Nat.zero []
       if a.isAppOfArity ``Nat.succ 1 then
@@ -777,23 +782,21 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           return .ok (← mkAppM ``TraceTT.listConcat #[a, b])
         else return .error "E_TYPE"
 
-      -- General function application `(f a1 ... ak)` with bidirectional expected-type propagation!
+      -- General function application `(f a1 ... ak)` with bidirectional expected-type propagation & strict arg typecheck!
       let .ok fn ← elabSTerm ec head | return .error "E_TYPE"
       let mut cur := fn
       let mut fnTy ← inferType fn
       for idx in [1:items.size] do
         let fnTyW ← whnf fnTy
-        let argExp? := match fnTyW with
-          | .forallE _ dom _ _ => some dom
-          | _ => none
-        let argRes ← elabSTerm ec items[idx]! argExp?
+        let .forallE _ dom body _ := fnTyW | return .error "E_TYPE"
+        let argRes ← elabSTerm ec items[idx]! (some dom)
         match argRes with
         | .error e => return .error e
         | .ok arg =>
+          let argTy ← inferType arg
+          if !(← isDefEq argTy dom) then return .error "E_TYPE"
           cur := mkApp cur arg
-          fnTy ← match fnTyW with
-            | .forallE _ _ body _ => pure (body.instantiate1 arg)
-            | _ => inferType cur
+          fnTy := body.instantiate1 arg
       return .ok cur
 
     | _ =>
@@ -802,17 +805,15 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       let mut fnTy ← inferType fn
       for idx in [1:items.size] do
         let fnTyW ← whnf fnTy
-        let argExp? := match fnTyW with
-          | .forallE _ dom _ _ => some dom
-          | _ => none
-        let argRes ← elabSTerm ec items[idx]! argExp?
+        let .forallE _ dom body _ := fnTyW | return .error "E_TYPE"
+        let argRes ← elabSTerm ec items[idx]! (some dom)
         match argRes with
         | .error e => return .error e
         | .ok arg =>
+          let argTy ← inferType arg
+          if !(← isDefEq argTy dom) then return .error "E_TYPE"
           cur := mkApp cur arg
-          fnTy ← match fnTyW with
-            | .forallE _ _ body _ => pure (body.instantiate1 arg)
-            | _ => inferType cur
+          fnTy := body.instantiate1 arg
       return .ok cur
 
 -- ============================================================================
@@ -1316,8 +1317,8 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
         if !(← isProp gTy) then return Except.error "E_TYPE"
         let bodyPiTy ← mkArrow p (← mkArrow q gTy)
         let bodyPiMVar ← mkFreshExprMVar (some bodyPiTy)
-        let pf := mkApp4 (Expr.const ``And.elim []) p q gTy bodyPiMVar
-        cur.mvarId.assign (mkApp pf (Expr.fvar targetFv))
+        let pf ← mkAppOptM ``And.elim #[some p, some q, some gTy, some bodyPiMVar, some (Expr.fvar targetFv)]
+        cur.mvarId.assign pf
         let (pFv, mv1) ← bodyPiMVar.mvarId!.intro1P
         let (qFv, mv2) ← mv1.intro1P
         return Except.ok (pFv, qFv, mv2)
@@ -2029,7 +2030,7 @@ def runServer : MetaM Unit := do
       match sessions.get? sid with
       | some sess =>
         setMCtx sess.mctx
-        let out ← try execQueryGoal sess catch _ => pure "ERR query_failed"
+        let out ← withCurrHeartbeats do try execQueryGoal sess catch _ => pure "ERR query_failed"
         stdout.putStrLn out
         stdout.flush
       | none =>
@@ -2041,7 +2042,7 @@ def runServer : MetaM Unit := do
       match sessions.get? sid with
       | some sess =>
         setMCtx sess.mctx
-        let (sess', reply) ← try execAcceptOracle sess hid catch _ => pure (sess, "FAIL E_TYPE")
+        let (sess', reply) ← withCurrHeartbeats do try execAcceptOracle sess hid catch _ => pure (sess, "FAIL E_TYPE")
         let sess'' := { sess' with mctx := ← getMCtx }
         sessions := sessions.insert sid sess''
         stdout.putStrLn (fmtMetaReply sess'' reply)
@@ -2056,7 +2057,7 @@ def runServer : MetaM Unit := do
       match sessions.get? sid with
       | some sess =>
         setMCtx sess.mctx
-        let (sess', reply) ← try execAcceptOracleLemma sess lid propStr catch _ => pure (sess, "FAIL E_TYPE")
+        let (sess', reply) ← withCurrHeartbeats do try execAcceptOracleLemma sess lid propStr catch _ => pure (sess, "FAIL E_TYPE")
         let sess'' := { sess' with mctx := ← getMCtx }
         sessions := sessions.insert sid sess''
         stdout.putStrLn (fmtMetaReply sess'' reply)
@@ -2070,7 +2071,7 @@ def runServer : MetaM Unit := do
       match sessions.get? sid with
       | some sess =>
         setMCtx sess.mctx
-        let (sess', reply) ← try execStep sess cmdStr catch _ => pure (sess, "FAIL E_TYPE")
+        let (sess', reply) ← withCurrHeartbeats do try execStep sess cmdStr catch _ => pure (sess, "FAIL E_TYPE")
         let sess'' := { sess' with mctx := ← getMCtx }
         sessions := sessions.insert sid sess''
         stdout.putStrLn (fmtMetaReply sess'' reply)

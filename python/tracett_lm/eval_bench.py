@@ -87,6 +87,8 @@ def solve_problem(
     use_mask: bool = True,
     seed: int = 0,
     smt_timeout_ms: int = 5000,
+    backend: str = "track_a",
+    wit_policy: str = "all",
 ) -> dict[str, Any]:
     """Run one interactive 3-zone rollout against ``tracett_core.Session``.
 
@@ -123,6 +125,8 @@ def solve_problem(
     session = tracett_core.Session(
         max_turns=max(128, max_turns + len(setup_cmds) + 4),
         smt_timeout_ms=smt_timeout_ms,
+        backend=backend,
+        wit_policy=wit_policy,
     )
     for cmd in setup_cmds:
         reply = session.step_str(cmd)
