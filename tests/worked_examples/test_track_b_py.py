@@ -230,3 +230,73 @@ def test_wit_policy_recency_bounded_py() -> None:
     assert "<1E>))))) FAIL E_TEST WIT [" in snap_l1
     assert "<1F>))))) FAIL E_TEST\n" in snap_l1
     assert run_two_fails("none").count("WIT [") == 0
+
+
+def test_ind_eq_ground_eqtype_literal_discrimination_py() -> None:
+    """Spec Section 4.3 Priority 2: unequal ground EqType literals close in 1 step (0 subgoals)."""
+    ground_goals = [
+        # Nat literal != literal (must close in 1 step, NOT peel succ 5 times!)
+        "GOAL ?0 : (-> (Eq _ N5 N7) Bot)",
+        # Int literal != literal (same sign, must close in 1 step, NOT peel ineg!)
+        "GOAL ?0 : (-> (Eq _ (int <-2>) (int <-5>)) Bot)",
+        # List Nat ground unequal literals (same outer cons, must close in 1 step!)
+        "GOAL ?0 : (-> (Eq _ (cons N1 (nil Nat)) (cons N2 (nil Nat))) Bot)",
+        # Non-dependent sig ground unequal pair literals
+        "GOAL ?0 : (-> (Eq (sig Nat Bool) (pair N1 true) (pair N1 false)) Bot)",
+    ]
+    for goal in ground_goals:
+        sess = tracett_core.Session(backend="lean")
+        _step_masked(sess, goal, "OK")
+        assert sess.step_str("INTRO").startswith("OK")
+        # Must close immediately with plain "OK" (0 subgoals spawned)!
+        _step_masked(sess, "IND $0", "OK")
+        _step_masked(sess, "QED", "OK")
+        assert sess.succeeded is True
+        assert sess.tracked_axiom_count == 0
+
+
+def test_ind_eq_sig_pair_injectivity_nondep_and_dep_py() -> None:
+    """Spec Section 4.3 Item 4: `sig` `pair` injectivity (non-dep -> 2 eqs; dep -> fst eq iff a1 != a2)."""
+    # 1. Non-dependent `sig Nat Bool`: spawns both fst & snd equalities
+    sess = tracett_core.Session(backend="lean")
+    _step_masked(
+        sess,
+        "GOAL ?0 : (pi Nat (pi Bool (pi Nat (pi Bool (-> (Eq (sig Nat Bool) (pair ^3 ^2) (pair ^1 ^0)) (And (Eq _ ^3 ^1) (Eq _ ^2 ^0)))))))",
+        "OK",
+    )
+    for _ in range(5):
+        assert sess.step_str("INTRO").startswith("OK")
+    rep = sess.step_str("IND $4")
+    assert rep.startswith("OK [ [ $5 : (Eq _ $0 $2) ; $6 : (Eq _ $1 $3) ; ] ?6 :"), rep
+    _step_masked(sess, "TRY ?6 := (pair $5 $6)", "OK")
+    _step_masked(sess, "QED", "OK")
+    assert sess.succeeded is True
+    assert sess.tracked_axiom_count == 0
+
+    # 2. Dependent `sig Nat (Eq _ ^0 N0)`: a1 != a2 spawns 1 fst equality
+    sess_dep = tracett_core.Session(backend="lean")
+    _step_masked(
+        sess_dep,
+        "GOAL ?0 : (pi Nat (pi Nat (pi (Eq _ ^1 N0) (pi (Eq _ ^1 N0) (-> (Eq (sig Nat (Eq _ ^0 N0)) (pair ^3 ^1) (pair ^2 ^0)) (Eq _ ^3 ^2))))))",
+        "OK",
+    )
+    for _ in range(5):
+        assert sess_dep.step_str("INTRO").startswith("OK")
+    rep_dep = sess_dep.step_str("IND $4")
+    assert rep_dep.startswith("OK [ [ $5 : (Eq _ $0 $1) ; ] ?6 :"), rep_dep
+    _step_masked(sess_dep, "TRY ?6 := $5", "OK")
+    _step_masked(sess_dep, "QED", "OK")
+    assert sess_dep.succeeded is True
+    assert sess_dep.tracked_axiom_count == 0
+
+    # 3. Dependent `sig` with a1 === a2 must return FAIL E_UNSUP (preventing vacuous refl)
+    sess_dep_vac = tracett_core.Session(backend="lean")
+    _step_masked(
+        sess_dep_vac,
+        "GOAL ?0 : (pi Nat (pi (-> (Eq _ ^0 N0) Nat) (pi (-> (Eq _ ^1 N0) Nat) (-> (Eq (sig Nat (-> (Eq _ ^0 N0) Nat)) (pair ^2 ^1) (pair ^2 ^0)) (Eq _ ^2 ^2)))))",
+        "OK",
+    )
+    for _ in range(4):
+        assert sess_dep_vac.step_str("INTRO").startswith("OK")
+    assert sess_dep_vac.step_str("IND $3") == "FAIL E_UNSUP"
+

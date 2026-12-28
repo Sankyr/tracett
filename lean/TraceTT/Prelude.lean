@@ -204,6 +204,29 @@ def intPosInj {P : Sort v} {a b : Nat} (e : Int.ofNat a = Int.ofNat b) (k : a = 
   cases e; exact k rfl
 def intNegInj {P : Sort v} {a b : Nat} (e : Int.negSucc a = Int.negSucc b) (k : a = b → P) : P := by
   cases e; exact k rfl
+def psigmaNonDepInj {α : Sort u} {β : Sort v} {P : Sort w}
+    {a1 a2 : α} {b1 b2 : β}
+    (e : @PSigma.mk α (fun _ => β) a1 b1 = @PSigma.mk α (fun _ => β) a2 b2)
+    (k : a1 = a2 → b1 = b2 → P) : P := by
+  cases e; exact k rfl rfl
+def psigmaDepFstInj {α : Sort u} {β : α → Sort v} {P : Sort w}
+    {a1 a2 : α} {b1 : β a1} {b2 : β a2}
+    (e : @PSigma.mk α β a1 b1 = @PSigma.mk α β a2 b2)
+    (k : a1 = a2 → P) : P := by
+  cases e; exact k rfl
+
+-- DecidableEq for non-dependent `sig` (`PSigma (fun _ : α => β)`) used by `IND $k` ground `EqType` discrimination
+instance {α : Type u} {β : Type v} [DecidableEq α] [DecidableEq β] :
+    DecidableEq (PSigma (fun _ : α => β)) := fun p q =>
+  match p, q with
+  | ⟨a1, b1⟩, ⟨a2, b2⟩ =>
+    if ha : a1 = a2 then
+      if hb : b1 = b2 then
+        isTrue (by subst ha; subst hb; rfl)
+      else
+        isFalse (fun h => hb (by cases h; rfl))
+    else
+      isFalse (fun h => ha (by cases h; rfl))
 
 -- ============================================================================
 -- 8. Phase 5.0–5.2 Exit-Gate Definitional & Decidability Checks (`rfl`)

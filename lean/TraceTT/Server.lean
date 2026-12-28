@@ -570,14 +570,26 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
 
       -- (Eq T lhs rhs)
       if h == "Eq" && items.size == 4 then
-        let .ok lhs ← elabSTerm ec items[2]! | return .error "E_TYPE"
-        let lhsTy ← inferType lhs
-        let .ok rhs ← elabSTerm ec items[3]! (some lhsTy) | return .error "E_TYPE"
         match items[1]! with
-        | .atom "_" => return .ok (← mkEq lhs rhs)
+        | .atom "_" =>
+          match ← elabSTerm ec items[2]! with
+          | .ok lhs =>
+            let lhsTy ← inferType lhs
+            let .ok rhs ← elabSTerm ec items[3]! (some lhsTy) | return .error "E_TYPE"
+            return .ok (← mkEq lhs rhs)
+          | .error _ =>
+            let .ok rhs ← elabSTerm ec items[3]! | return .error "E_TYPE"
+            let rhsTy ← inferType rhs
+            let .ok lhs ← elabSTerm ec items[2]! (some rhsTy) | return .error "E_TYPE"
+            return .ok (← mkEq lhs rhs)
         | tSt =>
           let .ok t ← elabSTerm ec tSt | return .error "E_TYPE"
+          let .ok lhs ← elabSTerm ec items[2]! (some t) | return .error "E_TYPE"
+          let lhsTy ← inferType lhs
           if !(← isDefEq lhsTy t) then return .error "E_TYPE"
+          let .ok rhs ← elabSTerm ec items[3]! (some t) | return .error "E_TYPE"
+          let rhsTy ← inferType rhs
+          if !(← isDefEq rhsTy t) then return .error "E_TYPE"
           return .ok (← mkEq lhs rhs)
 
       -- (sym eq), (trans eq1 eq2), (cong f eq)
@@ -983,6 +995,15 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
           withLocalDeclD `x args[0]! fun fv =>
             printExprV11 { pc with locFVars := pc.locFVars.push fv.fvarId! } (mkApp pred fv)
       return s!"(sig {domS} {bodyS})"
+    if e.isAppOfArity ``PSigma.mk 4 || e.isAppOfArity ``And.intro 4 then
+      let args := e.getAppArgs
+      return s!"(pair {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``PSigma.fst 3 || e.isAppOfArity ``And.left 3 then
+      let args := e.getAppArgs
+      return s!"(fst {← printExprV11 pc args[2]!})"
+    if e.isAppOfArity ``PSigma.snd 3 || e.isAppOfArity ``And.right 3 then
+      let args := e.getAppArgs
+      return s!"(snd {← printExprV11 pc args[2]!})"
     let fn := e.getAppFn
     let args := e.getAppArgs
     let fnS ← printExprV11 pc fn
@@ -1378,9 +1399,22 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
         let gTy ← cur.mvarId.getType
         let lhs' ← betaIotaNorm lhs
         let rhs' ← betaIotaNorm rhs
+        -- Priority 1: vacuous `lhs' ≡ rhs'` -> E_UNIF
         if ← isDefEq lhs' rhs' then
           return Except.error "E_UNIF"
         let alphaW ← whnf alpha
+        -- Priority 2: Ground `EqType` literal discrimination closes immediately with 0 subgoals!
+        let eqNorm ← mkEq lhs' rhs'
+        if !containsAnyFVar eqNorm cur.ctxFVars then
+          if let some inst ← synthInstance? (mkApp (Expr.const ``Decidable []) eqNorm) then
+            let decVal ← whnf (mkApp2 (Expr.const ``Decidable.decide []) eqNorm inst)
+            if decVal.isConstOf ``Bool.false then
+              let notEq ← mkAppOptM ``of_decide_eq_false #[some eqNorm, some inst, some (← mkEqRefl (Expr.const ``Bool.false []))]
+              let falsePf := mkApp notEq (Expr.fvar targetFv)
+              let pf ← mkAppOptM ``False.elim #[some gTy, some falsePf]
+              cur.mvarId.assign pf
+              return Except.ok (none : Option (Array (FVarId × Expr) × MVarId))
+        -- Priority 3 & 4: Constructor discrimination & injectivity
         -- (a) List A discrimination & injectivity
         if alphaW.isAppOfArity ``List 1 then
           let elemTy := alphaW.appArg!
@@ -1469,17 +1503,52 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
             cur.mvarId.assign pf
             let (fvs, mv) ← introManyP injPiMVar.mvarId! 1
             return Except.ok (some (fvs, mv))
-        -- (e) Ground Decidable Eq contradiction fallback
-        let eqNorm ← mkEq lhs' rhs'
-        if !containsAnyFVar eqNorm cur.ctxFVars then
-          if let some inst ← synthInstance? (mkApp (Expr.const ``Decidable []) eqNorm) then
-            let decVal ← whnf (mkApp2 (Expr.const ``Decidable.decide []) eqNorm inst)
-            if decVal.isConstOf ``Bool.false then
-              let notEq ← mkAppOptM ``of_decide_eq_false #[some eqNorm, some inst, some (← mkEqRefl (Expr.const ``Bool.false []))]
-              let falsePf := mkApp notEq (Expr.fvar targetFv)
-              let pf ← mkAppOptM ``False.elim #[some gTy, some falsePf]
+        -- (e) `sig` (`PSigma`) pair injectivity (non-dependent -> 2 eqs; dependent -> fst eq iff a1 ≢ a2)
+        if alphaW.isAppOfArity ``PSigma 2 then
+          if lhs'.isAppOfArity ``PSigma.mk 4 && rhs'.isAppOfArity ``PSigma.mk 4 then
+            let sigArgs := alphaW.getAppArgs
+            let aTy := sigArgs[0]!
+            let pred := sigArgs[1]!
+            let lArgs := lhs'.getAppArgs
+            let rArgs := rhs'.getAppArgs
+            let a1 := lArgs[2]!
+            let b1 := lArgs[3]!
+            let a2 := rArgs[2]!
+            let b2 := rArgs[3]!
+            match pred with
+            | .lam _ _ body _ =>
+              if !body.hasLooseBVars then
+                let eqA ← mkEq a1 a2
+                let eqB ← mkEq b1 b2
+                let injPiTy ← mkArrow eqA (← mkArrow eqB gTy)
+                let injPiMVar ← mkFreshExprMVar (some injPiTy)
+                let pf ← mkAppOptM ``TraceTT.psigmaNonDepInj
+                  #[some aTy, some body, some gTy, some a1, some a2, some b1, some b2, some (Expr.fvar targetFv), some injPiMVar]
+                cur.mvarId.assign pf
+                let (fvs, mv) ← introManyP injPiMVar.mvarId! 2
+                return Except.ok (some (fvs, mv))
+              else
+                if ← isDefEq a1 a2 then
+                  return Except.error "E_UNSUP"
+                let eqA ← mkEq a1 a2
+                let injPiTy ← mkArrow eqA gTy
+                let injPiMVar ← mkFreshExprMVar (some injPiTy)
+                let pf ← mkAppOptM ``TraceTT.psigmaDepFstInj
+                  #[some aTy, some pred, some gTy, some a1, some a2, some b1, some b2, some (Expr.fvar targetFv), some injPiMVar]
+                cur.mvarId.assign pf
+                let (fvs, mv) ← introManyP injPiMVar.mvarId! 1
+                return Except.ok (some (fvs, mv))
+            | _ =>
+              if ← isDefEq a1 a2 then
+                return Except.error "E_UNSUP"
+              let eqA ← mkEq a1 a2
+              let injPiTy ← mkArrow eqA gTy
+              let injPiMVar ← mkFreshExprMVar (some injPiTy)
+              let pf ← mkAppOptM ``TraceTT.psigmaDepFstInj
+                #[some aTy, some pred, some gTy, some a1, some a2, some b1, some b2, some (Expr.fvar targetFv), some injPiMVar]
               cur.mvarId.assign pf
-              return Except.ok none
+              let (fvs, mv) ← introManyP injPiMVar.mvarId! 1
+              return Except.ok (some (fvs, mv))
         return Except.error "E_UNSUP"
       match res with
       | .error e => return (sess, s!"FAIL {e}")
