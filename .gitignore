@@ -2,6 +2,9 @@
 /target
 **/*.rs.bk
 
+# Lean 4
+lean/.lake/
+
 # Python
 .venv/
 __pycache__/

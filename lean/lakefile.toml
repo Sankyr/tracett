@@ -1,0 +1,11 @@
+name = "tracett"
+version = "0.1.0"
+defaultTargets = ["TraceTT", "tracett-lean"]
+
+[[lean_lib]]
+name = "TraceTT"
+
+[[lean_exe]]
+name = "tracett-lean"
+root = "TraceTT.Server"
+supportInterpreter = true

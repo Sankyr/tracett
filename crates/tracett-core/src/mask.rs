@@ -2,6 +2,7 @@
 //! (Spec Section 7). Eliminates syntax/canonical/`E_TERM` waste before sampling.
 
 use crate::ast::MAX_HEX_DIGITS;
+use crate::backend::BackendKind;
 use crate::machine::{HoleStatus, SearchMachine};
 use crate::parser::token_to_code_op;
 use crate::vocab::{Token, USED_VOCAB_SIZE, VOCAB_SIZE};
@@ -59,6 +60,11 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
             ] {
                 mask[op as usize] = true;
             }
+            if machine.backend_kind == BackendKind::Lean {
+                mask[Token::Ind as usize] = true;
+                mask[Token::Rw as usize] = true;
+                mask[Token::Unfold as usize] = true;
+            }
         }
         return mask;
     }
@@ -70,6 +76,68 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
         Token::Qed | Token::Intro => {
             if rest.is_empty() {
                 mask[Token::Newline as usize] = true;
+            }
+        }
+        Token::Ind if machine.backend_kind == BackendKind::Lean => {
+            // IND $j
+            if rest.is_empty() {
+                let d = machine.active_ctx_len();
+                for j in 0..d.min(16) {
+                    mask[Token::Ctx0 as usize + j] = true;
+                }
+                if d > 16 {
+                    mask[Token::CtxPlus as usize] = true;
+                }
+            } else if is_complete_addr(rest) {
+                mask[Token::Newline as usize] = true;
+            }
+        }
+        Token::Rw if machine.backend_kind == BackendKind::Lean => {
+            // RW Term [ PosLit ]
+            if is_complete_term(rest) {
+                mask[Token::Newline as usize] = true;
+                for n in 1..=15 {
+                    mask[Token::N0 as usize + n] = true;
+                }
+                mask[Token::LAngle as usize] = true;
+            } else if let Some(after_t) = skip_complete_term(rest) {
+                if is_complete_pos_lit(after_t) {
+                    mask[Token::Newline as usize] = true;
+                }
+            } else {
+                mask_term_position(machine, rest, TermCtx::OpenNoHoles, false, &mut mask);
+            }
+        }
+        Token::Unfold if machine.backend_kind == BackendKind::Lean => {
+            // UNFOLD (Lk | @k) [ $j ]
+            if rest.is_empty() {
+                for lem in machine.defined_lemmas() {
+                    if lem < 16 {
+                        mask[Token::Lem0 as usize + lem] = true;
+                    } else {
+                        mask[Token::LemPlus as usize] = true;
+                    }
+                }
+                for s in machine.live_slots() {
+                    if s < 16 {
+                        mask[Token::Slot0 as usize + s] = true;
+                    } else {
+                        mask[Token::SlotPlus as usize] = true;
+                    }
+                }
+            } else if let Some(after_target) = skip_complete_addr(rest) {
+                if after_target.is_empty() {
+                    mask[Token::Newline as usize] = true;
+                    let d = machine.active_ctx_len();
+                    for j in 0..d.min(16) {
+                        mask[Token::Ctx0 as usize + j] = true;
+                    }
+                    if d > 16 {
+                        mask[Token::CtxPlus as usize] = true;
+                    }
+                } else if is_complete_addr(after_target) {
+                    mask[Token::Newline as usize] = true;
+                }
             }
         }
         Token::Goal => {
@@ -454,6 +522,10 @@ fn mask_term_position(
             ] {
                 mask[tok as usize] = true;
             }
+            if machine.backend_kind == BackendKind::Lean {
+                mask[Token::Nil as usize] = true;
+                mask[Token::Elim as usize] = true;
+            }
             allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask);
             // Underscore/Decide/Refl cannot be function head
             mask[Token::Underscore as usize] = false;
@@ -644,6 +716,15 @@ fn allow_general_term_start(
         Token::Code, Token::Run, Token::Cost, Token::Eqv,
     ] {
         mask[tok as usize] = true;
+    }
+    if machine.backend_kind == BackendKind::Lean {
+        for tok in [
+            Token::List, Token::Cons, Token::Len, Token::Get, Token::Set,
+            Token::Map, Token::Fold, Token::Zip, Token::Slice,
+            Token::StepRel, Token::Reach, Token::Inv,
+        ] {
+            mask[tok as usize] = true;
+        }
     }
     allow_nat_lit_start(mask);
 

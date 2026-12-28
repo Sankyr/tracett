@@ -1,8 +1,9 @@
 //! PyO3 / maturin bindings (`tracett_core`) exposing the TraceTT v1.0-alpha
 //! Rust Track-A kernel, 3-zone machine, tokenizer, and LL(2) logit mask to Python.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use ::tracett_core::backend::BackendKind;
 use ::tracett_core::machine::{MachineConfig, SearchMachine};
 use ::tracett_core::mask::compute_logit_mask;
 use ::tracett_core::printer::{reply_to_string, reply_tokens};
@@ -18,16 +19,33 @@ pub struct PySession {
 #[pymethods]
 impl PySession {
     #[new]
-    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431))]
-    fn new(non_mutating_cap: usize, max_turns: usize, smt_timeout_ms: u32, fuzz_seed: u64) -> Self {
-        Self {
-            inner: SearchMachine::new(MachineConfig {
-                non_mutating_cap,
-                max_turns,
-                smt_timeout_ms,
-                fuzz_seed,
-            }),
-        }
+    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431, backend="track_a"))]
+    fn new(
+        non_mutating_cap: usize,
+        max_turns: usize,
+        smt_timeout_ms: u32,
+        fuzz_seed: u64,
+        backend: &str,
+    ) -> PyResult<Self> {
+        let backend_kind = match backend {
+            "track_a" => BackendKind::TrackA,
+            "lean" => BackendKind::Lean,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown backend `{}` (expected 'track_a' or 'lean')",
+                    other
+                )));
+            }
+        };
+        let inner = SearchMachine::try_new(MachineConfig {
+            backend: backend_kind,
+            non_mutating_cap,
+            max_turns,
+            smt_timeout_ms,
+            fuzz_seed,
+        })
+        .map_err(PyRuntimeError::new_err)?;
+        Ok(Self { inner })
     }
 
     /// Execute a command given as text and return the canonical reply string.
@@ -79,7 +97,15 @@ impl PySession {
 
     #[getter]
     fn tracked_axiom_count(&self) -> usize {
-        self.inner.state.tracked_axioms.len()
+        self.inner.tracked_axiom_count()
+    }
+
+    #[getter]
+    fn backend(&self) -> &'static str {
+        match self.inner.backend_kind {
+            BackendKind::TrackA => "track_a",
+            BackendKind::Lean => "lean",
+        }
     }
 
     #[getter]

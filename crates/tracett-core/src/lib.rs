@@ -1,6 +1,7 @@
-//! TraceTT v1.0-alpha Track-A Rust Verification Kernel & 3-Zone Search Machine.
+//! TraceTT v1.0-alpha Track-A Rust Verification Kernel, Track-B Lean 4 Backend & 3-Zone Search Machine.
 
 pub mod ast;
+pub mod backend;
 pub mod check;
 pub mod core_term;
 pub mod eval;

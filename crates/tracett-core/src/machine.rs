@@ -3,6 +3,7 @@
 //! strict DFS `FOCUS`, tree-scoped `@`-slots, and local cuts (Spec Section 4.4).
 
 use crate::ast::*;
+use crate::backend::{BackendKind, BackendStepMeta, KernelBackend, LeanBackend};
 use crate::check::*;
 use crate::core_term::*;
 use crate::eval::*;
@@ -84,7 +85,11 @@ pub struct FailDiag {
 #[derive(Debug, Clone)]
 enum BanRhsCore {
     Term(CoreTerm),
+    SurfaceTerm(SurfaceTerm),
     Intro,
+    Ind(usize),
+    Rw(SurfaceTerm, Option<num_bigint::BigUint>),
+    Unfold(SlotOrLemma, Option<usize>),
     OpaqueOracle,
 }
 
@@ -98,6 +103,7 @@ enum CommitKind {
         is_cut: bool,
         cut_hole: Option<usize>,
         is_opaque: bool,
+        surface_ban: Option<(SurfaceTerm, Option<SurfaceTerm>)>,
     },
     TryRefinement {
         hole: usize,
@@ -108,6 +114,7 @@ enum CommitKind {
 #[derive(Debug, Clone)]
 struct CommitInfo {
     pre_state: KernelState,
+    lean_mark: Option<usize>,
     kind: CommitKind,
 }
 
@@ -131,6 +138,7 @@ struct Z3Entry {
 
 #[derive(Debug, Clone)]
 pub struct MachineConfig {
+    pub backend: BackendKind,
     pub non_mutating_cap: usize,
     pub max_turns: usize,
     pub smt_timeout_ms: u32,
@@ -140,6 +148,7 @@ pub struct MachineConfig {
 impl Default for MachineConfig {
     fn default() -> Self {
         Self {
+            backend: BackendKind::TrackA,
             non_mutating_cap: DEFAULT_NON_MUTATING_CAP,
             max_turns: DEFAULT_MAX_TURNS,
             smt_timeout_ms: DEFAULT_SMT_TIMEOUT_MS,
@@ -148,9 +157,13 @@ impl Default for MachineConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SearchMachine {
     pub config: MachineConfig,
+    pub backend_kind: BackendKind,
+    lean_backend: Option<Box<dyn KernelBackend>>,
+    next_lean_mark: usize,
+    lean_tracked_axioms: usize,
     /// Permanent closed lemmas (Zone 1 before GOAL, Zone 2 after GOAL). Never rolled back.
     pub lemmas: BTreeMap<usize, Binding>,
     pub state: KernelState,
@@ -173,8 +186,21 @@ impl Default for SearchMachine {
 
 impl SearchMachine {
     pub fn new(config: MachineConfig) -> Self {
-        Self {
+        Self::try_new(config).expect("failed to initialize TraceTT kernel backend")
+    }
+
+    pub fn try_new(config: MachineConfig) -> Result<Self, String> {
+        let backend_kind = config.backend;
+        let lean_backend: Option<Box<dyn KernelBackend>> = match backend_kind {
+            BackendKind::TrackA => None,
+            BackendKind::Lean => Some(Box::new(LeanBackend::new()?)),
+        };
+        Ok(Self {
             config,
+            backend_kind,
+            lean_backend,
+            next_lean_mark: 1,
+            lean_tracked_axioms: 0,
             lemmas: BTreeMap::new(),
             state: KernelState::default(),
             zone1: Vec::new(),
@@ -185,6 +211,35 @@ impl SearchMachine {
             total_turns: 0,
             terminated: false,
             succeeded: false,
+        })
+    }
+
+    pub fn new_with_backend(mut config: MachineConfig, backend: Box<dyn KernelBackend>) -> Self {
+        let backend_kind = backend.kind();
+        config.backend = backend_kind;
+        Self {
+            config,
+            backend_kind,
+            lean_backend: Some(backend),
+            next_lean_mark: 1,
+            lean_tracked_axioms: 0,
+            lemmas: BTreeMap::new(),
+            state: KernelState::default(),
+            zone1: Vec::new(),
+            zone2: Vec::new(),
+            zone3: Vec::new(),
+            history: Vec::new(),
+            consecutive_non_mutating: 0,
+            total_turns: 0,
+            terminated: false,
+            succeeded: false,
+        }
+    }
+
+    pub fn tracked_axiom_count(&self) -> usize {
+        match self.backend_kind {
+            BackendKind::TrackA => self.state.tracked_axioms.len(),
+            BackendKind::Lean => self.lean_tracked_axioms,
         }
     }
 
@@ -255,6 +310,13 @@ impl SearchMachine {
                 Cmd::Call(CallTail::Bind { target: SlotOrLemma::Lemma(_), .. }) => {}
                 _ => return self.push_fail(cmd_toks, ErrCode::Term, None),
             }
+        }
+
+        if self.backend_kind == BackendKind::Lean {
+            return match cmd {
+                Cmd::Back(target) => self.exec_back(cmd_toks, target),
+                other => self.step_cmd_lean(other, cmd_toks),
+            };
         }
 
         match cmd {
@@ -463,6 +525,7 @@ impl SearchMachine {
             entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
             commit: Some(CommitInfo {
                 pre_state,
+                lean_mark: None,
                 kind: CommitKind::TryRefinement {
                     hole: cur_id,
                     ban_rhs: BanRhsCore::Intro,
@@ -533,6 +596,7 @@ impl SearchMachine {
                 entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
                 commit: Some(CommitInfo {
                     pre_state,
+                    lean_mark: None,
                     kind: CommitKind::SlotStep {
                         owner_hole: cur_id,
                         slot,
@@ -541,6 +605,7 @@ impl SearchMachine {
                         is_cut: true,
                         cut_hole: Some(cut_hole),
                         is_opaque: false,
+                        surface_ban: None,
                     },
                 }),
                 fail_diag: None,
@@ -567,6 +632,7 @@ impl SearchMachine {
             entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
             commit: Some(CommitInfo {
                 pre_state,
+                lean_mark: None,
                 kind: CommitKind::SlotStep {
                     owner_hole: cur_id,
                     slot,
@@ -575,6 +641,7 @@ impl SearchMachine {
                     is_cut: false,
                     cut_hole: None,
                     is_opaque: false,
+                    surface_ban: None,
                 },
             }),
             fail_diag: None,
@@ -660,6 +727,7 @@ impl SearchMachine {
             entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
             commit: Some(CommitInfo {
                 pre_state,
+                lean_mark: None,
                 kind: CommitKind::TryRefinement {
                     hole: cur_id,
                     ban_rhs: BanRhsCore::Term(cterm),
@@ -738,6 +806,7 @@ impl SearchMachine {
                             entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
                             commit: Some(CommitInfo {
                                 pre_state,
+                                lean_mark: None,
                                 kind: CommitKind::TryRefinement {
                                     hole: cur_id,
                                     ban_rhs: BanRhsCore::OpaqueOracle,
@@ -855,6 +924,7 @@ impl SearchMachine {
                                     entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
                                     commit: Some(CommitInfo {
                                         pre_state,
+                                        lean_mark: None,
                                         kind: CommitKind::SlotStep {
                                             owner_hole: cur_id,
                                             slot,
@@ -863,6 +933,7 @@ impl SearchMachine {
                                             is_cut: false,
                                             cut_hole: None,
                                             is_opaque: true,
+                                            surface_ban: None,
                                         },
                                     }),
                                     fail_diag: None,
@@ -1061,6 +1132,7 @@ impl SearchMachine {
 
         let commit = self.zone3[cut_idx].commit.clone().unwrap();
         let pre_state = commit.pre_state;
+        let lean_mark = commit.lean_mark;
         let suffix = &self.zone3[cut_idx..];
 
         // 1. Select single winning FAIL turn in truncated suffix (priority: E_CONF/E_TEST > non-E_TERM > E_TERM)
@@ -1093,38 +1165,58 @@ impl SearchMachine {
         // 2. Build BanBody and filter WIT
         let (body, target_hole, blame_slot): (BanBody, usize, Option<(usize, CoreTerm, Option<usize>)>) =
             match &commit.kind {
-                CommitKind::SlotStep { owner_hole, slot, ty, rhs, is_cut, cut_hole, is_opaque } => {
-                    let surviving_slots = &pre_state.holes[owner_hole].slots;
-                    let ty_surf = cap_term(&compact_to_surface(ty, surviving_slots, &discarded_slots), BAN_TOKEN_BUDGET);
-                    let rhs_surf = if *is_opaque {
-                        SurfaceTerm::Wildcard
-                    } else if *is_cut {
-                        // Solved cut -> def, unsolved/pending cut -> `_`
-                        if let Some(ch) = cut_hole {
-                            if let Some(HoleInfo { status: HoleStatus::Solved { term }, .. }) = self.state.holes.get(ch) {
-                                cap_term(&compact_to_surface(term, surviving_slots, &discarded_slots), BAN_TOKEN_BUDGET)
+                CommitKind::SlotStep { owner_hole, slot, ty, rhs, is_cut, cut_hole, is_opaque, surface_ban } => {
+                    if let Some((ref s_ty, ref s_rhs)) = surface_ban {
+                        let ty_surf = cap_term(s_ty, BAN_TOKEN_BUDGET);
+                        let rhs_surf = if *is_opaque {
+                            SurfaceTerm::Wildcard
+                        } else if let Some(sr) = s_rhs {
+                            cap_term(sr, BAN_TOKEN_BUDGET)
+                        } else {
+                            SurfaceTerm::Wildcard
+                        };
+                        (
+                            BanBody::Slot { slot: *slot, ty: ty_surf, rhs: rhs_surf },
+                            *owner_hole,
+                            Some((*slot, ty.clone(), *cut_hole)),
+                        )
+                    } else {
+                        let surviving_slots = &pre_state.holes[owner_hole].slots;
+                        let ty_surf = cap_term(&compact_to_surface(ty, surviving_slots, &discarded_slots), BAN_TOKEN_BUDGET);
+                        let rhs_surf = if *is_opaque {
+                            SurfaceTerm::Wildcard
+                        } else if *is_cut {
+                            // Solved cut -> def, unsolved/pending cut -> `_`
+                            if let Some(ch) = cut_hole {
+                                if let Some(HoleInfo { status: HoleStatus::Solved { term }, .. }) = self.state.holes.get(ch) {
+                                    cap_term(&compact_to_surface(term, surviving_slots, &discarded_slots), BAN_TOKEN_BUDGET)
+                                } else {
+                                    SurfaceTerm::Wildcard
+                                }
                             } else {
                                 SurfaceTerm::Wildcard
                             }
+                        } else if let Some(def) = rhs {
+                            cap_term(&compact_to_surface(def, surviving_slots, &discarded_slots), BAN_TOKEN_BUDGET)
                         } else {
                             SurfaceTerm::Wildcard
-                        }
-                    } else if let Some(def) = rhs {
-                        cap_term(&compact_to_surface(def, surviving_slots, &discarded_slots), BAN_TOKEN_BUDGET)
-                    } else {
-                        SurfaceTerm::Wildcard
-                    };
-                    (
-                        BanBody::Slot { slot: *slot, ty: ty_surf, rhs: rhs_surf },
-                        *owner_hole,
-                        Some((*slot, ty.clone(), *cut_hole)),
-                    )
+                        };
+                        (
+                            BanBody::Slot { slot: *slot, ty: ty_surf, rhs: rhs_surf },
+                            *owner_hole,
+                            Some((*slot, ty.clone(), *cut_hole)),
+                        )
+                    }
                 }
                 CommitKind::TryRefinement { hole, ban_rhs } => {
                     let surviving_slots = &pre_state.holes[hole].slots;
                     let rhs_surf = match ban_rhs {
                         BanRhsCore::Intro => BanRhs::Intro,
+                        BanRhsCore::Ind(ctx) => BanRhs::Ind(*ctx),
+                        BanRhsCore::Rw(eq, occ) => BanRhs::Rw(cap_term(eq, BAN_TOKEN_BUDGET), occ.clone()),
+                        BanRhsCore::Unfold(target, ctx) => BanRhs::Unfold(*target, *ctx),
                         BanRhsCore::OpaqueOracle => BanRhs::Term(SurfaceTerm::Wildcard),
+                        BanRhsCore::SurfaceTerm(s) => BanRhs::Term(cap_term(s, BAN_TOKEN_BUDGET)),
                         BanRhsCore::Term(t) => BanRhs::Term(cap_term(
                             &compact_to_surface(t, surviving_slots, &discarded_slots),
                             BAN_TOKEN_BUDGET,
@@ -1153,6 +1245,18 @@ impl SearchMachine {
         } else {
             Vec::new()
         };
+
+        // Restore external Lean backend mark atomically before mutating Rust state
+        if let Some(mid) = lean_mark {
+            if let Some(ref mut backend) = self.lean_backend {
+                match backend.restore_mark(mid) {
+                    Ok(meta) => {
+                        self.lean_tracked_axioms = meta.tracked_axioms;
+                    }
+                    Err(_) => return self.push_fail(cmd_toks, ErrCode::Term, None),
+                }
+            }
+        }
 
         let reply = Reply::Ban { body, err: ban_err, wit: ban_wit };
         let rep_toks = reply_tokens(&reply);
@@ -1197,6 +1301,268 @@ impl SearchMachine {
         });
         self.bump_mutating();
         reply
+    }
+
+    /// Execute a command via the external Lean 4 `MetaM` backend while preserving
+    /// TraceTT's unified 3-zone (`zone1`/`zone2`/`zone3`), `BACK`/`BAN`, and mask state.
+    fn step_cmd_lean(&mut self, cmd: Cmd, cmd_toks: Vec<Token>) -> Reply {
+        let needs_commit_mark = matches!(
+            &cmd,
+            Cmd::Intro
+                | Cmd::Ind { .. }
+                | Cmd::Rw { .. }
+                | Cmd::Unfold { .. }
+                | Cmd::Try { .. }
+                | Cmd::Step { .. }
+                | Cmd::Call(CallTail::SolveHole { .. })
+                | Cmd::Call(CallTail::Bind { target: SlotOrLemma::Slot(_), .. })
+        );
+
+        let cur_focus = self.state.focus;
+        if needs_commit_mark && cur_focus.is_none() {
+            return self.push_fail(cmd_toks, ErrCode::Term, None);
+        }
+
+        let pre_state = self.state.clone();
+        let mut saved_mark: Option<usize> = None;
+
+        if needs_commit_mark {
+            let mid = self.next_lean_mark;
+            self.next_lean_mark += 1;
+            let save_res = match self.lean_backend.as_mut() {
+                Some(b) => b.save_mark(mid),
+                None => Err("Lean backend not initialized".to_string()),
+            };
+            if save_res.is_err() {
+                return self.push_fail(cmd_toks, ErrCode::Term, None);
+            }
+            saved_mark = Some(mid);
+        }
+
+        let cmd_str = detokenize(&cmd_toks);
+        let step_res = match self.lean_backend.as_mut() {
+            Some(b) => b.step_cmd_str(&cmd_str),
+            None => Err("Lean backend not initialized".to_string()),
+        };
+        let step = match step_res {
+            Ok(s) => s,
+            Err(_) => return self.push_fail(cmd_toks, ErrCode::Term, None),
+        };
+
+        self.lean_tracked_axioms = step.meta.tracked_axioms;
+        let reply = step.reply;
+
+        match &reply {
+            Reply::Fail { err, wit } => {
+                let diag = if wit.is_empty() {
+                    None
+                } else {
+                    Some(WitDiag {
+                        wit: wit.clone(),
+                        d_wit: self.active_ctx_len(),
+                        src_hole: cur_focus.unwrap_or(usize::MAX),
+                        src_goal: CoreTerm::Top,
+                        peeled_pi_types: Vec::new(),
+                    })
+                };
+                return self.push_fail(cmd_toks, *err, diag);
+            }
+            Reply::Res(_) => {
+                let rep_toks = reply_tokens(&reply);
+                self.history.push((cmd_toks.clone(), rep_toks.clone()));
+                if self.state.goal_started {
+                    self.zone3.push(Z3Entry {
+                        entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
+                        commit: None,
+                        fail_diag: None,
+                    });
+                }
+                self.bump_non_mutating();
+                return reply;
+            }
+            Reply::Ban { .. } => {
+                // Lean server never emits BAN directly; BACK is handled locally.
+                return self.push_fail(cmd_toks, ErrCode::Term, None);
+            }
+            Reply::Ok(_) => {}
+        }
+
+        let rep_toks = reply_tokens(&reply);
+        self.history.push((cmd_toks.clone(), rep_toks.clone()));
+
+        match cmd {
+            Cmd::Learn { lemma, .. } => {
+                self.lemmas.insert(
+                    lemma,
+                    Binding { ty: CoreTerm::Top, def: Some(CoreTerm::Top), locked: false },
+                );
+                let entry = ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks };
+                if !self.state.goal_started {
+                    self.zone1.push(entry);
+                } else {
+                    self.zone2.push(entry);
+                }
+                self.bump_mutating();
+            }
+            Cmd::Goal { .. } => {
+                self.state.goal_started = true;
+                self.sync_lean_meta(&step.meta, cur_focus, None);
+                self.zone1.push(ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks });
+                self.bump_mutating();
+            }
+            Cmd::Qed => {
+                self.state.focus = step.meta.focus;
+                self.state.next_hole = step.meta.next_hole;
+                self.state.qed_done = step.meta.succeeded;
+                self.succeeded = step.meta.succeeded;
+                self.terminated = step.meta.succeeded;
+                self.zone3.push(Z3Entry {
+                    entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
+                    commit: None,
+                    fail_diag: None,
+                });
+                self.bump_mutating();
+            }
+            Cmd::Call(CallTail::Bind { target: SlotOrLemma::Lemma(lem), .. }) => {
+                self.lemmas.insert(
+                    lem,
+                    Binding { ty: CoreTerm::Top, def: None, locked: false },
+                );
+                let entry = ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks };
+                if !self.state.goal_started {
+                    self.zone1.push(entry);
+                } else {
+                    self.zone2.push(entry);
+                }
+                self.bump_mutating();
+            }
+            Cmd::Focus { .. } | Cmd::Call(CallTail::Discard { .. }) | Cmd::Eval { .. } => {
+                self.sync_lean_meta(&step.meta, cur_focus, None);
+                self.zone3.push(Z3Entry {
+                    entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
+                    commit: None,
+                    fail_diag: None,
+                });
+                self.bump_non_mutating();
+            }
+            other_mutating => {
+                let cur_id = cur_focus.unwrap();
+                let mut added_slot: Option<(usize, bool)> = None;
+                let kind = match other_mutating {
+                    Cmd::Intro => CommitKind::TryRefinement {
+                        hole: cur_id,
+                        ban_rhs: BanRhsCore::Intro,
+                    },
+                    Cmd::Ind { ctx } => CommitKind::TryRefinement {
+                        hole: cur_id,
+                        ban_rhs: BanRhsCore::Ind(ctx),
+                    },
+                    Cmd::Rw { eq, occ } => CommitKind::TryRefinement {
+                        hole: cur_id,
+                        ban_rhs: BanRhsCore::Rw(eq, occ),
+                    },
+                    Cmd::Unfold { target, ctx } => CommitKind::TryRefinement {
+                        hole: cur_id,
+                        ban_rhs: BanRhsCore::Unfold(target, ctx),
+                    },
+                    Cmd::Try { hole, term } => CommitKind::TryRefinement {
+                        hole,
+                        ban_rhs: BanRhsCore::SurfaceTerm(term),
+                    },
+                    Cmd::Call(CallTail::SolveHole { hole, .. }) => CommitKind::TryRefinement {
+                        hole,
+                        ban_rhs: BanRhsCore::OpaqueOracle,
+                    },
+                    Cmd::Step { slot, ty, rhs } => {
+                        let cut_hole = match rhs {
+                            SurfaceTerm::Hole(h) => Some(h),
+                            _ => None,
+                        };
+                        let is_cut = cut_hole.is_some();
+                        added_slot = Some((slot, is_cut));
+                        CommitKind::SlotStep {
+                            owner_hole: cur_id,
+                            slot,
+                            ty: CoreTerm::Top,
+                            rhs: None,
+                            is_cut,
+                            cut_hole,
+                            is_opaque: false,
+                            surface_ban: Some((ty, if is_cut { None } else { Some(rhs) })),
+                        }
+                    }
+                    Cmd::Call(CallTail::Bind { target: SlotOrLemma::Slot(slot), arg, .. }) => {
+                        added_slot = Some((slot, false));
+                        CommitKind::SlotStep {
+                            owner_hole: cur_id,
+                            slot,
+                            ty: CoreTerm::Top,
+                            rhs: None,
+                            is_cut: false,
+                            cut_hole: None,
+                            is_opaque: true,
+                            surface_ban: Some((arg, None)),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.sync_lean_meta(&step.meta, cur_focus, added_slot);
+                self.zone3.push(Z3Entry {
+                    entry: ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks },
+                    commit: Some(CommitInfo {
+                        pre_state,
+                        lean_mark: saved_mark,
+                        kind,
+                    }),
+                    fail_diag: None,
+                });
+                self.bump_mutating();
+            }
+        }
+
+        reply
+    }
+
+    fn sync_lean_meta(
+        &mut self,
+        meta: &BackendStepMeta,
+        prev_focus: Option<usize>,
+        added_slot: Option<(usize, bool)>,
+    ) {
+        let mut inherited_slots = prev_focus
+            .and_then(|pf| self.state.holes.get(&pf).map(|h| h.slots.clone()))
+            .unwrap_or_default();
+        if let Some((slot, locked)) = added_slot {
+            inherited_slots.insert(
+                slot,
+                Binding { ty: CoreTerm::Top, def: None, locked },
+            );
+            if let Some(pf) = prev_focus {
+                if let Some(h) = self.state.holes.get_mut(&pf) {
+                    h.slots.insert(
+                        slot,
+                        Binding { ty: CoreTerm::Top, def: None, locked },
+                    );
+                    h.touched = true;
+                }
+            }
+        }
+        self.state.focus = meta.focus;
+        self.state.next_hole = meta.next_hole;
+        if let Some(fid) = meta.focus {
+            let entry = self.state.holes.entry(fid).or_insert_with(|| HoleInfo {
+                id: fid,
+                parent: prev_focus,
+                parent_cut_slot: None,
+                ctx: vec![CoreTerm::Top; meta.ctx_len],
+                goal: CoreTerm::Top,
+                status: HoleStatus::Open,
+                slots: inherited_slots,
+                touched: false,
+            });
+            entry.ctx = vec![CoreTerm::Top; meta.ctx_len];
+            entry.status = HoleStatus::Open;
+        }
     }
 
     /// Close `hole_id` with `solved_term`, propagate up to ancestors/cuts, and advance DFS focus.
