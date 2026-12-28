@@ -8,7 +8,8 @@
 
 ## 1. Current Repository State & Settled Empirical Decisions (Do Not Re-Litigate)
 
-- **Workspace:** `/home/samek/projects/TraceTT` (`main` at `be822e2`, all **122+ tests green**: `29` Rust + `93` CPU Python; Track-A differential fuzzing gate `100K` ground + `20K` quantified passed with `0` discrepancies).
+- **Workspace:** `/home/samek/projects/TraceTT` (`main` at `9ea1db2`, Phase 6.1 complete, all **127 tests green**: `29` Rust + `98` CPU Python; Track-A differential fuzzing gate `100K` ground + `20K` quantified passed with `0` discrepancies).
+- **External Review Audit:** [`docs/REVIEW_CRITIQUES.md`](REVIEW_CRITIQUES.md) — all 4 reviewer critiques are integrated into Phases 6.2b, 6.3, and 6.4 below.
 - **Hardware & Environment:** Single local **NVIDIA RTX 2070 SUPER (8 GB VRAM)** on WSL2 Ubuntu 26.04, `.venv` (PyTorch CUDA + Triton + PyO3/`maturin` + `pytest`), Rust toolchain (`~/.cargo/bin`), Z3 FFI (`libz3.so`), and pure Lean 4 core (`leanprover/lean4:v4.37.1`, zero Mathlib, `lean/.lake/build/bin/tracett-lean`).
 
 ### Key Empirical Laws Established by Experiments 01–11
@@ -34,7 +35,8 @@
 
 | Artifact | Purpose |
 | :--- | :--- |
-| `checkpoints/sft_joint_ab_plain_12l_256d.pt` | **Primary starting checkpoint for Phase 6.1** (9.71M Joint A+B SFT, 9/9 Spec, 83.3% Lean Init 30) |
+| `checkpoints/grpo_joint_ab_plain_12l_256d.pt` | **Flagship 9.71M Joint A+B GRPO checkpoint (Phase 6.1 / Exp 12)** — 9/9 Spec (`0%` `E_TERM`), 97.4% Track-A ID, 80.7% Track-A Rung-1 record, 17.8% Track-A OOD, 97.5% Track-A `k_fail=4`, 95.4% Track-B ID, 80.0% Lean Init 30 (`0` axioms on pure proofs) |
+| `checkpoints/sft_joint_ab_plain_12l_256d.pt` | Stage-1 Joint A+B SFT baseline (Exp 11, 9/9 Spec, 83.3% Lean Init 30) |
 | `checkpoints/sft_v2_plain_12l_256d.pt` | Matched Track-A `Plain` specialist SFT baseline (Exp 08) |
 | `checkpoints/sft_track_b_plain_12l_256d.pt` | Matched Track-B `Plain` specialist SFT baseline (Exp 09) |
 | `checkpoints/grpo_v3_ood_curriculum.pt` | Track-A Stage-2 GRPO reference (`MUDD+XSA`, Exp 04/07) |
@@ -64,7 +66,7 @@
 
 ## 3. Phased Milestone 6 Plan & Exit Gates
 
-### Phase 6.1 — Joint Track-A + Track-B Stage-2 Sign-Aware GRPO (`Experiment 12`)
+### Phase 6.1 — Joint Track-A + Track-B Stage-2 Sign-Aware GRPO (`Experiment 12`) *(Complete — `9ea1db2`)*
 **Goal:** Produce one undisputed **9.71M flagship checkpoint (`checkpoints/grpo_joint_ab_plain_12l_256d.pt`)** that heals Experiment 11's two localized template dips, preserves `k_fail = 4` forced-failure robustness, and lifts both Track-A OOD and Track-B Lean 4 transfer simultaneously.
 
 1. **Add Joint Alternating/Mixed GRPO Mode to `python/tracett_lm/grpo.py` (`--curriculum joint_ab_ood`):**
@@ -100,21 +102,39 @@
 
 ---
 
-### Phase 6.3 — Mid-Branch `LEARN` Lemma Invention & Expanded Real-World Benchmarks (`Experiment 14`)
-**Goal:** Unlock the final untested capability of TraceTT v11 — **autonomous mid-branch `LEARN` helper-lemma invention in Zone 2** — and scale real-world external evaluation to `100+` Lean 4 theorems and `50+` LLVM/Souper bitvector superoptimization targets.
+### Phase 6.2b — Reviewer Control Experiments (`Experiment 13b`, per `docs/REVIEW_CRITIQUES.md` #1 & #2)
+**Goal:** Close the two sharpest methodological objections before scaling to Phase 6.3–6.4 (does **not** invalidate Phase 6.2 search results; runs cleanly right after `exp13_test_time_search.json`).
 
-1. **Track-B Mid-Branch `LEARN` & Richer Stdlib (`lean/TraceTT/Prelude.lean`, `Server.lean`, `datagen_track_b.py`):**
+1. **Unmasked-Decoding Sanity Check (~3–5 min eval-only, Critique #2):**
+   - Expose `--no-mask` (`use_mask=False`) in `eval_bench.py` / `eval_phase61.py` (blocking only unused spare IDs `252..255` and `<PAD>`/`<BOS>`, or raw 256-way argmax).
+   - Run a single greedy (`k=1, T=0.0`) unmasked pass of `checkpoints/grpo_joint_ab_plain_12l_256d.pt` across **Spec 9**, **Track-A ID `500` & Rung-1 `140`**, and **Track-B ID `500` & Real Lean 4 `Init` 30**.
+   - Save to `checkpoints/exp13b_reviewer_controls.json` and tabulate **Masked vs. Unmasked `pass@1` and `E_TERM` rate** side-by-side to quantify how much of the 252-token grammar and De Bruijn scoping lives in the 9.71M weights vs. `mask.rs`.
+2. **Step-Matched Track-B-Only Transfer Control (~35 min train + ~3 min eval, Critique #1):**
+   - Train `checkpoints/sft_track_b_plain_stepmatched.pt` on `data/track_b_v1/` matching `sft_joint_ab`'s exact **`3,920` optimizer steps** and WSD LR schedule (`--warmup-steps 300 --max-steps 3920 --epochs 20 --batch-size 8 --grad-accum 2 --block-size 2048 --arch 12l_256d --no-mudd --no-xsa --compile --device cuda --seed 42`), plus optionally a higher-weight-decay regularization control if needed.
+   - Evaluate head-to-head on **Real Lean 4 `Init` 30**, **Track-B Frozen ID `500`**, and **Track-B Frozen OOD `180`** with 95% Wilson CIs and exact paired McNemar's tests against both `sft_track_b_plain` (`14/30`) and `sft_joint_ab` (`25/30`).
+   - **Verdict rule:** Staying near `~47%–55%` on Lean `Init` 30 causally confirms cross-domain symbolic transfer; jumping near `~80%` isolates under-training/regularization as the driver and calibrates Phase 6.4's step budget.
+
+**Exit Gate 6.2b:** Published Masked vs. Unmasked table + causal verdict on the `+36.6%` Track A → Lean `Init` 30 jump in `docs/experiments/13b_reviewer_controls.md` (or merged into `docs/REPORT.md`).
+
+---
+
+### Phase 6.3 — Mid-Branch `LEARN` Lemma Invention, Track-B Forced-Failure Fix, & Expanded Real-World Benchmarks (`Experiment 14`)
+**Goal:** Unlock the final untested capability of TraceTT v11 — **autonomous mid-branch `LEARN` helper-lemma invention in Zone 2** — fix Track-B forced-failure seeding (`ff_seeded > 0` on Lean GRPO steps), and scale unmodified external evaluation to `100+` Lean 4 theorems and `50+` LLVM/Souper bitvector superoptimization targets.
+
+1. **Fix Track-B Forced-Failure Seeding (`python/tracett_lm/grpo.py`, Critique #3.2):**
+   - Extend `_build_forced_failure_prefix` to cover unwrapped `Nat`/`List`/`prop_logic` Track-B templates (e.g., premature `IND`/`RW` → `FAIL` → `BACK`) and ensure `reach_invariants` / `tb_r1_reach_*` receive reliable `1–3`-failure `FAIL E_TEST WIT` prefixes so `ff_seeded > 0` on Lean GRPO steps (unit-tested in `tests/lm/test_joint_grpo.py`) and `reach_k4` recovers from `61% → >= 85%` in the `v2` Joint GRPO run.
+2. **Track-B Mid-Branch `LEARN` & Richer Stdlib (`lean/TraceTT/Prelude.lean`, `Server.lean`, `datagen_track_b.py`):**
    - Verify `LEARN L1 : <Prop> := <proof>` (or mid-branch `LEARN L1 : ...` inside an open goal) commits cleanly into Zone 2 in `Server.lean` and `machine.rs` (add a Rust + Python integration test first!).
    - Add **`list_map_fold_rev`** and **`nat_comm_via_lemma`** procedural families to `datagen_track_b.py`:
      * Classic multi-lemma proofs where direct induction gets stuck without a helper lemma: e.g., `Nat.add_comm` (`LEARN L1 : add_zero`, `LEARN L2 : add_succ`, then `IND $0` + `RW L1` / `RW L2`), `List.reverse_reverse` (via `reverse_concat` helper `L1`), `List.map_concat`, `List.len_map`, and chained 2-lemma `UNFOLD L1` → `UNFOLD L0` (unlocking `L1`/`L2` tokens and `ood_double_unfold_nat`!).
      * Include realistic traces where the model tries direct `IND` first → hits `FAIL E_UNIF` → `BACK` → emits `LEARN L1` → succeeds!
-2. **Expanded Real-World External Benchmarks (Strictly Disjoint from Training!):**
-   - **Track B (`python/tracett_lm/lean_bench_transfer.py` → `100+` theorems):** Expand from `30` → **`100+` real theorems** across `Init.Core.Prop` (incl. `Iff`, `And`/`Or` assoc/comm/distrib), `Init.Data.Nat` (`add_comm`, `mul_comm`, `left_distrib`, `add_left_cancel`, order lemmas), `Init.Data.List` (`append_assoc`, `length_map`, `map_append`, `reverse_append`, `reverse_reverse`), `Init.Data.Int`, and a curated **`miniF2F` algebra/inequality slice** (verified 100% by `verify_lean_transfer_benchmark()`).
+3. **Expanded Unmodified External Benchmarks (Strictly Disjoint from Training, Critique #3.3):**
+   - **Track B (`python/tracett_lm/lean_bench_transfer.py` → `100+` theorems):** Expand from `30` → **`100+` real theorems** across `Init.Core.Prop` (incl. `Iff`, `And`/`Or` assoc/comm/distrib), `Init.Data.Nat` (`add_comm`, `mul_comm`, `left_distrib`, `add_left_cancel`, order lemmas), `Init.Data.List` (`append_assoc`, `length_map`, `map_append`, `reverse_append`, `reverse_reverse`), `Init.Data.Int`, and a curated **`miniF2F` algebra/inequality slice** (verified 100% by `verify_lean_transfer_benchmark()`, with strict zero-axiom audit on all pure-kernel proofs).
    - **Track A (`python/tracett_lm/souper_transfer.py` → `50+` real compiler targets):** Curate `50+` real **LLVM InstCombine / Souper bitvector superoptimization** identities (`BV8`/`BV16`/`BV32`/`BV64`: Hacker's Delight identities, sign/zero-extension merges, shift-mask collapses, overflow-free average `(x & y) + ((x ^ y) >> 1)`, popcount/bit-isolation tricks, saturating clamps) with strict `(Lt (cost @0) Nk)` bounds verified by `tracett_core.Session(backend="track_a")`.
-3. **Train `v2` Joint A+B Checkpoint (`sft_joint_ab_v2_plain_12l_256d.pt` + GRPO) & Evaluate (`Experiment 14`):**
-   - Measure live mid-branch `LEARN` invention rate, `ood_double_unfold_nat` unlock (`0/30 → ?`), `100+` Lean `Init`/`miniF2F` pass@1/pass@16 (zero-axiom audited), and `50+` LLVM/Souper transfer pass@1/pass@16!
+4. **Train `v2` Joint A+B Checkpoint (`sft_joint_ab_v2_plain_12l_256d.pt` + GRPO) & Evaluate (`Experiment 14`):**
+   - Measure live mid-branch `LEARN` invention rate, `ood_double_unfold_nat` unlock (`0/30 → ?`), `reach_k4` recovery (`61% → >= 85%`), `100+` Lean `Init`/`miniF2F` pass@1/pass@16 (zero-axiom audited), and `50+` LLVM/Souper transfer pass@1/pass@16!
 
-**Exit Gate 6.3:** Model autonomously invents and reuses `LEARN L1` helper lemmas in Zone 2 to close `Nat.add_comm`-class theorems, unlocks `ood_double_unfold_nat`, and reports audited transfer metrics on `100+` Lean 4 theorems and `50+` LLVM/Souper targets.
+**Exit Gate 6.3:** Model autonomously invents and reuses `LEARN L1` helper lemmas in Zone 2 to close `Nat.add_comm`-class theorems, unlocks `ood_double_unfold_nat`, achieves `ff_seeded > 0` on Lean GRPO steps with `reach_k4 >= 85%`, and reports audited transfer metrics on `100+` Lean 4 theorems and `50+` LLVM/Souper targets.
 
 ---
 
@@ -131,7 +151,7 @@
      3. 2×2 `MUDD × XSA` factorial interaction (OOD generalization vs. extreme-depth recovery).
      4. Joint Track A + Track B bidirectional cross-domain transfer (9.7M Joint vs. 2×9.7M Specialists).
      5. Test-time compute scaling curves (`Best-of-N` vs. `BAN`-sharing search) and `3M → 10M → 28M` parameter scaling curve.
-   - Polish [README.md](file:///home/samek/projects/TraceTT/README.md) and write [`docs/REPORT.md`](REPORT.md) as a single clean paper-style summary linking every experiment, JSON artifact, and reproduction command.
+   - **Repository & Documentation Polish (Critique #4):** Move the detailed codebase walkthrough from [`README.md`](../README.md) (~71 KB) to `docs/ARCHITECTURE.md`, and turn the root [`README.md`](../README.md) into a crisp 1–2 page executive overview (1-paragraph thesis + 252-token 3-zone diagram, flagship 9.71M Joint A+B results table + 2–3 key plots, quickstart commands, and links to [`docs/REPORT.md`](REPORT.md), `docs/ARCHITECTURE.md`, and [`docs/tracett_v11_spec.md`](tracett_v11_spec.md)). Write [`docs/REPORT.md`](REPORT.md) as a unified paper-style summary linking every experiment (01–15 + 13b reviewer controls), JSON artifact, and reproduction command.
 
 ---
 
