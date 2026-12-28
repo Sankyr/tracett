@@ -22,7 +22,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (59 tests, ~17s)
+# 4. Run the full Python test suite on CPU (63 tests, ~18s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3): generate data → train ~10M LM on GPU → evaluate
@@ -38,6 +38,9 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
   --rollback-mode sign_aware --steps 40 --problems-per-step 4 --group-size 4 --device cuda
 .venv/bin/python -m tracett_lm.ablations --checkpoint checkpoints/grpo_sign_aware.pt \
   --eval-file data/sft_v1/eval_problems.jsonl --ablations 3zone wit grpo_sign arch --device cuda
+
+# 7. Launch the Interactive Local TraceTT Language Workbench (http://127.0.0.1:8765)
+.venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765
 ```
 
 ### Directory Layout
@@ -82,11 +85,13 @@ TraceTT/
 │       ├── eval_bench.py               # KV-cached logit-masked rollout solver & benchmark
 │       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + AZR curriculum
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
-│       └── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
+│       ├── fullset_eval.py             # Full-set tight-CI native greedy evaluation & paired stats CLI
+│       ├── workbench.py                # Interactive local HTTP workbench backend, pretty-printer, & model assistant
+│       └── workbench_ui.py             # Self-contained HTML/CSS/JS UI for the TraceTT Language Workbench
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Examples 6.1, 6.4, 6.5, 6.8)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, & ablations (54 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen, SFT, GRPO, ablations, & workbench (58 tests)
 ```
 
 ---
