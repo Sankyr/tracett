@@ -1,15 +1,8 @@
-"""Experiment 13b (Phase 6.2b) — Reviewer Control Experiments (`docs/REVIEW_CRITIQUES.md` #1 & #2).
+"""Experiment 13b (Phase 6.2b): Reviewer Control Experiments (Unmasked & Step-Matched Controls).
 
-Subcommands:
-  1. Control 1 — Unmasked-Decoding Sanity Check (raw 256-way greedy argmax, `use_mask=False`):
-     python -m tracett_lm.eval_phase62b unmasked \
-       --checkpoint checkpoints/grpo_joint_ab_plain_12l_256d.pt \
-       --out-json checkpoints/exp13b_reviewer_controls.json --device cuda
-
-  2. Control 2 — Step-Matched Track-B-Only Transfer Control (`3,920` steps on `data/track_b_v1/`):
-     python -m tracett_lm.eval_phase62b stepmatched \
-       --checkpoint checkpoints/sft_track_b_plain_stepmatched.pt \
-       --out-json checkpoints/exp13b_reviewer_controls.json --device cuda
+Usage:
+  .venv/bin/python experiments/exp13b_reviewer_controls.py unmasked --checkpoint checkpoints/grpo_joint_ab_plain_12l_256d.pt
+  .venv/bin/python experiments/exp13b_reviewer_controls.py stepmatched --checkpoint checkpoints/sft_track_b_plain_stepmatched.pt
 """
 
 from __future__ import annotations
@@ -22,15 +15,15 @@ from typing import Any
 
 import torch
 
-from tracett_lm.ablations import evaluate_policy_batched, load_eval_problems
-from tracett_lm.eval_phase61 import audit_lean_init_zero_axioms
-from tracett_lm.fullset_eval import (
-    attach_wilson_cis,
-    build_disjoint_rung1_eval,
-    compare_outcomes_paired,
-)
 from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.metrics import attach_wilson_cis, compare_outcomes_paired, save_json as _save_json
+from tracett_lm.eval.runner import (
+    audit_lean_init_zero_axioms,
+    build_disjoint_rung1_eval,
+    evaluate_policy_batched,
+    load_eval_problems,
+)
 from tracett_lm.model.checkpoint import load_checkpoint
 
 
@@ -41,11 +34,6 @@ def _load_or_init_json(path: Path) -> dict[str, Any]:
         except Exception:
             pass
     return {"meta": {}, "control1_unmasked": {}, "control2_stepmatched": {}}
-
-
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def run_control1_unmasked(

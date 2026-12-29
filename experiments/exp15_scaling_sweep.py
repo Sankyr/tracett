@@ -1,18 +1,9 @@
-"""Milestone 6 Phase 6.4 (Experiment 15): Parameter Scaling Sweep (`3M -> 9.71M -> 28M`),
-Conditional `28M` Multi-BAN GRPO Evaluation, and `28M` Test-Time Search Scaling Check.
+"""Experiment 15 (Phase 6.4): Parameter Scaling Sweep (3M -> 9.71M -> 28M), 28M GRPO, & Search.
 
-Incremental JSON checkpointing to `checkpoints/exp15_scaling_and_search.json` after every
-major model evaluation and search arm.
-
-Subcommands:
-  eval_scaling   : Evaluate 3M SFT (`8l_160d`) + 28M SFT (`16l_384d`), pair against cached
-                   9.71M SFT (`exp14_phase63_results.json`), and measure matched latency/VRAM.
-  eval_grpo_28m  : Evaluate 28M GRPO (`grpo_joint_ab_v2_plain_16l_384d.pt`) on the full greedy
-                   scaling matrix + Track-A Deep `k_fail = 4` (`n = 200`), paired against 9.71M
-                   `grpo_joint_ab_v2` and 28M SFT.
-  eval_search_28m: Run Compute-Matched Search Arms A/B/C (`B in {16, 64, 256}`, `wit_policy="latest_1"`)
-                   on the best 28M checkpoint across Track-A OOD 180, Track-B OOD 180, Lean 105
-                   (zero-axiom audited), and Souper 52, paired against 9.71M Exp 14b search.
+Usage:
+  .venv/bin/python experiments/exp15_scaling_sweep.py eval_scaling --out-json checkpoints/exp15_scaling_and_search.json
+  .venv/bin/python experiments/exp15_scaling_sweep.py eval_grpo_28m --out-json checkpoints/exp15_scaling_and_search.json
+  .venv/bin/python experiments/exp15_scaling_sweep.py eval_search_28m --out-json checkpoints/exp15_scaling_and_search.json
 """
 
 from __future__ import annotations
@@ -25,28 +16,40 @@ from typing import Any
 
 import torch
 
-from tracett_lm.ablations import (
+from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
+from tracett_lm.eval.benchmarks.lean_transfer import (
+    LEAN_EXTENDED_TRANSFER_BENCHMARK,
+    LEAN_INIT_TRANSFER_BENCHMARK,
+)
+from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.metrics import (
+    attach_wilson_cis as _add_wilson_fields,
+    compact_outcomes as _compact,
+    compare_outcomes_paired,
+    load_json as _load_json,
+    outcomes_at_budget as _outcomes_at_budget,
+    save_json as _save_json,
+    wilson_ci,
+)
+from tracett_lm.eval.runner import (
+    audit_track_a_wit_eval as _audit_track_a_wit_eval,
+    build_disjoint_rung1_eval,
     build_forced_recovery_problems,
+    eval_lean_k1_with_audit as _eval_lean_k1_with_audit,
     evaluate_forced_recovery_condition,
     evaluate_policy_batched,
     load_eval_problems,
-    wilson_ci,
+    measure_rollout_latency_and_vram as _measure_rollout_latency_and_vram,
 )
-from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
-from tracett_lm.eval_phase63 import _add_wilson_fields, _audit_track_a_wit_eval, _eval_lean_k1_with_audit
-from tracett_lm.fullset_eval import build_disjoint_rung1_eval, compare_outcomes_paired
-from tracett_lm.train.rollouts import collect_batched_rollouts
-from tracett_lm.eval.benchmarks.lean_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK, LEAN_INIT_TRANSFER_BENCHMARK
-from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
-from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 from tracett_lm.model.checkpoint import load_checkpoint
 from tracett_lm.search import (
     DEFAULT_BUDGETS,
-    _outcomes_at_budget,
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
 )
+
 
 FAMILY_TARGETS_200 = {
     "unary_bithack": 50,
@@ -54,6 +57,7 @@ FAMILY_TARGETS_200 = {
     "cross_width": 50,
     "modular_cut": 50,
 }
+
 
 BENCHMARK_KEYS = (
     "spec_track_a_4",
@@ -66,24 +70,6 @@ BENCHMARK_KEYS = (
     "track_b_reach_k4_100",
     "lean_init_30_k1",
 )
-
-
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
-
-def _load_json(path: Path) -> dict[str, Any]:
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
-
-
-def _compact(outcomes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{"id": o["id"], "family": o["family"], "passed": bool(o["passed"])} for o in outcomes]
 
 
 def _load_all_eval_suites() -> dict[str, tuple[list[dict[str, Any]], str, int]]:
@@ -115,49 +101,6 @@ def _load_all_eval_suites() -> dict[str, tuple[list[dict[str, Any]], str, int]]:
         "track_b_ood_180": (tb_ood_180, "lean", 20),
         "track_b_reach_k4_100": (tb_reach_k4, "lean", 20),
         "lean_init_30_k1": (list(LEAN_INIT_TRANSFER_BENCHMARK), "lean", 24),
-    }
-
-
-def _measure_rollout_latency_and_vram(
-    model: torch.nn.Module,
-    problems: list[dict[str, Any]],
-    *,
-    device: str = "cuda",
-    wit_policy: str = "latest_1",
-) -> dict[str, Any]:
-    """Measure matched greedy KV-cached rollout latency (ms/token) and peak eval VRAM on 20 Track-A problems."""
-    dev = torch.device(device)
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(dev)
-        torch.cuda.synchronize(dev)
-    # 1 warmup call (2 problems) so CUDA allocator/kernels are warm
-    _ = collect_batched_rollouts(
-        model, problems[:2], group_size=1, device=device, max_turns=12, temperature=0.0,
-        use_mask=True, backend="track_a", wit_policy=wit_policy, seed=42,
-    )
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-        torch.cuda.synchronize(dev)
-    t0 = time.perf_counter()
-    groups = collect_batched_rollouts(
-        model, problems[:20], group_size=1, device=device, max_turns=14, temperature=0.0,
-        use_mask=True, backend="track_a", wit_policy=wit_policy, seed=42,
-    )
-    if dev.type == "cuda":
-        torch.cuda.synchronize(dev)
-        peak_vram_gb = torch.cuda.max_memory_allocated(dev) / 1e9
-    else:
-        peak_vram_gb = 0.0
-    elapsed_s = time.perf_counter() - t0
-    gen_tokens = sum(sum(len(t.cmd_tokens) for t in g[0].turns) for g in groups)
-    return {
-        "n_problems": len(problems[:20]),
-        "total_gen_tokens": gen_tokens,
-        "elapsed_s": round(elapsed_s, 3),
-        "ms_per_token": round(1000.0 * elapsed_s / max(1, gen_tokens), 3),
-        "tokens_per_sec": round(gen_tokens / max(1e-6, elapsed_s), 2),
-        "peak_eval_vram_gb": round(peak_vram_gb, 3),
     }
 
 

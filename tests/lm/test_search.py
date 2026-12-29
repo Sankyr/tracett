@@ -7,9 +7,12 @@ import torch
 from tracett_lm.model import ModelConfig, TraceTTLM
 from tracett_lm.search import (
     _is_pure_lean_problem,
+    has_surviving_zone2_learn,
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
+    summarize_budget_outcomes,
+    winning_cmd_flags,
 )
 
 
@@ -178,3 +181,67 @@ def test_search_arms_a_b_c_lean_cpu() -> None:
     )
     assert rep_c["num_problems"] == 2
     assert rep_c["pure_tracked_axioms"] == 0
+
+
+def test_surviving_zone2_learn_accounting_excludes_failed_and_rolled_back_learn() -> None:
+    """Milestone 7 Watchout #3: failed/rolled-back LEARN must NOT count as solved_with_learn."""
+    # Case 1: Setup LEARN in Zone 1 + failed LEARN in Zone 3 (or rolled back) -> False
+    snap_setup_only = (
+        "<BOS> LEARN L0 : (-> BV8 BV8) := (lam BV8 ^0)\nOK\n"
+        "GOAL ?0 : Prop\nOK\n"
+        "<Z2> BAN ?1 := IND $0 FAIL E_UNIF\n"
+        "<Z3> LEARN L1 : Prop := ?2\nFAIL E_TYPE\nCALL ?0 := O_SMT\nOK\nQED\nOK\n<EOS>"
+    )
+    assert has_surviving_zone2_learn(snap_setup_only) is False
+
+    # Case 2: Committed post-GOAL LEARN sitting in Zone 2 -> True
+    snap_surviving = (
+        "<BOS> GOAL ?0 : (pi Nat (Eq _ (add ^0 N0) ^0))\nOK\n"
+        "<Z2> LEARN L0 : (pi Nat (Eq _ (add ^0 N0) ^0)) := (lam Nat (refl ^0))\nOK\n"
+        "<Z3> INTRO\nOK [?1]\nTRY ?1 := (L0 $0)\nOK\nQED\nOK\n<EOS>"
+    )
+    assert has_surviving_zone2_learn(snap_surviving) is True
+
+    # winning_cmd_flags uses winning_snapshot when provided
+    _, _, used_failed = winning_cmd_flags(
+        ["LEARN L1 : Prop := ?2", "CALL ?0 := O_SMT", "QED"],
+        winning_snapshot=snap_setup_only,
+    )
+    assert used_failed is False
+
+    _, _, used_surviving = winning_cmd_flags(
+        ["LEARN L0 : (pi Nat (Eq _ (add ^0 N0) ^0)) := (lam Nat (refl ^0))", "INTRO", "TRY ?1 := (L0 $0)", "QED"],
+        winning_snapshot=snap_surviving,
+    )
+    assert used_surviving is True
+
+    # summarize_budget_outcomes counts only surviving Zone-2 LEARN
+    outcomes = [
+        {
+            "id": "failed_learn",
+            "family": "miniF2F.Algebra",
+            "passed": True,
+            "steps_to_solve": 3,
+            "total_steps": 3,
+            "total_gen_tokens": 30,
+            "learn_calls": 1,
+            "winning_cmds": ["LEARN L1 : Prop := ?2", "CALL ?0 := O_SMT", "QED"],
+            "winning_snapshot": snap_setup_only,
+        },
+        {
+            "id": "surviving_learn",
+            "family": "Init.Data.Nat",
+            "passed": True,
+            "steps_to_solve": 4,
+            "total_steps": 4,
+            "total_gen_tokens": 40,
+            "learn_calls": 1,
+            "winning_cmds": ["LEARN L0 : Prop := Top", "QED"],
+            "winning_snapshot": snap_surviving,
+        },
+    ]
+    rep = summarize_budget_outcomes(outcomes, budgets=(16,))
+    assert rep["learn_any_problems"] == 2
+    assert rep["solved_with_learn"] == 1
+    assert outcomes[0]["solved_used_learn"] is False
+    assert outcomes[1]["solved_used_learn"] is True

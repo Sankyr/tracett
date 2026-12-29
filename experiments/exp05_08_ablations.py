@@ -1,12 +1,8 @@
-"""Full-Set Tight-CI Greedy Evaluation Pass & Paired McNemar's Statistical Suite.
+"""Experiments 05-08: Core Scientific Ablations & Full-Set Tight-CI Evaluation.
 
-Runs deterministic greedy (k=1, T=0.0) evaluations across full Track-A benchmarks in each
-checkpoint's native inference format, saves per-problem boolean outcomes, computes 95%
-Wilson score confidence intervals, and computes exact two-sided paired McNemar's tests
-(discordant pair counts b vs. c) for head-to-head RL lift and WIT vs. no-WIT comparisons.
-
-CLI entrypoint:
-  python -m tracett_lm.fullset_eval --out-json checkpoints/exp07_fullset_eval.json --device cuda
+Usage:
+  .venv/bin/python experiments/exp05_08_ablations.py ablations --checkpoint ... --eval-file ...
+  .venv/bin/python experiments/exp05_08_ablations.py fullset --out-json checkpoints/exp07_fullset_eval.json
 """
 
 from __future__ import annotations
@@ -14,113 +10,25 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import random
 import time
 from typing import Any
 
 import torch
 
-from tracett_lm.ablations import (
+from tracett_lm.eval.metrics import attach_wilson_cis, compare_outcomes_paired, save_json as _save_json
+from tracett_lm.eval.runner import (
+    build_disjoint_rung1_eval,
     build_forced_recovery_problems,
     evaluate_forced_recovery_condition,
     evaluate_policy_batched,
     load_eval_problems,
-    mcnemar_exact,
+    run_ablation_3zone_vs_flat,
+    run_ablation_arch,
+    run_ablation_grpo_sign_vs_naive,
+    run_ablation_wit,
     slice_forced_recovery_depth,
-    wilson_ci,
 )
-from tracett_lm.train.curricula import RUNG1_TEMPLATES, sample_rung1_problem
 from tracett_lm.model.checkpoint import load_checkpoint
-
-
-def build_disjoint_rung1_eval(
-    *,
-    per_template: int = 20,
-    exclude_keys: set[str] | None = None,
-    seed: int = 202707,
-) -> list[dict[str, Any]]:
-    """Generate `per_template * len(RUNG1_TEMPLATES)` disjoint Rung-1 OOD problems."""
-    seen = set(exclude_keys or ())
-    rng = random.Random(seed)
-    out: list[dict[str, Any]] = []
-    idx = 0
-    for tmpl in RUNG1_TEMPLATES:
-        got = 0
-        while got < per_template:
-            idx += 1
-            p = sample_rung1_problem(rng, idx, tmpl)
-            key = "\n".join(p["setup_cmds"])
-            if key not in seen:
-                seen.add(key)
-                out.append(p)
-                got += 1
-    return out
-
-
-def attach_wilson_cis(report: dict[str, Any]) -> dict[str, Any]:
-    """Attach exact 95% Wilson CIs to top-level and per-family greedy pass@1 metrics."""
-    outcomes = report.get("problem_outcomes")
-    if outcomes is not None:
-        n = len(outcomes)
-        k_pass = sum(1 for o in outcomes if o["passed"])
-        lo, hi = wilson_ci(k_pass, n)
-        report["pass_count"] = k_pass
-        report["wilson_95"] = [round(lo, 6), round(hi, 6)]
-
-        by_fam: dict[str, list[dict[str, Any]]] = {}
-        for o in outcomes:
-            by_fam.setdefault(o["family"], []).append(o)
-        for fam, fam_rows in by_fam.items():
-            if fam in report.get("per_family", {}):
-                fn = len(fam_rows)
-                fk = sum(1 for o in fam_rows if o["passed"])
-                flo, fhi = wilson_ci(fk, fn)
-                report["per_family"][fam]["pass_count"] = fk
-                report["per_family"][fam]["wilson_95"] = [round(flo, 6), round(fhi, 6)]
-    else:
-        n = int(report.get("num_problems", 0))
-        k_pass = round(float(report.get("pass@1", 0.0)) * n)
-        lo, hi = wilson_ci(k_pass, n)
-        report["pass_count"] = k_pass
-        report["wilson_95"] = [round(lo, 6), round(hi, 6)]
-    return report
-
-
-def compare_outcomes_paired(
-    outcomes_a: list[dict[str, Any]],
-    outcomes_b: list[dict[str, Any]],
-    *,
-    label_a: str,
-    label_b: str,
-) -> dict[str, Any]:
-    """Run exact two-sided paired McNemar's test overall and per family (asserting exact ID alignment)."""
-    if len(outcomes_a) != len(outcomes_b):
-        raise ValueError(f"Outcome length mismatch: {len(outcomes_a)} vs {len(outcomes_b)}")
-    for oa, ob in zip(outcomes_a, outcomes_b):
-        if oa["id"] != ob["id"]:
-            raise ValueError(f"Misaligned problem IDs: {oa['id']!r} vs {ob['id']!r}")
-
-    overall = mcnemar_exact(
-        [bool(o["passed"]) for o in outcomes_a],
-        [bool(o["passed"]) for o in outcomes_b],
-    )
-    fams = sorted({o["family"] for o in outcomes_a})
-    per_family: dict[str, Any] = {}
-    for fam in fams:
-        fa = [bool(o["passed"]) for o in outcomes_a if o["family"] == fam]
-        fb = [bool(o["passed"]) for o in outcomes_b if o["family"] == fam]
-        per_family[fam] = mcnemar_exact(fa, fb)
-    return {
-        "a": label_a,
-        "b": label_b,
-        "overall": overall,
-        "per_family": per_family,
-    }
-
-
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def run_fullset_exp07(
@@ -356,27 +264,91 @@ def run_fullset_exp07(
     return results
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description="Full-Set Tight-CI Greedy Evaluation Pass for Experiment 07")
-    p.add_argument("--out-json", type=str, default="checkpoints/exp07_fullset_eval.json")
-    p.add_argument("--id-eval", type=str, default="data/sft_v1/eval_problems.jsonl")
-    p.add_argument("--ood-eval", type=str, default="data/sft_v2/ood_eval_problems.jsonl")
-    p.add_argument("--rung1-per-template", type=int, default=20)
-    p.add_argument("--deep-per-family", type=int, default=50)
-    p.add_argument("--batch-problems", type=int, default=20)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--seed", type=int, default=42)
-    args = p.parse_args()
-    run_fullset_exp07(
-        out_json=args.out_json,
-        id_eval_path=args.id_eval,
-        ood_eval_path=args.ood_eval,
-        rung1_per_template=args.rung1_per_template,
-        deep_per_family=args.deep_per_family,
-        batch_problems=args.batch_problems,
-        device=args.device,
-        seed=args.seed,
-    )
+def run_ablations_cli(args: argparse.Namespace) -> None:
+    problems = load_eval_problems(args.eval_file, family=args.family, max_problems=args.max_problems)
+    model, _ = load_checkpoint(args.checkpoint, device=args.device)
+    report: dict[str, Any] = {}
+
+    if "3zone" in args.ablations:
+        report["3zone_vs_flat"] = run_ablation_3zone_vs_flat(
+            model, problems, k=args.k, temperature=args.temperature, device=args.device, seed=args.seed
+        )
+    if "wit" in args.ablations:
+        report["wit_enabled_vs_stripped"] = run_ablation_wit(
+            model, problems, k=args.k, temperature=args.temperature, device=args.device, seed=args.seed
+        )
+    if "grpo_sign" in args.ablations:
+        report["grpo_sign_aware_vs_naive"] = run_ablation_grpo_sign_vs_naive(
+            args.checkpoint,
+            problems,
+            args.out_dir,
+            grpo_steps=args.grpo_steps,
+            eval_k=args.k,
+            eval_temp=args.temperature,
+            eval_exclude_jsonl=args.eval_file,
+            device=args.device,
+            seed=args.seed,
+        )
+    if "arch" in args.ablations:
+        report["arch_12l_vs_8l"] = run_ablation_arch(
+            args.data_dir,
+            args.out_dir,
+            max_steps=args.arch_steps,
+            device=args.device,
+            seed=args.seed,
+        )
+
+    text = json.dumps(report, indent=2)
+    print(text)
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_json).write_text(text, encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="TraceTT Experiments 05-08 Ablations & Full-Set Eval")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pa = sub.add_parser("ablations", help="Run Milestone 4 scientific ablations")
+    pa.add_argument("--checkpoint", type=str, required=True)
+    pa.add_argument("--eval-file", type=str, required=True)
+    pa.add_argument("--ablations", nargs="+", default=["3zone", "wit"], choices=["3zone", "wit", "grpo_sign", "arch"])
+    pa.add_argument("--family", type=str, default=None)
+    pa.add_argument("--max-problems", type=int, default=32)
+    pa.add_argument("--k", type=int, default=4)
+    pa.add_argument("--temperature", type=float, default=0.6)
+    pa.add_argument("--grpo-steps", type=int, default=20)
+    pa.add_argument("--data-dir", type=str, default="data/sft_v1")
+    pa.add_argument("--arch-steps", type=int, default=100)
+    pa.add_argument("--out-dir", type=str, default="checkpoints/ablations")
+    pa.add_argument("--out-json", type=str, default=None)
+    pa.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    pa.add_argument("--seed", type=int, default=42)
+
+    pf = sub.add_parser("fullset", help="Run Experiment 07 Full-Set Tight-CI Greedy Evaluation Pass")
+    pf.add_argument("--out-json", type=str, default="checkpoints/exp07_fullset_eval.json")
+    pf.add_argument("--id-eval", type=str, default="data/sft_v1/eval_problems.jsonl")
+    pf.add_argument("--ood-eval", type=str, default="data/sft_v2/ood_eval_problems.jsonl")
+    pf.add_argument("--rung1-per-template", type=int, default=20)
+    pf.add_argument("--deep-per-family", type=int, default=50)
+    pf.add_argument("--batch-problems", type=int, default=20)
+    pf.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    pf.add_argument("--seed", type=int, default=42)
+
+    args = p.parse_args(argv)
+    if args.cmd == "ablations":
+        run_ablations_cli(args)
+    else:
+        run_fullset_exp07(
+            out_json=args.out_json,
+            id_eval_path=args.id_eval,
+            ood_eval_path=args.ood_eval,
+            rung1_per_template=args.rung1_per_template,
+            deep_per_family=args.deep_per_family,
+            batch_problems=args.batch_problems,
+            device=args.device,
+            seed=args.seed,
+        )
 
 
 if __name__ == "__main__":

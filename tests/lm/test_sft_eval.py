@@ -11,8 +11,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 import tracett_core
 
-from tracett_lm.eval_bench import (
-    NEWLINE_ID,
+from tracett_lm.eval.runner import (
     evaluate_benchmark,
     main as eval_bench_main,
     solve_problem,
@@ -26,7 +25,7 @@ from tracett_lm.train.sft import (
     masked_cross_entropy,
     train_sft,
 )
-from tracett_lm.tokens import BOS_ID, EOS_ID, PAD_ID
+from tracett_lm.tokens import BOS_ID, EOS_ID, NEWLINE_ID, PAD_ID
 
 
 def _make_synthetic_shard(path: Path, segments: list[tuple[list[int], list[float]]]) -> Path:

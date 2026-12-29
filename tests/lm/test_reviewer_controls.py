@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from tracett_lm.ablations import evaluate_policy_batched
+from tracett_lm.eval.runner import evaluate_policy_batched
 from tracett_lm.model import ModelConfig, TraceTTLM
 
 

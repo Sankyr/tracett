@@ -12,22 +12,22 @@ import pytest
 import torch
 import tracett_core
 
-from tracett_lm.ablations import (
+from tracett_lm.eval.metrics import (
+    attach_wilson_cis,
+    compare_outcomes_paired,
+    mcnemar_exact,
+    wilson_ci,
+)
+from tracett_lm.eval.runner import (
+    build_disjoint_rung1_eval,
     build_forced_recovery_problems,
     evaluate_forced_recovery_condition,
     evaluate_policy_batched,
-    mcnemar_exact,
     run_ablation_3zone_vs_flat,
     run_ablation_grpo_sign_vs_naive,
     run_ablation_wit,
     slice_forced_recovery_depth,
     summarize_groups,
-    wilson_ci,
-)
-from tracett_lm.fullset_eval import (
-    attach_wilson_cis,
-    build_disjoint_rung1_eval,
-    compare_outcomes_paired,
 )
 from tracett_lm.data.segmenter import strip_wit_from_tokens
 from tracett_lm.tokens import BAN_ID, WIT_ID
