@@ -93,3 +93,26 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
    - Train dedicated (and optionally joint) `Plain` checkpoints with Stage-1 SFT (`rolled_back_weight=0.0`) + Stage-2 Sign-Aware GRPO (`wit_policy="latest_1"`, strictly disallowing `O_SMT` witness shortcuts).
    - Evaluate exact solve rate (`pass@1`, `pass@k`, and Arm B `BAN` Escalation), dead-end `BACK` recovery rate, duplicate-`BAN` rate, peak prompt tokens, and wall-clock latency on the frozen **Sudoku-Extreme** and **Maze-Hard** test splits, comparing directly against TRM (`7M`) and Flat CoT baselines.
    - *(Note: **ARC-AGI-1/2** from the same paper is intentionally excluded for v1.0 because Track-B general terms lack a `cost`/MDL judgment to prevent `ite` lookup-table reward hacking on 2–5 training pairs, and multi-grid 30×30 S-expressions exceed v1.0 context/reduction budgets.)*
+
+---
+
+## 5. Frontier Model Upper-Bound Benchmark & Kernel-Verified Distillation (`v3`)
+
+- **Status:** Queued (post-Milestone 6 benchmark & data-bootstrapping track; zero spec/vocab changes required)
+- **Trigger to revisit:** After Milestone 6 Phase 6.4 closes, both to establish a realistic frontier-LLM ceiling on TraceTT's external suites and to bootstrap harder verified training corpora (`v3`) for local `10M–28M` models.
+- **Motivation:**
+  - An untrained frontier LLM prompted with [`docs/tracett_v11_spec.md`](tracett_v11_spec.md) and hooked up to the live `tracett_core.Session` 3-zone loop brings deep pretraining priors for Hacker's Delight bit-hacks, LLVM InstCombine identities, Lean 4 `Init` proof decompositions, and counterexample (`WIT` / `EVAL`) reasoning — without having native 252-byte tokenization or `mask.rs` logit masking.
+  - Measuring a frontier model on the exact same kernel loop quantifies the **accuracy vs. cost/latency/VRAM Pareto frontier** between cloud frontier reasoning (`~10,000×` larger, API latency, unmasked syntax friction) and TraceTT's native local `10M–28M` models (`20–40` kernel steps/sec in `< 1.5 GB` VRAM, `$0` marginal cost, `0%` `E_TERM` under `mask.rs`).
+  - Even better, because every TraceTT transcript is **mechanically verified** by Rust + Z3 / Lean 4 (`QED` + strict `tracked_axiom_count == 0` on pure proofs), a frontier model can serve as a zero-contamination offline teacher to distill hard multi-lemma `LEARN` and superoptimization skills directly into small local models.
+
+### Planned Experiments
+
+1. **Zero-Shot Frontier Upper-Bound Evaluation (Unmasked Live Kernel Loop)**
+   - Wire a lightweight API driver around `tracett_core.Session` (`wit_policy="latest_1"`, passing `docs/tracett_v11_spec.md` in the system prompt and live 3-zone snapshots each turn) and evaluate on **`Souper 52`**, **`Lean 105`** (with strict `0`-axiom audit on all `89` pure `Init.*` proofs), and **`Track-A / Track-B Frozen OOD 180`**.
+   - **Metrics to report:** Solve rate (`pass@1`, multi-turn budget), first-turn & per-turn `E_TERM`/`E_TYPE` rate (specifically auditing De Bruijn `^k`/`$j`/`c_var` and canonicality errors without `mask.rs`), live `EVAL`/`LEARN` utilization, turns-per-solve, wall-clock latency, and dollar/token cost per solved problem vs. local `9.71M` and `28M` models.
+   - **3-Zone vs. Flat-CoT API Ablation:** Compare 3-zone `BACK` truncation + Zone-2 `BAN` tombstones against flat chronological chat history on deep frontier search (`10–30` turns) to measure whether mechanical `BACK` resets reduce branch anchoring and API input-token costs even for frontier models.
+
+2. **Kernel-Verified Frontier Distillation (Bootstrapping `v3` Training Data)**
+   - Run the frontier teacher strictly on **disjoint training generators / synthetic theorem & bitvector pools** (strictly excluding `eval_problems.jsonl`, `ood_eval_problems.jsonl`, `LEAN_EXTENDED_TRANSFER_BENCHMARK`, and `SOUPER_TRANSFER_BENCHMARK`).
+   - Retain **only kernel-verified `QED` transcripts** (enforcing `tracked_axiom_count == 0` on pure Lean proofs and verifying nontrivial `LEARN` / `EVAL` / `BACK` recovery trajectories), serialize in native 252-token 3-zone format, and distill into `9.71M` / `28M` `Plain` SFT + Stage-2 Sign-Aware GRPO checkpoints.
+   - **Goal:** Combine frontier-level mathematical/bit-hack library discovery with local sub-second `mask.rs` execution and `B = 256` `BAN`-Escalation search on a single consumer GPU.
