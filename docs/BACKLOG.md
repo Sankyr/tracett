@@ -47,3 +47,27 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 - **Recommendation ([Experiment 08](experiments/08_mudd_xsa_ablation.md)):** Start Milestone 5 (Track B / Lean 4 `MetaM`) with **`Plain` (`--no-mudd --no-xsa`, RoPE + QK-Norm + SwiGLU)** paired with **Recency-only `WIT`**.
 - **Rationale:** Keeping Zone-2 witness overhead bounded (`O(1)`) keeps inference inside the regime where `Plain` beats `MUDD + XSA` on `val_loss` (`0.0184` vs. `0.0194`), Rung-1 OOD (`78.6%` vs. `72.1%`, `p = 0.0225`), and `k_fail = 4` (`92.0%` vs. `88.5%`), while freeing **`2.7×` training VRAM** (`2.33 GB` vs. `6.28 GB`) and running **`1.6×–2.2×` faster** during KV-cached RL rollouts. Only re-enable **`MUDD + XSA` together** (never `MUDD` without `XSA`, which collapses OOD) if unbounded `3×+` depth extrapolation becomes necessary without recency pruning.
+
+---
+
+## 3. Pushing the 9.71M `Plain` Model Further (Expert Iteration, Longer RL, & Zero-Support Gaps)
+
+- **Status:** Queued after Phase 6.4 (`3M → 10M → 28M` matched scaling sweep)
+- **Trigger to revisit:** Once Phase 6.4 separates parameter-capacity effects (`d_model` widening) from data/RL bottlenecks on fixed `data/joint_ab_v1/` (or `v2`).
+- **Motivation ([Experiment 14](experiments/14_phase63_learn_eval_and_external_transfer.md) & [Experiment 14b](experiments/14b_v2_search_and_k4.md)):**
+  - The 9.71M `Plain 12l_256d` flagship (`grpo_joint_ab_v2_plain_12l_256d.pt`) is **not** saturated on grammar/language modeling (`0/1,149` unmasked discordant pairs on Spec+ID+Rung-1, `val_ppl ≈ 1.019`), and still holds substantial greedy headroom above `k=1`:
+    - **Track-A Frozen OOD `180`:** `43.3%` (`78/180`) greedy → **`50.6%` (`91/180`)** Arm B `BAN` Escalation (`93/180` union across arms), unlocking `7/30` on `ood_div_pow2_add_sub_fold` and `4/30` on `ood_masked_xor_shift_fold` from `0/30` greedy.
+    - **Lean 4 Extended `105`:** `45.7%` (`48/105`) greedy → **`54.3%` (`57/105`)** Arm B (`61/105` union across arms, strict `0` axioms on pure `Init.*` proofs, with `2–6` live mid-branch `LEARN` solves per arm).
+    - **GRPO horizon:** `grpo_v2` ran only `60` steps (`2,880` episodes), ending with low KL (`0.0006–0.024`) and healthy entropy (`0.024–0.046`).
+  - At the same time, packing 10 joint families into `d_model = 256` showed early multi-task interference (`val_loss` `0.0166 → 0.0190`; `ood_bithack_mask_compose` `29/30 → 20/30`; `ood_list_triple_concat_nil` `10/30 → 0/30` under GRPO; low `LEARN` conversion rate on unpadded multi-lemma proofs like `Nat.add_comm`, `Nat.right_distrib`, and `List.reverse_reverse`).
+
+### Candidate High-Leverage Experiments (at 10M and/or 28M)
+
+1. **Expert Iteration (STaR / ReST) from Verifier-Verified Search Traces *(Highest leverage)***
+   - Run Arm B (`BAN` Escalation) and Arm A (`Best-of-N`) on disjoint curriculum/frontier problems (strictly excluding frozen eval/OOD/external benchmarks), collect kernel-verified `QED` trajectories (especially `EVAL`-probing folds and zero-axiom mid-branch `LEARN` proofs), deduplicate/serialize in 3-zone format, and distill back into Stage-1 SFT + Stage-2 GRPO.
+2. **Longer Balanced Stage-2 GRPO (`150–250` steps)**
+   - Extend beyond `60` steps with periodic retention replay on `ood_list_triple_concat_nil`-adjacent and `bithack`-adjacent ID/R1 families (plus slightly higher KL anchor if cross-family drift appears) to convert search-only probability mass into `k=1` greedy solves without regressing sibling families.
+3. **Close Remaining Zero-Support Training Gaps (Domain-General, Zero Benchmark Contamination)**
+   - **`cost == 0` Track-A identities (`Lt (cost ^0) N1`):** Seed trivial algebraic-cancellation synthesis specs returning `(c_var N0)` (directly unlocks the `souper_identity_algebra` `0/12` regime).
+   - **Pure `Int` arithmetic `O_SMT` goals on Track B:** Seed quantifier-free/linear `Int` arithmetic goals dispatched to `O_SMT` (directly unlocks the `miniF2F.Algebra` `0/8` regime).
+   - **Deeper propositional case splits (`4`-variable `prop_logic`) & `ite` + fold compositions:** Expand generator arity/composition depth slightly to cover `ood_prop_four_var_cases` (`0/30`) and `ood_relu_plus_fold` (`0/30`).
