@@ -37,8 +37,8 @@ from tracett_lm.ablations import (
 )
 from tracett_lm.datagen_track_b import build_track_b_forced_recovery_problems
 from tracett_lm.fullset_eval import attach_wilson_cis, compare_outcomes_paired
-from tracett_lm.sft import load_checkpoint
-from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.model.checkpoint import load_checkpoint
 
 
 def _save_json(path: Path, data: dict[str, Any]) -> None:

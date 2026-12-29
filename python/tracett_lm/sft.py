@@ -33,11 +33,9 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from tracett_lm.model import ModelConfig, TraceTTLM, build_doc_positions_and_mask
-from tracett_lm.optim import FastMuon, split_muon_and_adamw_params, wsd_lr_scale
-
-PAD_ID: int = 0
-BOS_ID: int = 1
-EOS_ID: int = 2
+from tracett_lm.model.checkpoint import load_checkpoint, save_checkpoint
+from tracett_lm.model.optim import FastMuon, split_muon_and_adamw_params, wsd_lr_scale
+from tracett_lm.tokens import BOS_ID, EOS_ID, PAD_ID
 
 
 class PackedSegmentDataset(Dataset):
@@ -243,20 +241,6 @@ def evaluate_sft(
         "val_ppl": val_ppl,
         "masked_tokens": total_weight,
     }
-
-
-def load_checkpoint(
-    checkpoint_path: str | Path,
-    device: str | torch.device = "cpu",
-) -> tuple[TraceTTLM, dict[str, Any]]:
-    """Load a ``TraceTTLM`` and its checkpoint metadata dict from disk."""
-    ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
-    config_dict = ckpt["model_config"]
-    config = ModelConfig(**config_dict)
-    model = TraceTTLM(config)
-    model.load_state_dict(ckpt["model_state_dict"])
-    model.to(device)
-    return model, ckpt
 
 
 def train_sft(

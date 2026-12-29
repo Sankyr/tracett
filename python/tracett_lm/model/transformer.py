@@ -626,7 +626,7 @@ class TraceTTLM(nn.Module):
         """Return total number of unique parameters (tied embeddings counted once)."""
         return sum(p.numel() for p in self.parameters())
 
-    def forward(
+    def forward_hidden(
         self,
         tokens: torch.Tensor,
         position_ids: torch.Tensor | None = None,
@@ -634,14 +634,11 @@ class TraceTTLM(nn.Module):
         kv_cache: KVCache | None = None,
         use_cache: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, KVCache]:
-        """Run a forward pass over token IDs.
+        """Run the transformer backbone and return final normalized hidden states ``(B, T, d_model)``.
 
-        Args:
-            tokens: Integer token IDs of shape ``(B, T)`` in ``[0, vocab_size)``.
-            position_ids: Optional RoPE position indices of shape ``(T,)`` or ``(B, T)``.
-            attn_mask: Optional attention mask broadcastable to ``(B, 1, T, T_total)``.
-            kv_cache: Optional per-layer list of ``(k, v)`` tensors from prior steps.
-            use_cache: If ``True``, returns ``(logits, new_kv_cache)``; otherwise ``logits``.
+        Separating backbone hidden states from the tied ``lm_head`` projection allows
+        auxiliary heads (e.g., Phase 7.2 Process Value Head ``V(snapshot)``) to share
+        the exact same backbone representations without changing checkpoint weights.
         """
         if kv_cache is not None:
             if len(kv_cache) != len(self.transformer_blocks):
@@ -690,8 +687,54 @@ class TraceTTLM(nn.Module):
         else:
             H = xs[-1]
 
-        logits = F.linear(self.final_norm(H), self.w_embed.weight)
+        hidden = self.final_norm(H)
         if use_cache:
             assert new_cache is not None
+            return hidden, new_cache
+        return hidden
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+        kv_cache: KVCache | None = None,
+        use_cache: bool = False,
+        return_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Run a forward pass over token IDs.
+
+        Args:
+            tokens: Integer token IDs of shape ``(B, T)`` in ``[0, vocab_size)``.
+            position_ids: Optional RoPE position indices of shape ``(T,)`` or ``(B, T)``.
+            attn_mask: Optional attention mask broadcastable to ``(B, 1, T, T_total)``.
+            kv_cache: Optional per-layer list of ``(k, v)`` tensors from prior steps.
+            use_cache: If ``True``, returns ``(logits, new_kv_cache)`` (or ``(logits, new_kv_cache, hidden)``
+                when ``return_hidden=True``).
+            return_hidden: If ``True``, also returns final normalized hidden states ``(B, T, d_model)``.
+        """
+        if use_cache:
+            hidden, new_cache = self.forward_hidden(
+                tokens,
+                position_ids=position_ids,
+                attn_mask=attn_mask,
+                kv_cache=kv_cache,
+                use_cache=True,
+            )  # type: ignore[misc]
+            logits = F.linear(hidden, self.w_embed.weight)
+            if return_hidden:
+                return logits, new_cache, hidden
             return logits, new_cache
+
+        hidden = self.forward_hidden(
+            tokens,
+            position_ids=position_ids,
+            attn_mask=attn_mask,
+            kv_cache=kv_cache,
+            use_cache=False,
+        )
+        assert isinstance(hidden, torch.Tensor)
+        logits = F.linear(hidden, self.w_embed.weight)
+        if return_hidden:
+            return logits, hidden
         return logits

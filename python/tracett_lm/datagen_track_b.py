@@ -1568,23 +1568,15 @@ def generate_track_b_dataset(
     out_path.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
-    exclude_keys: set[tuple[str, ...]] = set()
-    for p_str in exclude_eval_paths or ():
-        p = Path(p_str)
-        if p.exists():
-            for line in p.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    exclude_keys.add(tuple(json.loads(line)["setup_cmds"]))
-    # Always exclude all 105 extended Lean transfer theorems & Spec examples when generating v2
-    if include_v2_families:
-        from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
-        from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+    from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
 
-        for row in LEAN_EXTENDED_TRANSFER_BENCHMARK:
-            exclude_keys.add(tuple(row["setup_cmds"]))
-        for ex in SPEC_WORKED_EXAMPLES:
-            if ex.get("backend") == "lean":
-                exclude_keys.add(tuple(ex["setup_cmds"]))
+    exclude_keys: set[tuple[str, ...]] = {
+        tuple(k.split("\n"))
+        for k in load_all_eval_exclusion_keys(
+            extra_jsonl_paths=exclude_eval_paths,
+            include_default_jsonls=False,
+        )
+    }
 
     families = TRACK_B_V2_FAMILIES if include_v2_families else TRACK_B_FAMILIES
     # Keep new v2 families compact (16.7% total) so the 4 core families preserve full capacity!

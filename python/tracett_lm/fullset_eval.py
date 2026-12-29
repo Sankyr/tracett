@@ -30,7 +30,7 @@ from tracett_lm.ablations import (
     wilson_ci,
 )
 from tracett_lm.grpo import RUNG1_TEMPLATES, sample_rung1_problem
-from tracett_lm.sft import load_checkpoint
+from tracett_lm.model.checkpoint import load_checkpoint
 
 
 def build_disjoint_rung1_eval(

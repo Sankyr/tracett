@@ -2550,14 +2550,18 @@ def generate_dataset(
     out_path.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
-    exclude_keys = _load_exclude_keys(exclude_eval_paths)
-    # Also exclude Souper external transfer targets whenever generating Track-A v2 shards
-    if wit_eval_prob > 0.0 or chained_eval_prob > 0.0:
-        from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
-        for row in SOUPER_TRANSFER_BENCHMARK:
-            sc = row["setup_cmds"]
-            if len(sc) == 2:
-                exclude_keys.add((sc[0], sc[1]))
+    file_exclude_keys = _load_exclude_keys(exclude_eval_paths)
+    exclude_keys = set(file_exclude_keys)
+    # Wire through canonical zero-contamination firewall (Spec 9 + Souper 52 + frozen evals)
+    from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
+
+    for fkey in load_all_eval_exclusion_keys(
+        extra_jsonl_paths=exclude_eval_paths,
+        include_default_jsonls=False,
+    ):
+        parts = fkey.split("\n")
+        if len(parts) == 2:
+            exclude_keys.add((parts[0], parts[1]))
     train_specs, val_specs, eval_specs = _sample_unique_specs(
         n_train, n_val, n_eval, rng, exclude_keys=exclude_keys
     )
@@ -2619,7 +2623,8 @@ def generate_dataset(
 
     result: dict = {
         "out_dir": str(out_path),
-        "excluded_eval_count": len(exclude_keys),
+        "excluded_eval_count": len(file_exclude_keys),
+        "firewall_excluded_count": len(exclude_keys),
         "train": train_meta,
         "val": val_meta,
         "eval": {

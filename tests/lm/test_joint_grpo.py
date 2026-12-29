@@ -20,9 +20,9 @@ from tracett_lm.grpo import (
     sample_tb_rung1_problem,
     train_grpo,
 )
-from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 from tracett_lm.model import ModelConfig, TraceTTLM
-from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
 
 
 def test_joint_ab_curriculum_alternation_exclusions_and_forced_fail() -> None:

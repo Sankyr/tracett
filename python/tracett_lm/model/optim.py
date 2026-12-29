@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
-from tracett_lm.model import MUDDConnection
+from tracett_lm.model.transformer import MUDDConnection
 
 _CUDA_NS_COMPILED: Callable[
     [torch.Tensor, tuple[float, float, float], int, float, torch.dtype],

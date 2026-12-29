@@ -41,7 +41,17 @@ import tracett_core
 
 from tracett_lm.ablations import load_eval_problems
 from tracett_lm.fullset_eval import compare_outcomes_paired
+from tracett_lm.eval.benchmarks.lean_transfer import (
+    LEAN_INIT_TRANSFER_BENCHMARK,
+    PURE_LEAN_TRANSFER_FAMILIES,
+)
 from tracett_lm.grpo import (
+    _sample_from_masked_logits,
+    collect_batched_rollouts,
+)
+from tracett_lm.model import TraceTTLM
+from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.tokens import (
     BACK_ID,
     BAN_ID,
     BOS_ID,
@@ -52,15 +62,7 @@ from tracett_lm.grpo import (
     NEWLINE_ID,
     PAD_ID,
     Z3_ID,
-    _sample_from_masked_logits,
-    collect_batched_rollouts,
 )
-from tracett_lm.lean_bench_transfer import (
-    LEAN_INIT_TRANSFER_BENCHMARK,
-    PURE_LEAN_TRANSFER_FAMILIES,
-)
-from tracett_lm.model import TraceTTLM
-from tracett_lm.sft import load_checkpoint
 from tracett_lm.ablations import wilson_ci
 
 

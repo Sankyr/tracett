@@ -36,7 +36,10 @@ from tracett_lm.datagen_track_b import build_track_b_forced_recovery_problems
 from tracett_lm.eval_phase63 import _add_wilson_fields, _audit_track_a_wit_eval, _eval_lean_k1_with_audit
 from tracett_lm.fullset_eval import build_disjoint_rung1_eval, compare_outcomes_paired
 from tracett_lm.grpo import collect_batched_rollouts
-from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK, LEAN_INIT_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.lean_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK, LEAN_INIT_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.model.checkpoint import load_checkpoint
 from tracett_lm.search import (
     DEFAULT_BUDGETS,
     _outcomes_at_budget,
@@ -44,9 +47,6 @@ from tracett_lm.search import (
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
 )
-from tracett_lm.sft import load_checkpoint
-from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
-from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
 
 FAMILY_TARGETS_200 = {
     "unary_bithack": 50,

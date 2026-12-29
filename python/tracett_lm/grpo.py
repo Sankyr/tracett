@@ -49,40 +49,41 @@ from tracett_lm.datagen import (
     sample_ood_problem,
     sample_problem,
 )
+from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
 from tracett_lm.model import ModelConfig, TraceTTLM
-from tracett_lm.sft import load_checkpoint
-
-# Frozen TraceTT v11 token IDs (crates/tracett-core/src/vocab.rs)
-PAD_ID: int = 0
-BOS_ID: int = 1
-EOS_ID: int = 2
-Z2_ID: int = 3
-Z3_ID: int = 4
-NEWLINE_ID: int = 14
-FOCUS_ID: int = 16
-INTRO_ID: int = 17
-STEP_ID: int = 21
-TRY_ID: int = 22
-EVAL_ID: int = 23
-CALL_ID: int = 24
-LEARN_ID: int = 25
-BACK_ID: int = 26
-QED_ID: int = 27
-UNDERSCORE_ID: int = 28
-OK_ID: int = 29
-RES_ID: int = 30
-FAIL_ID: int = 31
-WIT_ID: int = 32
-BAN_ID: int = 33
-E_TERM_ID: int = 36
-LBRACK_ID: int = 7
-RBRACK_ID: int = 8
-ASSIGN_ID: int = 12
-SLOT0_ID: int = 65
-HOLE0_ID: int = 105
-SLOT_PLUS_ID: int = 170
-HOLE_PLUS_ID: int = 173
-O_FUZZ_ID: int = 251
+from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.tokens import (
+    ASSIGN_ID,
+    BACK_ID,
+    BAN_ID,
+    BOS_ID,
+    CALL_ID,
+    EOS_ID,
+    EVAL_ID,
+    E_TERM_ID,
+    FAIL_ID,
+    FOCUS_ID,
+    HOLE0_ID,
+    HOLE_PLUS_ID,
+    INTRO_ID,
+    LBRACK_ID,
+    LEARN_ID,
+    NEWLINE_ID,
+    OK_ID,
+    O_FUZZ_ID,
+    PAD_ID,
+    QED_ID,
+    RBRACK_ID,
+    RES_ID,
+    SLOT0_ID,
+    SLOT_PLUS_ID,
+    STEP_ID,
+    TRY_ID,
+    UNDERSCORE_ID,
+    WIT_ID,
+    Z2_ID,
+    Z3_ID,
+)
 
 
 class ActionRole(str, Enum):
@@ -1706,20 +1707,8 @@ class TrackBGradualOODCurriculum:
         self.rung_seen: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._counter = 0
 
-        # Always exclude Spec Worked Examples and ALL 105 Lean extended transfer benchmark theorems!
-        try:
-            from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
-            for row in LEAN_EXTENDED_TRANSFER_BENCHMARK:
-                self.eval_exclude_keys.add("\n".join(row["setup_cmds"]))
-        except Exception:
-            pass
-        try:
-            from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
-            for ex in SPEC_WORKED_EXAMPLES:
-                if ex.get("backend") == "lean":
-                    self.eval_exclude_keys.add("\n".join(ex["setup_cmds"]))
-        except Exception:
-            pass
+        # Always exclude Spec Worked Examples, all 105 Lean extended theorems, & 52 Souper targets via canonical firewall
+        self.eval_exclude_keys.update(load_all_eval_exclusion_keys(include_default_jsonls=False))
 
     def _stage_weights(self) -> tuple[float, float, float, float]:
         if self.stage == 0:
@@ -2060,25 +2049,8 @@ class JointABGradualOODCurriculum:
         self.max_forced_bans = max(1, int(max_forced_bans))
         self.wit_policy = str(wit_policy)
         excl = set(eval_exclude_keys or ())
-        # Always exclude ALL 9 Spec Worked Examples, ALL 105 Lean extended theorems, and ALL 52 Souper targets!
-        try:
-            from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
-            for ex in SPEC_WORKED_EXAMPLES:
-                excl.add("\n".join(ex["setup_cmds"]))
-        except Exception:
-            pass
-        try:
-            from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
-            for row in LEAN_EXTENDED_TRANSFER_BENCHMARK:
-                excl.add("\n".join(row["setup_cmds"]))
-        except Exception:
-            pass
-        try:
-            from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
-            for row in SOUPER_TRANSFER_BENCHMARK:
-                excl.add("\n".join(row["setup_cmds"]))
-        except Exception:
-            pass
+        # Canonical zero-contamination firewall (Spec 9 + Lean 105 + Souper 52)
+        excl.update(load_all_eval_exclusion_keys(include_default_jsonls=False))
 
         self.track_a = GradualOODCurriculum(seed=seed, eval_exclude_keys=excl)
         self.track_b = TrackBGradualOODCurriculum(seed=seed + 1000, eval_exclude_keys=excl)

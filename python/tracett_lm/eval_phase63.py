@@ -24,15 +24,16 @@ import tracett_core
 from tracett_lm.ablations import evaluate_policy_batched, load_eval_problems, mcnemar_exact, wilson_ci
 from tracett_lm.datagen_track_b import build_track_b_forced_recovery_problems
 from tracett_lm.fullset_eval import build_disjoint_rung1_eval, compare_outcomes_paired
-from tracett_lm.grpo import EVAL_ID, LEARN_ID, collect_batched_rollouts
-from tracett_lm.lean_bench_transfer import (
+from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_EXTENDED_TRANSFER_BENCHMARK,
     LEAN_INIT_TRANSFER_BENCHMARK,
     PURE_LEAN_TRANSFER_FAMILIES,
 )
-from tracett_lm.sft import load_checkpoint
-from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
-from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.grpo import collect_batched_rollouts
+from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.tokens import EVAL_ID, LEARN_ID
 
 
 def _add_wilson_fields(rep: dict[str, Any]) -> dict[str, Any]:

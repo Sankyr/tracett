@@ -19,11 +19,11 @@ from tracett_lm.datagen_track_b import (
     build_track_b_trace,
     sample_track_b_problem,
 )
-from tracett_lm.lean_bench_transfer import (
+from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_EXTENDED_TRANSFER_BENCHMARK,
     verify_lean_extended_benchmark,
 )
-from tracett_lm.souper_transfer import (
+from tracett_lm.eval.benchmarks.souper import (
     SOUPER_TRANSFER_BENCHMARK,
     verify_souper_transfer_benchmark,
 )

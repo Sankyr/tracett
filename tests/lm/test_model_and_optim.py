@@ -14,7 +14,7 @@ from tracett_lm.model import (
     TraceTTLM,
     build_doc_positions_and_mask,
 )
-from tracett_lm.optim import (
+from tracett_lm.model.optim import (
     FastMuon,
     split_muon_and_adamw_params,
     wsd_lr_scale,

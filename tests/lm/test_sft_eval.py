@@ -18,17 +18,15 @@ from tracett_lm.eval_bench import (
     solve_problem,
 )
 from tracett_lm.model import ModelConfig, TraceTTLM
+from tracett_lm.model.checkpoint import load_checkpoint
 from tracett_lm.sft import (
-    BOS_ID,
-    EOS_ID,
-    PAD_ID,
     PackedSegmentDataset,
     evaluate_sft,
-    load_checkpoint,
     main as sft_main,
     masked_cross_entropy,
     train_sft,
 )
+from tracett_lm.tokens import BOS_ID, EOS_ID, PAD_ID
 
 
 def _make_synthetic_shard(path: Path, segments: list[tuple[list[int], list[float]]]) -> Path:

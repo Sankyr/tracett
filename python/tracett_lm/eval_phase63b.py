@@ -36,7 +36,9 @@ from tracett_lm.ablations import (
     wilson_ci,
 )
 from tracett_lm.fullset_eval import compare_outcomes_paired
-from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.lean_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
+from tracett_lm.model.checkpoint import load_checkpoint
 from tracett_lm.search import (
     DEFAULT_BUDGETS,
     DEFAULT_K_LADDER,
@@ -45,8 +47,6 @@ from tracett_lm.search import (
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
 )
-from tracett_lm.sft import load_checkpoint
-from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
 
 
 FAMILY_TARGETS_200 = {

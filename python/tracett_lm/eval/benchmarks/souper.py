@@ -346,7 +346,7 @@ def verify_souper_transfer_benchmark() -> dict[str, int]:
     """
     import json
     from pathlib import Path
-    from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+    from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 
     forbidden: set[str] = set()
     for ex in SPEC_WORKED_EXAMPLES:

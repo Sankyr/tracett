@@ -22,21 +22,21 @@ import torch.nn.functional as F
 import tracett_core
 
 from tracett_lm.model import TraceTTLM
-from tracett_lm.sft import load_checkpoint
-
-# Frozen TraceTT v11 token IDs (see crates/tracett-core/src/vocab.rs)
-PAD_ID: int = 0
-BOS_ID: int = 1
-EOS_ID: int = 2
-Z2_ID: int = 3
-Z3_ID: int = 4
-NEWLINE_ID: int = 14
-FOCUS_ID: int = 16
-BACK_ID: int = 26
-QED_ID: int = 27
-FAIL_ID: int = 31
-BAN_ID: int = 33
-E_TERM_ID: int = 36
+from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.tokens import (
+    BACK_ID,
+    BAN_ID,
+    BOS_ID,
+    EOS_ID,
+    E_TERM_ID,
+    FAIL_ID,
+    FOCUS_ID,
+    NEWLINE_ID,
+    PAD_ID,
+    QED_ID,
+    Z2_ID,
+    Z3_ID,
+)
 
 
 def _sample_next_token(

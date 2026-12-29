@@ -27,7 +27,8 @@ import tracett_core
 
 from tracett_lm.grpo import EpisodeRollout, collect_batched_rollouts, train_grpo
 from tracett_lm.model import ModelConfig, TraceTTLM
-from tracett_lm.sft import load_checkpoint, train_sft
+from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.sft import train_sft
 
 
 def load_eval_problems(

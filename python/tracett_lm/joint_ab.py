@@ -36,9 +36,10 @@ from tracett_lm.fullset_eval import (
     build_disjoint_rung1_eval,
     compare_outcomes_paired,
 )
-from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
-from tracett_lm.sft import PackedSegmentDataset, evaluate_sft, load_checkpoint
-from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.sft import PackedSegmentDataset, evaluate_sft
 
 
 def merge_shards_balanced(

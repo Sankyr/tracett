@@ -25,7 +25,7 @@ from tracett_lm.grpo import (
     sample_tb_rung3_problem,
     train_grpo,
 )
-from tracett_lm.lean_bench_transfer import (
+from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_INIT_TRANSFER_BENCHMARK,
     verify_lean_transfer_benchmark,
 )
