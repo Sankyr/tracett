@@ -16,6 +16,7 @@ cross-track bleed / hex-spiral / invalid-BACK deltas, and failure-mode counts.
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import time
@@ -29,9 +30,20 @@ from tracett_lm.eval.benchmarks.lean_transfer import (
     PURE_LEAN_TRANSFER_FAMILIES,
 )
 from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
-from tracett_lm.eval.metrics import mcnemar_exact, wilson_ci
+from tracett_lm.eval.metrics import (
+    compare_outcomes_paired,
+    mcnemar_exact,
+    outcomes_at_budget,
+    save_json,
+    wilson_ci,
+)
 from tracett_lm.eval.runner import load_eval_problems
 from tracett_lm.model import load_checkpoint
+from tracett_lm.search import (
+    run_arm_a_best_of_n,
+    run_arm_b_ban_escalation,
+    run_arm_c_bfs_tree,
+)
 from tracett_lm.search.types import has_surviving_zone2_learn
 from tracett_lm.tokens import BACK_ID, EVAL_ID, LEARN_ID, NEWLINE_ID, STEP_ID
 from tracett_lm.train.rollouts import EpisodeRollout, collect_batched_rollouts
@@ -397,8 +409,355 @@ def _pair_before_after(before: dict[str, Any], after: dict[str, Any]) -> dict[st
     }
 
 
+def _pair_search_reports(
+    after_rep: dict[str, Any],
+    before_rep: dict[str, Any],
+    *,
+    budgets: tuple[int, ...] = (16, 64, 256),
+    label_a: str = "after",
+    label_b: str = "before",
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for B in budgets:
+        oa = outcomes_at_budget(after_rep["problem_outcomes"], B)
+        ob = outcomes_at_budget(before_rep["problem_outcomes"], B)
+        paired = compare_outcomes_paired(oa, ob, label_a=label_a, label_b=label_b)
+        a_map = {o["id"]: bool(o["passed"]) for o in oa}
+        b_map = {o["id"]: bool(o["passed"]) for o in ob}
+        gained = [o["id"] for o in oa if a_map[o["id"]] and not b_map.get(o["id"], False)]
+        lost = [o["id"] for o in oa if (not a_map[o["id"]]) and b_map.get(o["id"], False)]
+        out[str(B)] = {
+            **paired,
+            "gained_ids": gained,
+            "lost_ids": lost,
+            "before_learn": int(before_rep.get("solved_with_learn", 0)),
+            "after_learn": int(after_rep.get("solved_with_learn", 0)),
+            "before_pure_0ax": int(before_rep.get("pure_lean_passed_0ax", 0)),
+            "after_pure_0ax": int(after_rep.get("pure_lean_passed_0ax", 0)),
+            "before_pure_axioms": int(before_rep.get("pure_tracked_axioms", 0)),
+            "after_pure_axioms": int(after_rep.get("pure_tracked_axioms", 0)),
+            "before_dup_ban": int(before_rep.get("total_dup_ban_count", 0)),
+            "after_dup_ban": int(after_rep.get("total_dup_ban_count", 0)),
+        }
+    return out
+
+
+def _per_family_search_b256(rep: dict[str, Any], budget: int = 256) -> dict[str, dict[str, Any]]:
+    oa = outcomes_at_budget(rep["problem_outcomes"], budget)
+    by_fam: dict[str, list[bool]] = {}
+    for o in oa:
+        by_fam.setdefault(o["family"], []).append(bool(o["passed"]))
+    out: dict[str, dict[str, Any]] = {}
+    for fam, flags in sorted(by_fam.items()):
+        c = sum(flags)
+        n = len(flags)
+        lo, hi = wilson_ci(c, n)
+        out[fam] = {"pass_count": c, "num_problems": n, "pass_rate": c / max(1, n), "wilson_95": [round(lo, 4), round(hi, 4)]}
+    return out
+
+
+def run_refresh_lean_baselines(*, device: str = "cuda") -> None:
+    """Eval-only post-hardening refresh of Lean 105 SFT scaling + 10M/28M search anchors."""
+    print(f"[Exp 15b Refresh] Running Post-Hardening Lean 105 SFT Scaling & Search Refresh on {device}", flush=True)
+    if not OUT_JSON.exists():
+        raise FileNotFoundError(f"{OUT_JSON} not found; run base Exp 15b greedy check first.")
+    results = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+    e14b = json.loads(Path("checkpoints/exp14b_v2_search_and_k4.json").read_text(encoding="utf-8"))
+    e15 = json.loads(Path("checkpoints/exp15_scaling_and_search.json").read_text(encoding="utf-8"))
+    lean_105 = list(LEAN_EXTENDED_TRANSFER_BENCHMARK)
+
+    budgets: tuple[int, ...] = (16, 64, 256)
+    k_ladder: tuple[int, ...] = (1, 4, 8, 16, 24, 32, 48, 64)
+
+    # ------------------------------------------------------------------
+    # Stage 1: Matched SFT Scaling Greedy (Lean 105, k=1, T=0.0, max_turns=24, seed=42)
+    # ------------------------------------------------------------------
+    sft_sec = results.setdefault("sft_scaling_lean_105", {})
+    sft_specs = [
+        ("sft_3m", "checkpoints/sft_joint_ab_v2_plain_8l_160d.pt", 20),
+        ("sft_10m", "checkpoints/sft_joint_ab_v2_plain_12l_256d.pt", 20),
+        ("sft_28m", "checkpoints/sft_joint_ab_v2_plain_16l_384d.pt", 16),
+    ]
+    print("\n================ [Stage 1/3] Matched SFT Scaling on Lean 105 (Hardened Mask) ================", flush=True)
+    for label, ckpt_path, batch_sz in sft_specs:
+        if label in sft_sec and "after" in sft_sec[label]:
+            a = sft_sec[label]["after"]
+            print(f"  [{label:8s}] (cached) {a['pass_count']}/105 ({a['pass@1']*100:.1f}%)", flush=True)
+            continue
+        model, _ = load_checkpoint(ckpt_path, device=device)
+        model.eval()
+        n_params = model.count_parameters()
+        after_rep = _eval_suite_with_diagnostics(
+            model,
+            lean_105,
+            backend="lean",
+            max_turns=24,
+            max_cmd_tokens=140,
+            batch_problems=min(batch_sz, 16),
+            device=device,
+            wit_policy="latest_1",
+            seed=SEED,
+        )
+        del model
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+        before_sum = _summarize_before_cached(e15["scaling_sft"][label]["lean_105_k1"], max_turns=24)
+        delta = _pair_before_after(before_sum, after_rep)
+        sft_sec[label] = {
+            "checkpoint": ckpt_path,
+            "params": n_params,
+            "after": after_rep,
+            "before_summary": {k: v for k, v in before_sum.items() if k != "problem_outcomes"},
+            "paired_before_after": delta,
+        }
+        save_json(OUT_JSON, results)
+        za = after_rep["zero_axiom_audit"]
+        print(
+            f"  [{label:8s}] pass: {delta['before_pass']} -> {delta['after_pass']}/105 "
+            f"(+{delta['gained_b']}/-{delta['lost_c']}, p={delta['mcnemar_p']:.4g}) | "
+            f"pure_0ax={za['pure_0ax']}/{za['pure_total']} viol={za['pure_via_smt']} "
+            f"LEARN_sol={za['mid_branch_learn_solved']} | "
+            f"E_TERM: {delta['before_e_term_rate']*100:.2f}% -> {delta['after_e_term_rate']*100:.2f}% | "
+            f"non_mut_cap: {delta['before_non_mutating_cap']} -> {delta['after_non_mutating_cap']} "
+            f"bleed={delta['after_cross_track_bleed_turns']} ({after_rep['elapsed_s']}s)",
+            flush=True,
+        )
+        if delta["gained_ids"] or delta["lost_ids"]:
+            print(f"      gained={delta['gained_ids']} lost={delta['lost_ids']}", flush=True)
+
+    # Pairwise hardened SFT scaling + GRPO vs SFT comparisons (reusing cached GRPO 10M & 28M)
+    o_s3 = sft_sec["sft_3m"]["after"]["problem_outcomes"]
+    o_s10 = sft_sec["sft_10m"]["after"]["problem_outcomes"]
+    o_s28 = sft_sec["sft_28m"]["after"]["problem_outcomes"]
+    o_g10 = results["models"]["grpo_10m_v2"]["after"]["lean_extended_105"]["problem_outcomes"]
+    o_g28 = results["models"]["grpo_28m_v2"]["after"]["lean_extended_105"]["problem_outcomes"]
+    sft_sec["paired_scaling"] = {
+        "sft_28m_vs_10m": compare_outcomes_paired(o_s28, o_s10, label_a="sft_28m", label_b="sft_10m"),
+        "sft_10m_vs_3m": compare_outcomes_paired(o_s10, o_s3, label_a="sft_10m", label_b="sft_3m"),
+        "sft_28m_vs_3m": compare_outcomes_paired(o_s28, o_s3, label_a="sft_28m", label_b="sft_3m"),
+        "grpo_10m_vs_sft_10m": compare_outcomes_paired(o_g10, o_s10, label_a="grpo_10m", label_b="sft_10m"),
+        "grpo_28m_vs_sft_28m": compare_outcomes_paired(o_g28, o_s28, label_a="grpo_28m", label_b="sft_28m"),
+        "grpo_28m_vs_grpo_10m": compare_outcomes_paired(o_g28, o_g10, label_a="grpo_28m", label_b="grpo_10m"),
+    }
+    save_json(OUT_JSON, results)
+    for k, v in sft_sec["paired_scaling"].items():
+        ov = v["overall"]
+        print(
+            f"  [Paired {k:22s}] {ov['a_pass']} vs {ov['b_pass']}/105 (b={ov['b']}, c={ov['c']}, p={ov['p_value']:.4g})",
+            flush=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Stage 2: 9.71M Search Refresh on Lean 105 (Arm C -> Arm B)
+    # ------------------------------------------------------------------
+    search_sec = results.setdefault("search_lean_105", {})
+    search_sec["meta"] = {
+        "budgets": list(budgets),
+        "k_ladder": list(k_ladder),
+        "wit_policy": "latest_1",
+        "max_turns": 20,
+        "max_cmd_tokens": 140,
+        "seed": SEED,
+    }
+    m10_sec = search_sec.setdefault("grpo_10m_v2", {})
+    m10_before = e14b["search_benchmarks"]["lean_extended_105"]
+    print("\n================ [Stage 2/3] 9.71M GRPO Search Refresh on Lean 105 (Arm C, Arm B) ================", flush=True)
+    need_10m = any(k not in m10_sec for k in ("arm_c_bfs_tree", "arm_b_ban_escalation"))
+    if need_10m:
+        model_10m, _ = load_checkpoint("checkpoints/grpo_joint_ab_v2_plain_12l_256d.pt", device=device)
+        model_10m.eval()
+        if "arm_c_bfs_tree" not in m10_sec:
+            rep_c10 = run_arm_c_bfs_tree(
+                model_10m, lean_105, backend="lean", wit_policy="latest_1",
+                budgets=budgets, branch_factor=4, max_depth=20, max_cmd_tokens=140,
+                batch_problems=12, device=device, seed=SEED,
+            )
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            rep_c10["per_family_b256"] = _per_family_search_b256(rep_c10, 256)
+            m10_sec["arm_c_bfs_tree"] = rep_c10
+            m10_sec.setdefault("paired_before_after", {})["arm_c_bfs_tree"] = _pair_search_reports(
+                rep_c10, m10_before["arm_c_bfs_tree"], budgets=budgets
+            )
+            save_json(OUT_JSON, results)
+            p256 = m10_sec["paired_before_after"]["arm_c_bfs_tree"]["256"]["overall"]
+            print(
+                f"  [10M Arm C BFS-Tree ] B=16:{rep_c10['at_budget']['16']['pass_count']} "
+                f"B=64:{rep_c10['at_budget']['64']['pass_count']} B=256:{rep_c10['at_budget']['256']['pass_count']}/105 "
+                f"(before {p256['b_pass']} -> {p256['a_pass']}, +{p256['b']}/-{p256['c']}, p={p256['p_value']:.4g}) "
+                f"| LEARN_sol={rep_c10['solved_with_learn']} ax={rep_c10['pure_tracked_axioms']} "
+                f"vram={rep_c10['peak_vram_gb']}GB ({rep_c10['elapsed_s']}s)",
+                flush=True,
+            )
+        if "arm_b_ban_escalation" not in m10_sec:
+            rep_b10 = run_arm_b_ban_escalation(
+                model_10m, lean_105, backend="lean", wit_policy="latest_1",
+                budgets=budgets, attempt_turns=12, max_bans_per_session=6, max_cmd_tokens=140,
+                batch_problems=16, device=device, seed=SEED,
+            )
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            rep_b10["per_family_b256"] = _per_family_search_b256(rep_b10, 256)
+            m10_sec["arm_b_ban_escalation"] = rep_b10
+            m10_sec.setdefault("paired_before_after", {})["arm_b_ban_escalation"] = _pair_search_reports(
+                rep_b10, m10_before["arm_b_ban_escalation"], budgets=budgets
+            )
+            save_json(OUT_JSON, results)
+            p256 = m10_sec["paired_before_after"]["arm_b_ban_escalation"]["256"]["overall"]
+            print(
+                f"  [10M Arm B BAN-Escal] B=16:{rep_b10['at_budget']['16']['pass_count']} "
+                f"B=64:{rep_b10['at_budget']['64']['pass_count']} B=256:{rep_b10['at_budget']['256']['pass_count']}/105 "
+                f"(before {p256['b_pass']} -> {p256['a_pass']}, +{p256['b']}/-{p256['c']}, p={p256['p_value']:.4g}) "
+                f"| LEARN_sol={rep_b10['solved_with_learn']} ax={rep_b10['pure_tracked_axioms']} "
+                f"vram={rep_b10['peak_vram_gb']}GB ({rep_b10['elapsed_s']}s)",
+                flush=True,
+            )
+        del model_10m
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    # ------------------------------------------------------------------
+    # Stage 3: 28.4M Search Refresh on Lean 105 (Arm C -> Arm A -> Arm B)
+    # ------------------------------------------------------------------
+    m28_sec = search_sec.setdefault("grpo_28m_v2", {})
+    m28_before = e15["search_28m"]["lean_extended_105"]
+    print("\n================ [Stage 3/3] 28.4M GRPO Search Refresh on Lean 105 (Arm C, Arm A, Arm B) ================", flush=True)
+    need_28m = any(k not in m28_sec for k in ("arm_c_bfs_tree", "arm_a_best_of_n", "arm_b_ban_escalation"))
+    if need_28m:
+        model_28m, _ = load_checkpoint("checkpoints/grpo_joint_ab_v2_plain_16l_384d.pt", device=device)
+        model_28m.eval()
+        if "arm_c_bfs_tree" not in m28_sec:
+            rep_c28 = run_arm_c_bfs_tree(
+                model_28m, lean_105, backend="lean", wit_policy="latest_1",
+                budgets=budgets, branch_factor=4, max_depth=20, max_cmd_tokens=140,
+                batch_problems=12, device=device, seed=SEED,
+            )
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            rep_c28["per_family_b256"] = _per_family_search_b256(rep_c28, 256)
+            m28_sec["arm_c_bfs_tree"] = rep_c28
+            m28_sec.setdefault("paired_before_after", {})["arm_c_bfs_tree"] = _pair_search_reports(
+                rep_c28, m28_before["arm_c_bfs_tree"], budgets=budgets
+            )
+            save_json(OUT_JSON, results)
+            p256 = m28_sec["paired_before_after"]["arm_c_bfs_tree"]["256"]["overall"]
+            print(
+                f"  [28M Arm C BFS-Tree ] B=16:{rep_c28['at_budget']['16']['pass_count']} "
+                f"B=64:{rep_c28['at_budget']['64']['pass_count']} B=256:{rep_c28['at_budget']['256']['pass_count']}/105 "
+                f"(before {p256['b_pass']} -> {p256['a_pass']}, +{p256['b']}/-{p256['c']}, p={p256['p_value']:.4g}) "
+                f"| LEARN_sol={rep_c28['solved_with_learn']} ax={rep_c28['pure_tracked_axioms']} "
+                f"vram={rep_c28['peak_vram_gb']}GB ({rep_c28['elapsed_s']}s)",
+                flush=True,
+            )
+        if "arm_a_best_of_n" not in m28_sec:
+            rep_a28 = run_arm_a_best_of_n(
+                model_28m, lean_105, backend="lean", wit_policy="latest_1",
+                k_ladder=k_ladder, budgets=budgets, max_turns=20, max_cmd_tokens=140,
+                batch_episodes=32, stop_at_budget=True, device=device, seed=SEED,
+            )
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            rep_a28["per_family_b256"] = _per_family_search_b256(rep_a28, 256)
+            m28_sec["arm_a_best_of_n"] = rep_a28
+            m28_sec.setdefault("paired_before_after", {})["arm_a_best_of_n"] = _pair_search_reports(
+                rep_a28, m28_before["arm_a_best_of_n"], budgets=budgets
+            )
+            save_json(OUT_JSON, results)
+            p256 = m28_sec["paired_before_after"]["arm_a_best_of_n"]["256"]["overall"]
+            print(
+                f"  [28M Arm A Best-of-N] B=16:{rep_a28['at_budget']['16']['pass_count']} "
+                f"B=64:{rep_a28['at_budget']['64']['pass_count']} B=256:{rep_a28['at_budget']['256']['pass_count']}/105 "
+                f"(before {p256['b_pass']} -> {p256['a_pass']}, +{p256['b']}/-{p256['c']}, p={p256['p_value']:.4g}) "
+                f"| LEARN_sol={rep_a28['solved_with_learn']} ax={rep_a28['pure_tracked_axioms']} "
+                f"vram={rep_a28['peak_vram_gb']}GB ({rep_a28['elapsed_s']}s)",
+                flush=True,
+            )
+        if "arm_b_ban_escalation" not in m28_sec:
+            rep_b28 = run_arm_b_ban_escalation(
+                model_28m, lean_105, backend="lean", wit_policy="latest_1",
+                budgets=budgets, attempt_turns=12, max_bans_per_session=6, max_cmd_tokens=140,
+                batch_problems=16, device=device, seed=SEED,
+            )
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            rep_b28["per_family_b256"] = _per_family_search_b256(rep_b28, 256)
+            m28_sec["arm_b_ban_escalation"] = rep_b28
+            m28_sec.setdefault("paired_before_after", {})["arm_b_ban_escalation"] = _pair_search_reports(
+                rep_b28, m28_before["arm_b_ban_escalation"], budgets=budgets
+            )
+            save_json(OUT_JSON, results)
+            p256 = m28_sec["paired_before_after"]["arm_b_ban_escalation"]["256"]["overall"]
+            print(
+                f"  [28M Arm B BAN-Escal] B=16:{rep_b28['at_budget']['16']['pass_count']} "
+                f"B=64:{rep_b28['at_budget']['64']['pass_count']} B=256:{rep_b28['at_budget']['256']['pass_count']}/105 "
+                f"(before {p256['b_pass']} -> {p256['a_pass']}, +{p256['b']}/-{p256['c']}, p={p256['p_value']:.4g}) "
+                f"| LEARN_sol={rep_b28['solved_with_learn']} ax={rep_b28['pure_tracked_axioms']} "
+                f"vram={rep_b28['peak_vram_gb']}GB ({rep_b28['elapsed_s']}s)",
+                flush=True,
+            )
+        del model_28m
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    # Cross-arm & cross-model paired McNemar stats on hardened search
+    rep_a28 = m28_sec["arm_a_best_of_n"]
+    rep_b28 = m28_sec["arm_b_ban_escalation"]
+    rep_c28 = m28_sec["arm_c_bfs_tree"]
+    rep_b10 = m10_sec["arm_b_ban_escalation"]
+    rep_c10 = m10_sec["arm_c_bfs_tree"]
+
+    search_sec["paired_28m_arms"] = {}
+    search_sec["paired_10m_arms"] = {}
+    search_sec["paired_28m_vs_10m_hardened"] = {}
+    for B in budgets:
+        oa28 = outcomes_at_budget(rep_a28["problem_outcomes"], B)
+        ob28 = outcomes_at_budget(rep_b28["problem_outcomes"], B)
+        oc28 = outcomes_at_budget(rep_c28["problem_outcomes"], B)
+        ob10 = outcomes_at_budget(rep_b10["problem_outcomes"], B)
+        oc10 = outcomes_at_budget(rep_c10["problem_outcomes"], B)
+        search_sec["paired_28m_arms"][str(B)] = {
+            "ban_vs_bon": compare_outcomes_paired(ob28, oa28, label_a="28m_arm_b_ban", label_b="28m_arm_a_bon"),
+            "bfs_vs_bon": compare_outcomes_paired(oc28, oa28, label_a="28m_arm_c_bfs", label_b="28m_arm_a_bon"),
+            "bfs_vs_ban": compare_outcomes_paired(oc28, ob28, label_a="28m_arm_c_bfs", label_b="28m_arm_b_ban"),
+        }
+        search_sec["paired_10m_arms"][str(B)] = {
+            "bfs_vs_ban": compare_outcomes_paired(oc10, ob10, label_a="10m_arm_c_bfs", label_b="10m_arm_b_ban"),
+        }
+        search_sec["paired_28m_vs_10m_hardened"][str(B)] = {
+            "arm_b_28m_vs_10m": compare_outcomes_paired(ob28, ob10, label_a="28m_arm_b", label_b="10m_arm_b"),
+            "arm_c_28m_vs_10m": compare_outcomes_paired(oc28, oc10, label_a="28m_arm_c", label_b="10m_arm_c"),
+            "arm_b_union_pass": sum(
+                1 for x, y in zip(ob28, ob10) if x["passed"] or y["passed"]
+            ),
+        }
+
+    save_json(OUT_JSON, results)
+    print("\n=== Hardened Search Paired Summary (B=256) ===", flush=True)
+    for k, v in search_sec["paired_28m_arms"]["256"].items():
+        ov = v["overall"]
+        print(f"  [28M {k:10s}] {ov['a_pass']} vs {ov['b_pass']}/105 (b={ov['b']}, c={ov['c']}, p={ov['p_value']:.4g})", flush=True)
+    for k, v in search_sec["paired_28m_vs_10m_hardened"]["256"].items():
+        if isinstance(v, dict):
+            ov = v["overall"]
+            print(f"  [28v10 {k:16s}] {ov['a_pass']} vs {ov['b_pass']}/105 (b={ov['b']}, c={ov['c']}, p={ov['p_value']:.4g})", flush=True)
+        else:
+            print(f"  [28v10 {k:16s}] {v}/105", flush=True)
+    print(f"Saved complete refreshed results to {OUT_JSON}", flush=True)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Experiment 15b Mask Hardening & Lean 105 Baseline Refresh")
+    parser.add_argument(
+        "--refresh-lean-baselines",
+        action="store_true",
+        help="Run post-hardening SFT scaling (3M/10M/28M) and 10M/28M test-time search refresh on Lean 105.",
+    )
+    args = parser.parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if args.refresh_lean_baselines:
+        run_refresh_lean_baselines(device=device)
+        return
     print(f"[Exp 15b] Running Before/After Mask Hardening GPU Eval on {device}", flush=True)
 
     e14 = json.loads(Path("checkpoints/exp14_phase63_results.json").read_text(encoding="utf-8"))

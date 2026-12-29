@@ -98,7 +98,7 @@ Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into
 ![Figure 6: Matched Plain Parameter Scaling Law](figures/fig6_parameter_scaling_law.svg)
 
 - **Monotonic capacity gains:** Across `4,608`-step matched SFT on `data/joint_ab_v2/`, scaling `2.95M → 9.71M → 28.4M` climbs steadily on Track-A ID (`97.0% → 97.4% → 98.4%`, `98.6%` post-GRPO), Track-B ID (`94.2% → 95.0% → 95.6%`, `96.2%` post-GRPO), Track-A Rung-1 (`55.7% → 67.1% → 76.4%`, `p = 0.0023`), Deep `k_fail = 4` (`99.0%` post-GRPO with `0/400` repeated mistakes), and live mid-branch `LEARN` solves (`4 → 3 → 10` SFT, `12` pure solves under Arm B search).
-- **Fixed-data sweet spot vs. test-time search:** At `18.6M` unique corpus tokens (`0.65` tok/param for `28.4M`), **`9.71M` (`1.92` tok/param)** stays optimal for single-shot greedy zero-shot transfer (`52/105` Lean 105, `78/180` Track-A OOD), whereas **`28.4M` + multi-`BAN` GRPO** overtakes `9.71M` once paired with test-time `BAN` Escalation on Lean `105` (`58/105`, unlocking `miniF2F.Algebra`).
+- **Fixed-data sweet spot vs. test-time search (updated by [`Exp 15b`](experiments/15b_failure_audit_and_mask_hardening.md)):** Historical pre-hardening `Exp 15` showed `28.4M` dipping on greedy zero-shot Lean `105` (`42/105` SFT, `34/105` GRPO) while jumping to `58/105` under Arm B search. Post-hardening `Exp 15b` (commit `b995c66`, zero retraining) showed that `mask.rs` bleed caused the entire `28.4M` RL drop (`34 → 47/105, p = 0.00235`, matching `28.4M` SFT `47/105, p = 1.000` vs. `9.71M` `51/105` SFT / `49/105` GRPO), lifted `28.4M` `B = 16` search significantly across all 3 arms (`35–36 → 44–47/105, p <= 0.039`), and locked in the apple-to-apple Milestone 7 `Lean 105` search baselines at `B = 256` (`28.4M`: Arm B **`56/105`** > Arm A `52/105` > Arm C `45/105`, `p = 0.00342`; `9.71M`: Arm B **`55/105`** > Arm C `49/105`; `0` pure axioms).
 
 ---
 
@@ -123,7 +123,7 @@ Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into
 | **14** | [`14_phase63_learn_eval_and_external_transfer.md`](experiments/14_phase63_learn_eval_and_external_transfer.md) | `exp14_phase63_results.json` | Witness `EVAL` doubles Track-A OOD (`17.8% → 43.3%`, `p=3.54e-9`); `52/105` Lean (`p=0.0213`) |
 | **14b** | [`14b_v2_search_and_k4.md`](experiments/14b_v2_search_and_k4.md) | `exp14b_v2_search_and_k4.json` | `v2` Arm B breaks `50%` Track-A OOD (`91/180`, `p=0.0391` vs. Best-of-N) & `57/105` Lean |
 | **15** | [`15_scaling_sweep.md`](experiments/15_scaling_sweep.md) | `exp15_scaling_and_search.json` | `3M→9.71M→28.4M` scaling, `28.4M` GRPO `98.6%/96.2%/99.0%` records, `58/105` Lean + `miniF2F` |
-| **15b** | [`15b_failure_audit_and_mask_hardening.md`](experiments/15b_failure_audit_and_mask_hardening.md) | `exp15b_mask_hardening.json` | 6-mode failure audit & `mask.rs` hardening: `28.4M` greedy Lean `105` `34→47/105` (`p=0.00235`), `0.00%` Souper `E_TERM` |
+| **15b** | [`15b_failure_audit_and_mask_hardening.md`](experiments/15b_failure_audit_and_mask_hardening.md) | `exp15b_mask_hardening.json` | 6-mode audit, `mask.rs` hardening, & `Lean 105` refresh: `28.4M` greedy `34→47/105` (`p=0.00235`), `0.00%` Souper `E_TERM`, hardened Arm B `56/105` (`28M`) / `55/105` (`10M`) > Arm C `45/105` (`p=0.00342`) |
 
 ### Quick Reproduction
 
