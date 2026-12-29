@@ -96,23 +96,47 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ---
 
-## 5. Frontier Model Upper-Bound Benchmark & Kernel-Verified Distillation (`v3`)
+## 5. Frontier & Open-Weight LLM Upper-Bound Benchmark + Kernel-Verified Distillation (`v3`)
 
 - **Status:** Queued (post-Milestone 6 benchmark & data-bootstrapping track; zero spec/vocab changes required)
-- **Trigger to revisit:** After Milestone 6 Phase 6.4 closes, both to establish a realistic frontier-LLM ceiling on TraceTT's external suites and to bootstrap harder verified training corpora (`v3`) for local `10M–28M` models.
+- **Trigger to revisit:** Now that Phase 6.4 ([Experiment 15](experiments/15_scaling_sweep.md)) has locked in our local `3M / 9.71M / 28.4M` ceilings (`91/180` Track-A OOD, `58/105` Lean 105 with `2/8` `miniF2F.Algebra`, `12/52` Souper 52; unions `103/180`, `64/105`, `16/52`), both to establish a realistic large-LLM ceiling on TraceTT's external suites and to bootstrap harder verified training corpora (`v3`) for local `10M–28M` models.
 - **Motivation:**
-  - An untrained frontier LLM prompted with [`docs/tracett_v11_spec.md`](tracett_v11_spec.md) and hooked up to the live `tracett_core.Session` 3-zone loop brings deep pretraining priors for Hacker's Delight bit-hacks, LLVM InstCombine identities, Lean 4 `Init` proof decompositions, and counterexample (`WIT` / `EVAL`) reasoning — without having native 252-byte tokenization or `mask.rs` logit masking.
-  - Measuring a frontier model on the exact same kernel loop quantifies the **accuracy vs. cost/latency/VRAM Pareto frontier** between cloud frontier reasoning (`~10,000×` larger, API latency, unmasked syntax friction) and TraceTT's native local `10M–28M` models (`20–40` kernel steps/sec in `< 1.5 GB` VRAM, `$0` marginal cost, `0%` `E_TERM` under `mask.rs`).
+  - An untrained frontier or open-weight general LLM (`7B–70B+` / frontier API) prompted with [`docs/tracett_v11_spec.md`](tracett_v11_spec.md) and hooked up to the live `tracett_core.Session` 3-zone loop brings deep pretraining priors for Hacker's Delight bit-hacks, LLVM InstCombine identities, Lean 4 `Init` proof decompositions, and counterexample (`WIT` / `EVAL`) reasoning — without having native 252-byte tokenization or `mask.rs` logit masking.
+  - Measuring general LLMs on the exact same kernel loop and matched kernel-step budgets (`B ∈ {16, 64, 256}`) directly benchmarks TraceTT's native local `10M–28M` models (`20–40` kernel steps/sec in `0.7–1.8 GB` VRAM, `$0` marginal cost, `0%` `E_TERM` under `mask.rs`) against `300×–10,000×` larger models on the accuracy vs. cost/latency/VRAM Pareto frontier.
   - Even better, because every TraceTT transcript is **mechanically verified** by Rust + Z3 / Lean 4 (`QED` + strict `tracked_axiom_count == 0` on pure proofs), a frontier model can serve as a zero-contamination offline teacher to distill hard multi-lemma `LEARN` and superoptimization skills directly into small local models.
 
 ### Planned Experiments
 
-1. **Zero-Shot Frontier Upper-Bound Evaluation (Unmasked Live Kernel Loop)**
-   - Wire a lightweight API driver around `tracett_core.Session` (`wit_policy="latest_1"`, passing `docs/tracett_v11_spec.md` in the system prompt and live 3-zone snapshots each turn) and evaluate on **`Souper 52`**, **`Lean 105`** (with strict `0`-axiom audit on all `89` pure `Init.*` proofs), and **`Track-A / Track-B Frozen OOD 180`**.
-   - **Metrics to report:** Solve rate (`pass@1`, multi-turn budget), first-turn & per-turn `E_TERM`/`E_TYPE` rate (specifically auditing De Bruijn `^k`/`$j`/`c_var` and canonicality errors without `mask.rs`), live `EVAL`/`LEARN` utilization, turns-per-solve, wall-clock latency, and dollar/token cost per solved problem vs. local `9.71M` and `28M` models.
+1. **Few-Shot Frontier & Open-LLM Evaluation (Live Kernel Loop at Matched Budgets)**
+   - Wire a lightweight API / local-vLLM driver around `tracett_core.Session` (`wit_policy="latest_1"`, passing `docs/tracett_v11_spec.md` + 2–3 worked examples in the system prompt and live 3-zone snapshots each turn) and evaluate on **`Souper 52`**, **`Lean 105`** (with strict `0`-axiom audit on all `89` pure `Init.*` proofs), and **`Track-A / Track-B Frozen OOD 180`** at matched budgets `B ∈ {16, 64, 256}` (plus greedy `k = 1`).
+   - **Metrics to report:** Solve rate with 95% Wilson CIs and exact paired McNemar's tests vs. `9.71M` & `28.4M` Arm B (`checkpoints/exp14b_v2_search_and_k4.json`, `checkpoints/exp15_scaling_and_search.json`), first-turn & per-turn `E_TERM`/`E_TYPE` rate (auditing De Bruijn `^k`/`$j`/`c_var` and canonicality errors without `mask.rs`), live `EVAL`/`LEARN` utilization, turns-per-solve, wall-clock latency, and dollar/token cost per solved problem.
    - **3-Zone vs. Flat-CoT API Ablation:** Compare 3-zone `BACK` truncation + Zone-2 `BAN` tombstones against flat chronological chat history on deep frontier search (`10–30` turns) to measure whether mechanical `BACK` resets reduce branch anchoring and API input-token costs even for frontier models.
 
 2. **Kernel-Verified Frontier Distillation (Bootstrapping `v3` Training Data)**
    - Run the frontier teacher strictly on **disjoint training generators / synthetic theorem & bitvector pools** (strictly excluding `eval_problems.jsonl`, `ood_eval_problems.jsonl`, `LEAN_EXTENDED_TRANSFER_BENCHMARK`, and `SOUPER_TRANSFER_BENCHMARK`).
    - Retain **only kernel-verified `QED` transcripts** (enforcing `tracked_axiom_count == 0` on pure Lean proofs and verifying nontrivial `LEARN` / `EVAL` / `BACK` recovery trajectories), serialize in native 252-token 3-zone format, and distill into `9.71M` / `28M` `Plain` SFT + Stage-2 Sign-Aware GRPO checkpoints.
    - **Goal:** Combine frontier-level mathematical/bit-hack library discovery with local sub-second `mask.rs` execution and `B = 256` `BAN`-Escalation search on a single consumer GPU.
+
+---
+
+## 6. Classical Enumerative & Random-Search Oracle Baselines at Matched Budget (`B ∈ {16, 64, 256}`)
+
+- **Status:** Queued (post-Milestone 6 external-anchor baseline; zero GPU training required)
+- **Trigger to revisit:** Before external publication / paper submission (or alongside Section 5) to establish a non-neural lower/classical anchor on the exact same `tracett_core.Session` verifier budgets (`B ∈ {16, 64, 256}`) used in Experiments 13, 14b, and 15.
+- **Motivation:**
+  - In neuro-symbolic synthesis and theorem proving, a key reviewer question is: *how much of the `B = 256` solve rate comes from the trained `10M–28M` neural policy + `EVAL`/`LEARN`/`BAN` escalation vs. blind enumerative search or random sampling constrained by `mask.rs` and filtered by Z3 / Lean 4?*
+  - Running classical non-neural baselines inside the identical `tracett_core.Session` step-counting harness yields an exact, apples-to-apples **neural-guidance lift per oracle call** on `Track-A Frozen OOD 180`, `Souper 52`, `Track-B Frozen OOD 180`, and `Lean Extended 105`.
+
+### Planned Non-Neural Baselines (Matched `B ∈ {16, 64, 256}` Kernel Steps)
+
+1. **Track A (`Track-A Frozen OOD 180` & `Souper 52`):**
+   - **Cost-Ordered Bottom-Up Enumerative Synthesizer (Souper / SyGuS-style):** Enumerates type-correct `CodeExpr` ASTs in increasing `(cost e)` order (`cost = 0, 1, 2, ...`, deduplicating observationally equivalent subtrees on small input vectors), proposing `STEP @0 := <cand>` → `TRY` → `O_FUZZ` → `O_SMT` (with `BACK @0` on rejection), strictly capped at `B ∈ {16, 64, 256}` kernel steps. *(Directly reveals which low-cost `souper_identity_algebra` `cost == 0` targets are trivial for blind enumeration vs. which multi-constant / shift-mask / Hacker's Delight targets require neural guidance + `EVAL` folding.)*
+   - **Uniform Mask-Legal Random Search:** Samples tokens uniformly from `session.logit_mask(...)` (with identical `max_turns` / `max_cmd_tokens`), isolating the contribution of `mask.rs` + Z3 alone.
+
+2. **Track B (`Lean Extended 105` & `Track-B Frozen OOD 180`):**
+   - **Deterministic Rule-Based Tactic BFS:** Applies standard non-neural Lean tactic heuristics (`INTRO` peeling → `TRY refl` / `decide` → `IND $k` across inductive binders → `RW` / `UNFOLD` sweep, enforcing `tracked_axiom_count == 0` on all `89` pure `Init.*` theorems and allowing `O_SMT` only on `StateSpace.Inv` / `miniF2F.Algebra`), capped strictly at `B ∈ {16, 64, 256}` Lean kernel steps.
+   - **Uniform Mask-Legal Random Tactic Search:** Samples uniformly from `session.logit_mask(...)` on Lean sessions.
+
+### Evaluation & Reporting
+- Pair every baseline directly against `9.71M` (`checkpoints/exp14b_v2_search_and_k4.json`) and `28.4M` (`checkpoints/exp15_scaling_and_search.json`) **Arm B (`BAN` Escalation)** at `B ∈ {16, 64, 256}` with 95% Wilson CIs, exact paired McNemar's tests, `steps-per-solve`, and wall-clock time.
+- Save outcomes to `checkpoints/exp16_classical_baselines.json` and document in `docs/experiments/16_classical_baselines.md`.
