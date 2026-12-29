@@ -45,7 +45,7 @@ from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_INIT_TRANSFER_BENCHMARK,
     PURE_LEAN_TRANSFER_FAMILIES,
 )
-from tracett_lm.grpo import (
+from tracett_lm.train.rollouts import (
     _sample_from_masked_logits,
     collect_batched_rollouts,
 )

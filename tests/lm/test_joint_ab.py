@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import torch
 
-from tracett_lm.joint_ab import build_joint_ab_dataset
-from tracett_lm.sft import BOS_ID, PackedSegmentDataset
+from tracett_lm.data.joint import build_joint_ab_dataset
+from tracett_lm.tokens import BOS_ID
+from tracett_lm.train.sft import PackedSegmentDataset
 
 
 def _make_dummy_shard(path: Path, seg_lens: list[int], fill_tok: int) -> None:

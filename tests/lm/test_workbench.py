@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import torch
 import tracett_core
 
-from tracett_lm.datagen import sample_ood_problem, sample_problem
+from tracett_lm.data.track_a import sample_ood_problem, sample_problem
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 from tracett_lm.model import ModelConfig, TraceTTLM
 from tracett_lm.tokens import TOKEN_STRS, VOCAB_PALETTE_GROUPS

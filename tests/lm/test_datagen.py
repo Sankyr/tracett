@@ -10,7 +10,7 @@ import pytest
 import torch
 import tracett_core
 
-from tracett_lm.datagen import (
+from tracett_lm.data.track_a import (
     FAMILIES,
     TOK_BACK,
     TOK_BAN,
@@ -466,7 +466,7 @@ def test_exclude_eval_and_ood_eval_generation(tmp_path: Path) -> None:
 
 def test_trace_formats_flat_cot_and_no_wit_exact_loss_parity(tmp_path: Path) -> None:
     """Verify flat_cot & three_zone_no_wit match three_zone's exact positive-weight target tokens."""
-    from tracett_lm.datagen import TOK_WIT
+    from tracett_lm.data.segmenter import TOK_WIT
 
     # 1. Root-BACK + child-BACK traces
     root_cmds = [

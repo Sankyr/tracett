@@ -28,7 +28,7 @@ import torch.nn.functional as F
 import tracett_core
 
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
-from tracett_lm.grpo import strip_wit_from_tokens
+from tracett_lm.data.segmenter import strip_wit_from_tokens
 from tracett_lm.model.checkpoint import load_checkpoint
 from tracett_lm.search import (
     run_arm_a_best_of_n,

@@ -32,10 +32,10 @@ from tracett_lm.ablations import (
     load_eval_problems,
     wilson_ci,
 )
-from tracett_lm.datagen_track_b import build_track_b_forced_recovery_problems
+from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
 from tracett_lm.eval_phase63 import _add_wilson_fields, _audit_track_a_wit_eval, _eval_lean_k1_with_audit
 from tracett_lm.fullset_eval import build_disjoint_rung1_eval, compare_outcomes_paired
-from tracett_lm.grpo import collect_batched_rollouts
+from tracett_lm.train.rollouts import collect_batched_rollouts
 from tracett_lm.eval.benchmarks.lean_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK, LEAN_INIT_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES

@@ -11,15 +11,17 @@ import random
 
 import torch
 
-from tracett_lm.grpo import (
+from tracett_lm.train.curricula import (
     JointABGradualOODCurriculum,
     _build_forced_failure_prefix,
-    collect_batched_rollouts,
-    compute_turn_policy_logprobs,
     sample_rung1_problem,
     sample_tb_rung1_problem,
+)
+from tracett_lm.train.grpo import (
+    compute_turn_policy_logprobs,
     train_grpo,
 )
+from tracett_lm.train.rollouts import collect_batched_rollouts
 from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 from tracett_lm.model import ModelConfig, TraceTTLM

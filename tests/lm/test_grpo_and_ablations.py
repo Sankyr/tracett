@@ -29,29 +29,32 @@ from tracett_lm.fullset_eval import (
     build_disjoint_rung1_eval,
     compare_outcomes_paired,
 )
-from tracett_lm.grpo import (
+from tracett_lm.data.segmenter import strip_wit_from_tokens
+from tracett_lm.tokens import BAN_ID, WIT_ID
+from tracett_lm.train.curricula import (
     AZRCurriculum,
-    ActionRole,
-    BAN_ID,
-    EpisodeRollout,
     GradualOODCurriculum,
     RUNG1_TEMPLATES,
     RUNG2_TEMPLATES,
     RUNG3_TEMPLATES,
-    TurnRecord,
-    WIT_ID,
-    _EpisodeTracker,
     _propose_hard_hex_problem,
-    collect_batched_rollouts,
-    compute_episode_reward,
-    compute_turn_policy_logprobs,
-    compute_turn_weight,
-    grpo_update_step,
     sample_rung1_problem,
     sample_rung2_problem,
     sample_rung3_problem,
-    strip_wit_from_tokens,
+)
+from tracett_lm.train.grpo import (
+    compute_turn_policy_logprobs,
+    grpo_update_step,
     train_grpo,
+)
+from tracett_lm.train.rollouts import (
+    ActionRole,
+    EpisodeRollout,
+    TurnRecord,
+    _EpisodeTracker,
+    collect_batched_rollouts,
+    compute_episode_reward,
+    compute_turn_weight,
 )
 from tracett_lm.model import ModelConfig, TraceTTLM
 

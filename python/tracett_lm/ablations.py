@@ -25,10 +25,11 @@ from typing import Any
 import torch
 import tracett_core
 
-from tracett_lm.grpo import EpisodeRollout, collect_batched_rollouts, train_grpo
+from tracett_lm.train.grpo import train_grpo
+from tracett_lm.train.rollouts import EpisodeRollout, collect_batched_rollouts
 from tracett_lm.model import ModelConfig, TraceTTLM
 from tracett_lm.model.checkpoint import load_checkpoint
-from tracett_lm.sft import train_sft
+from tracett_lm.train.sft import train_sft
 
 
 def load_eval_problems(
@@ -752,7 +753,7 @@ def run_ablation_arch(
 ) -> dict[str, Any]:
     """Ablation (c): 12L/d_model=256 (~10.0M) vs. 8L/d_model=320 (~10.4M) SFT comparison."""
     from torch.utils.data import DataLoader
-    from tracett_lm.sft import PackedSegmentDataset
+    from tracett_lm.train.sft import PackedSegmentDataset
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)

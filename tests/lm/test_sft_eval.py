@@ -19,7 +19,7 @@ from tracett_lm.eval_bench import (
 )
 from tracett_lm.model import ModelConfig, TraceTTLM
 from tracett_lm.model.checkpoint import load_checkpoint
-from tracett_lm.sft import (
+from tracett_lm.train.sft import (
     PackedSegmentDataset,
     evaluate_sft,
     main as sft_main,

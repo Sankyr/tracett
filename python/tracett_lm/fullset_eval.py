@@ -29,7 +29,7 @@ from tracett_lm.ablations import (
     slice_forced_recovery_depth,
     wilson_ci,
 )
-from tracett_lm.grpo import RUNG1_TEMPLATES, sample_rung1_problem
+from tracett_lm.train.curricula import RUNG1_TEMPLATES, sample_rung1_problem
 from tracett_lm.model.checkpoint import load_checkpoint
 
 

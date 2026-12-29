@@ -37,10 +37,10 @@ from tracett_lm.ablations import (
     evaluate_policy_batched,
     load_eval_problems,
 )
-from tracett_lm.datagen_track_b import build_track_b_forced_recovery_problems
+from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
 from tracett_lm.eval_track_b import get_track_b_spec_problems
 from tracett_lm.fullset_eval import attach_wilson_cis, compare_outcomes_paired
-from tracett_lm.grpo import (
+from tracett_lm.train.curricula import (
     TB_RUNG1_TEMPLATES,
     TB_RUNG2_TEMPLATES,
     sample_tb_rung1_problem,

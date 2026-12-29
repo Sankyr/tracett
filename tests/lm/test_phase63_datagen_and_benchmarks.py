@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import random
 
-from tracett_lm.datagen import (
+from tracett_lm.data.track_a import (
     build_trace,
     extract_sft_segments,
     sample_problem,
 )
-from tracett_lm.datagen_track_b import (
+from tracett_lm.data.track_b import (
     TRACK_B_V2_FAMILIES,
     build_track_b_trace,
     sample_track_b_problem,

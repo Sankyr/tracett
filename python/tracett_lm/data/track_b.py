@@ -34,10 +34,12 @@ from typing import Any, Sequence
 import torch
 import tracett_core
 
-from tracett_lm.datagen import (
+from tracett_lm.data.segmenter import (
     TRACE_FORMATS,
-    _split_counts,
     extract_sft_segments,
+)
+from tracett_lm.data.track_a import (
+    _split_counts,
     fmt_nat,
 )
 

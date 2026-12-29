@@ -11,19 +11,23 @@ import random
 import torch
 import tracett_core
 
-from tracett_lm.grpo import (
+from tracett_lm.train.curricula import (
     TB_RUNG1_TEMPLATES,
     TB_RUNG2_TEMPLATES,
     TB_RUNG3_TEMPLATES,
-    EpisodeRollout,
     TrackBGradualOODCurriculum,
-    collect_batched_rollouts,
-    compute_episode_reward,
-    compute_turn_policy_logprobs,
     sample_tb_rung1_problem,
     sample_tb_rung2_problem,
     sample_tb_rung3_problem,
+)
+from tracett_lm.train.grpo import (
+    compute_turn_policy_logprobs,
     train_grpo,
+)
+from tracett_lm.train.rollouts import (
+    EpisodeRollout,
+    collect_batched_rollouts,
+    compute_episode_reward,
 )
 from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_INIT_TRANSFER_BENCHMARK,
