@@ -1,14 +1,14 @@
-# TraceTT — Deferred Design Ideas & Future Ablations Backlog
+# TraceTT — Research Backlog & Design Decisions
 
-Structured reminders for protocol, model, and ablation ideas that should **not** disturb the frozen v11 Track-A baseline yet, but should be revisited when their trigger conditions are reached.
+Append-only log of protocol, architecture, training, and benchmark ideas—recording both **resolved decisions** adopted across Milestones 5–6 and **active post-Milestone 6 backlog items** queued for future work.
 
-> **Milestone 5 Implementation Blueprint:** See [`docs/MILESTONE5_HANDOFF.md`](MILESTONE5_HANDOFF.md) for the full agent-ready Track-B (Lean 4 `MetaM` backend) architecture, phased roadmap (`5.0–5.4`), exit gates, and known pitfalls.
+> **Milestone Roadmaps:** See [`docs/MILESTONE5_HANDOFF.md`](MILESTONE5_HANDOFF.md) (Track-B Lean 4 `MetaM` backend, complete) and [`docs/MILESTONE6_HANDOFF.md`](MILESTONE6_HANDOFF.md) (Joint RLVR, test-time search, mid-branch `LEARN`/witness `EVAL`, and parameter scaling).
 
 ---
 
 ## 1. Hybrid `WIT` Policies (Recency-Bounded / Ephemeral / On-Demand Counterexamples)
 
-- **Status:** Deferred (keep frozen v11 `WIT` behavior unchanged for now)
+- **Status:** **Implemented (`wit_policy="latest_1"`)** in Milestone 5 ([Experiment 09](experiments/09_track_b_sft_and_wit_ablation.md)) and adopted as the flagship default across Experiments 10–14b. *(Ephemeral Zone-3 and model-requested v2 `WIT` remain optional future ablations.)*
 - **Trigger to revisit:**
   1. When starting **Milestone 5 (Track B / Lean 4 `MetaM` backend)** where counterexamples / tactic failure diagnostics carry non-redundant edge-case information, **or**
   2. When running deeper multi-failure search (`k_fail >= 4`) on harder OOD Track-A synthesis tasks.
@@ -43,9 +43,10 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ---
 
-## 2. Default Architecture for Milestone 5 (`Plain` vs. `MUDD + XSA`)
+## 2. Default Architecture for Milestones 5–6 (`Plain` vs. `MUDD + XSA`)
 
-- **Recommendation ([Experiment 08](experiments/08_mudd_xsa_ablation.md)):** Start Milestone 5 (Track B / Lean 4 `MetaM`) with **`Plain` (`--no-mudd --no-xsa`, RoPE + QK-Norm + SwiGLU)** paired with **Recency-only `WIT`**.
+- **Status:** **Adopted (`Plain`)** across all Milestone 5–6 models ([Experiments 09–15](experiments/08_mudd_xsa_ablation.md)).
+- **Recommendation ([Experiment 08](experiments/08_mudd_xsa_ablation.md)):** Use **`Plain` (`--no-mudd --no-xsa`, RoPE + QK-Norm + SwiGLU)** paired with **Recency-only `WIT` (`latest_1`)**.
 - **Rationale:** Keeping Zone-2 witness overhead bounded (`O(1)`) keeps inference inside the regime where `Plain` beats `MUDD + XSA` on `val_loss` (`0.0184` vs. `0.0194`), Rung-1 OOD (`78.6%` vs. `72.1%`, `p = 0.0225`), and `k_fail = 4` (`92.0%` vs. `88.5%`), while freeing **`2.7×` training VRAM** (`2.33 GB` vs. `6.28 GB`) and running **`1.6×–2.2×` faster** during KV-cached RL rollouts. Only re-enable **`MUDD + XSA` together** (never `MUDD` without `XSA`, which collapses OOD) if unbounded `3×+` depth extrapolation becomes necessary without recency pruning.
 
 ---
