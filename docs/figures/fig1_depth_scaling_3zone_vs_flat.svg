@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 420" width="1040" height="420">
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.title { font-size: 17px; font-weight: 700; fill: #0F172A; }
+.subtitle { font-size: 12px; fill: #475569; }
+.panel-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+.axis-label { font-size: 11.5px; font-weight: 600; fill: #334155; }
+.tick { font-size: 10.5px; fill: #475569; }
+.val { font-size: 10px; font-weight: 600; fill: #0F172A; }
+.legend { font-size: 11px; fill: #1E293B; }
+.note { font-size: 10px; fill: #64748B; }
+</style>
+<rect x="0" y="0" width="1040" height="420" fill="#FFFFFF" rx="6"/>
+<text x="24" y="28" class="title">Figure 1: Matched-Training 3-Zone vs. Flat CoT Multi-Failure Depth Scaling (Exp 06)</text>
+<text x="24" y="46" class="subtitle">Matched 12l_256d SFT checkpoints (identical 20K problems &amp; 1.89M target tokens), greedy k=1 across k_fail = 0..4 (n = 100).</text>
+<line x1="24.0" y1="66.0" x2="40.0" y2="66.0" stroke="#2563EB" stroke-width="2.6"/>
+<circle cx="32.0" cy="66.0" r="3.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="45.0" y="70.0" class="legend" text-anchor="start">3-Zone + WIT (native)</text>
+<line x1="186.4" y1="66.0" x2="202.4" y2="66.0" stroke="#0D9488" stroke-width="2.6"/>
+<circle cx="194.4" cy="66.0" r="3.2" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="207.4" y="70.0" class="legend" text-anchor="start">3-Zone no-WIT (native)</text>
+<line x1="355.2" y1="66.0" x2="371.2" y2="66.0" stroke="#EA580C" stroke-width="2.4" stroke-dasharray="4,3"/>
+<text x="376.2" y="70.0" class="legend" text-anchor="start">Flat CoT (native, no truncation)</text>
+<rect x="65.0" y="102.0" width="275.0" height="250.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="65.0" y="92.0" class="panel-title" text-anchor="start">A. Recovery Pass@1 (%)</text>
+<line x1="65.0" y1="305.7" x2="340.0" y2="305.7" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="309.2" class="tick" text-anchor="end">80%</text>
+<line x1="65.0" y1="259.4" x2="340.0" y2="259.4" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="262.9" class="tick" text-anchor="end">85%</text>
+<line x1="65.0" y1="213.1" x2="340.0" y2="213.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="216.6" class="tick" text-anchor="end">90%</text>
+<line x1="65.0" y1="166.8" x2="340.0" y2="166.8" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="170.3" class="tick" text-anchor="end">95%</text>
+<line x1="65.0" y1="120.5" x2="340.0" y2="120.5" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="124.0" class="tick" text-anchor="end">100%</text>
+<line x1="65.0" y1="352.0" x2="340.0" y2="352.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="65.0" y1="102.0" x2="65.0" y2="352.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="92.5" y1="352.0" x2="92.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="92.5" y="368.0" class="tick" text-anchor="middle">k=0</text>
+<line x1="147.5" y1="352.0" x2="147.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="147.5" y="368.0" class="tick" text-anchor="middle">k=1</text>
+<line x1="202.5" y1="352.0" x2="202.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="202.5" y="368.0" class="tick" text-anchor="middle">k=2</text>
+<line x1="257.5" y1="352.0" x2="257.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="257.5" y="368.0" class="tick" text-anchor="middle">k=3</text>
+<line x1="312.5" y1="352.0" x2="312.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="312.5" y="368.0" class="tick" text-anchor="middle">k=4</text>
+<text x="25.0" y="227.0" class="axis-label" text-anchor="middle" transform="rotate(-90.0 25.0 227.0)">Greedy Pass@1</text>
+<text x="202.5" y="386.0" class="axis-label" text-anchor="middle">Forced Failure Depth</text>
+<polyline fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="92.5,139.0 147.5,129.8 202.5,129.8 257.5,148.3 312.5,203.9"/>
+<circle cx="92.5" cy="139.0" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="147.5" cy="129.8" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="202.5" cy="129.8" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="257.5" cy="148.3" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="312.5" cy="203.9" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="318.5" y="206.9" class="val" text-anchor="start" fill="#2563EB">91%</text>
+<polyline fill="none" stroke="#0D9488" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="92.5,148.3 147.5,129.8 202.5,139.0 257.5,139.0 312.5,166.8"/>
+<circle cx="92.5" cy="148.3" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="147.5" cy="129.8" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="202.5" cy="139.0" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="257.5" cy="139.0" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="312.5" cy="166.8" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="318.5" y="156.8" class="val" text-anchor="start" fill="#0D9488">95%</text>
+<polyline fill="none" stroke="#EA580C" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="92.5,148.3 147.5,129.8 202.5,129.8 257.5,157.6 312.5,277.9"/>
+<circle cx="92.5" cy="148.3" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="147.5" cy="129.8" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="202.5" cy="129.8" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="257.5" cy="157.6" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="312.5" cy="277.9" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="318.5" y="291.9" class="val" text-anchor="start" fill="#EA580C">83%</text>
+<rect x="405.0" y="102.0" width="275.0" height="250.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="405.0" y="92.0" class="panel-title" text-anchor="start">B. Average Peak Prompt Tokens</text>
+<line x1="405.0" y1="352.0" x2="680.0" y2="352.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="355.5" class="tick" text-anchor="end">0</text>
+<line x1="405.0" y1="289.5" x2="680.0" y2="289.5" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="293.0" class="tick" text-anchor="end">300</text>
+<line x1="405.0" y1="227.0" x2="680.0" y2="227.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="230.5" class="tick" text-anchor="end">600</text>
+<line x1="405.0" y1="164.5" x2="680.0" y2="164.5" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="168.0" class="tick" text-anchor="end">900</text>
+<line x1="405.0" y1="102.0" x2="680.0" y2="102.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="105.5" class="tick" text-anchor="end">1200</text>
+<line x1="405.0" y1="352.0" x2="680.0" y2="352.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="405.0" y1="102.0" x2="405.0" y2="352.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="432.5" y1="352.0" x2="432.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="432.5" y="368.0" class="tick" text-anchor="middle">k=0</text>
+<line x1="487.5" y1="352.0" x2="487.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="487.5" y="368.0" class="tick" text-anchor="middle">k=1</text>
+<line x1="542.5" y1="352.0" x2="542.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="542.5" y="368.0" class="tick" text-anchor="middle">k=2</text>
+<line x1="597.5" y1="352.0" x2="597.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="597.5" y="368.0" class="tick" text-anchor="middle">k=3</text>
+<line x1="652.5" y1="352.0" x2="652.5" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="652.5" y="368.0" class="tick" text-anchor="middle">k=4</text>
+<text x="365.0" y="227.0" class="axis-label" text-anchor="middle" transform="rotate(-90.0 365.0 227.0)">Tokens</text>
+<text x="542.5" y="386.0" class="axis-label" text-anchor="middle">Forced Failure Depth</text>
+<polyline fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="432.5,301.1 487.5,289.1 542.5,274.8 597.5,259.7 652.5,243.0"/>
+<circle cx="432.5" cy="301.1" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="487.5" cy="289.1" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="542.5" cy="274.8" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="597.5" cy="259.7" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="652.5" cy="243.0" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="646.5" y="235.0" class="val" text-anchor="end" fill="#2563EB">523</text>
+<polyline fill="none" stroke="#0D9488" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="432.5,301.6 487.5,292.9 542.5,282.3 597.5,271.6 652.5,260.1"/>
+<circle cx="432.5" cy="301.6" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="487.5" cy="292.9" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="542.5" cy="282.3" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="597.5" cy="271.6" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="652.5" cy="260.1" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="646.5" y="272.1" class="val" text-anchor="end" fill="#0D9488">441</text>
+<polyline fill="none" stroke="#EA580C" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="432.5,300.3 487.5,262.2 542.5,221.7 597.5,177.2 652.5,125.4"/>
+<circle cx="432.5" cy="300.3" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="487.5" cy="262.2" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="542.5" cy="221.7" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="597.5" cy="177.2" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="652.5" cy="125.4" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="646.5" y="117.4" class="val" text-anchor="end" fill="#EA580C">1087</text>
+<rect x="745.0" y="102.0" width="270.0" height="250.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="745.0" y="92.0" class="panel-title" text-anchor="start">C. Peak Eval VRAM (Greedy k=1)</text>
+<line x1="745.0" y1="352.0" x2="1015.0" y2="352.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="738.0" y="355.5" class="tick" text-anchor="end">0.0GB</text>
+<line x1="745.0" y1="303.9" x2="1015.0" y2="303.9" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="738.0" y="307.4" class="tick" text-anchor="end">0.5GB</text>
+<line x1="745.0" y1="255.8" x2="1015.0" y2="255.8" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="738.0" y="259.3" class="tick" text-anchor="end">1.0GB</text>
+<line x1="745.0" y1="207.8" x2="1015.0" y2="207.8" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="738.0" y="211.3" class="tick" text-anchor="end">1.5GB</text>
+<line x1="745.0" y1="159.7" x2="1015.0" y2="159.7" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="738.0" y="163.2" class="tick" text-anchor="end">2.0GB</text>
+<line x1="745.0" y1="111.6" x2="1015.0" y2="111.6" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="738.0" y="115.1" class="tick" text-anchor="end">2.5GB</text>
+<line x1="745.0" y1="352.0" x2="1015.0" y2="352.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="745.0" y1="102.0" x2="745.0" y2="352.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="772.0" y1="352.0" x2="772.0" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="772.0" y="368.0" class="tick" text-anchor="middle">k=0</text>
+<line x1="826.0" y1="352.0" x2="826.0" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="826.0" y="368.0" class="tick" text-anchor="middle">k=1</text>
+<line x1="880.0" y1="352.0" x2="880.0" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="880.0" y="368.0" class="tick" text-anchor="middle">k=2</text>
+<line x1="934.0" y1="352.0" x2="934.0" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="934.0" y="368.0" class="tick" text-anchor="middle">k=3</text>
+<line x1="988.0" y1="352.0" x2="988.0" y2="356.0" stroke="#334155" stroke-width="1.0"/>
+<text x="988.0" y="368.0" class="tick" text-anchor="middle">k=4</text>
+<text x="705.0" y="227.0" class="axis-label" text-anchor="middle" transform="rotate(-90.0 705.0 227.0)">VRAM (GB)</text>
+<text x="880.0" y="386.0" class="axis-label" text-anchor="middle">Forced Failure Depth</text>
+<polyline fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="772.0,297.1 826.0,283.7 880.0,268.5 934.0,251.9 988.0,234.0"/>
+<circle cx="772.0" cy="297.1" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="826.0" cy="283.7" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="880.0" cy="268.5" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="934.0" cy="251.9" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="988.0" cy="234.0" r="3.8" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="984.0" y="226.0" class="val" text-anchor="end" fill="#2563EB">1.23GB (1.1 ep/s)</text>
+<polyline fill="none" stroke="#0D9488" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="772.0,296.8 826.0,288.8 880.0,277.9 934.0,266.8 988.0,255.8"/>
+<circle cx="772.0" cy="296.8" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="826.0" cy="288.8" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="880.0" cy="277.9" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="934.0" cy="266.8" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="988.0" cy="255.8" r="3.8" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="984.0" y="268.8" class="val" text-anchor="end" fill="#0D9488">1.00GB (2.4 ep/s)</text>
+<polyline fill="none" stroke="#EA580C" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="772.0,297.1 826.0,256.1 880.0,219.0 934.0,157.0 988.0,129.8"/>
+<circle cx="772.0" cy="297.1" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="826.0" cy="256.1" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="880.0" cy="219.0" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="934.0" cy="157.0" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="988.0" cy="129.8" r="3.8" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="984.0" y="121.8" class="val" text-anchor="end" fill="#EA580C">2.31GB (0.8 ep/s)</text>
+<text x="24.0" y="404.0" class="note" text-anchor="start">At k_fail = 4, 3-Zone no-WIT outperforms matched Flat CoT by +12.0 pp (95% vs. 83%), uses 2.47x fewer tokens (441 vs. 1,088), 2.31x less VRAM, and runs 2.9x faster.</text>
+</svg>

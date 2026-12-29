@@ -1,0 +1,140 @@
+# TraceTT: Pure-Reasoning 1-Byte Symbolic Transformers with 3-Zone Transactional Verifier Search
+
+**Unified Technical Report — Milestones 0–6 (Experiments 01–15, 13b, 14b)**  
+**Hardware:** Single consumer NVIDIA RTX 2070 SUPER (8 GB VRAM, WSL2 Ubuntu 26.04)  
+**Specification:** Frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md) (`252`-token 1-byte vocabulary, LL(2) grammar, 3-zone protocol)  
+**Architecture Walkthrough:** [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)
+
+---
+
+## Abstract
+
+We investigate whether **tiny pure-reasoning transformers (`3M–28M` parameters, trained completely from scratch on a frozen `252`-token 1-byte symbolic vocabulary)** can perform deep formal search, live self-correction, autonomous lemma invention, and verified cross-domain reasoning when coupled to a **3-zone transactional search machine (`BACK`/`BAN`/`WIT`)** and fast deterministic local verifiers (**Rust Track-A bitvector/Z3 kernel** and **zero-Mathlib Lean 4 `MetaM` Track-B server**).
+
+Across 17 controlled experiments (`Experiments 01–15`, including reviewer controls `13b` and `14b`) totaling over 120,000 differential fuzz tests and tens of thousands of kernel-verified rollouts on a single 8 GB GPU, we establish six core empirical results:
+
+1. **Transactional 3-Zone Pruning Beats Matched Flat CoT at Depth (`Exp 05–06`):** Under matched SFT training over identical problems and target tokens, 3-Zone truncation outperforms Flat CoT by **`+12.0 pp` (`95%` vs. `83%`)** at OOD failure depth `k_fail = 4` while using **`2.47×` fewer prompt tokens**, **`2.31×` less VRAM**, and running **`2.9×` faster**.
+2. **Recency-Bounded `WIT` (`WitPolicy::Latest(1)`) Forms the Pareto Frontier (`Exp 07, 09`):** Retaining full witnesses (`all`) boosts synthesis accuracy on Track A (`98.4%` vs. `96.6%` ID, `p = 0.012`; `80.0%` vs. `68.6%` Rung-1, `p = 3.05e-5`), whereas stripping witnesses (`none`) excels at deep chains (`100%` vs. `82%` `k_fail=4` `modular_cut`, `p = 0.004`) but collapses Track-B invariant repair (`89% → 57%`). Keeping only the latest witness (`WitPolicy::Latest(1)`) matches `all`'s `89%` accuracy (`p = 1.00`) while shrinking prompt length `-13.1%`.
+3. **Architecture Simplicity Wins (`Exp 08`):** A 2×2 factorial ablation of MUDD cross-layer connections and Exclusive Self-Attention (`XSA`) proves a **`Plain` RoPE + QK-Norm + SwiGLU transformer (`9.71M`)** beats `MUDD + XSA` on Rung-1 OOD (`78.6%` vs. `72.1%`, `p = 0.023`), trains `1.62×` faster, uses `2.7×` less training VRAM (`2.33 GB` vs. `6.28 GB`), and decodes `1.6×–2.2×` faster.
+4. **Unified Joint Track A + Track B Mastery & Verified Transfer (`Exp 11–14`, `13b`):** A single **`9.71M` Plain transformer** solves **all 9/9 Spec Worked Examples (`6.1`–`6.9`, `0.00% E_TERM`)** across Rust BV synthesis and Lean 4 theorem proving. Step-matched controls (`Exp 13b` + `Exp 14`) decompose cross-domain transfer cleanly, showing Joint A+B SFT (`v2`) statistically outperforms a step-matched Track-B specialist on `105` real Lean 4 theorems (**`52/105` vs. `42/105`, `p = 0.0213`**, strict `0` tracked axioms across all pure proofs), while raw 256-way **unmasked decoding** (`use_mask=False`) produces **`0/1,149` discordant pairs** across Spec 9 + Track-A ID/R1 + Track-B ID (and bit-for-bit identical `10/52` on LLVM/Souper).
+5. **Tool-Use Primitives + Sign-Aware GRPO + Native `BAN` Escalation Unlock OOD Search (`Exp 02–04, 10, 12–14b`):** Sign-Aware Rollback GRPO prevents the `BACK` collapse (`8 → 0`) caused by naive GRPO (`Exp 02`). Adding domain-general `EVAL (L0 <wit>)` probing strictly on ID traces enables GRPO to more than double Track-A Frozen OOD `180` (`17.8% → 43.3%`, `p = 3.54e-9`). Under compute-matched test-time search (`B = 256`), native **Cross-Attempt `BAN` Escalation (Arm B)** breaks `50%` on Track-A OOD (`91/180 = 50.6%`), statistically beating both independent **`Best-of-N` (`84/180`, `p = 0.0391`)** and **`BFS-Tree` (`83/180`, `p = 0.0215`)** at `1.01 GB` VRAM.
+6. **Parameter Scaling (`2.95M → 9.71M → 28.4M`) & Test-Time Search Synergy (`Exp 15`):** Scaling to `28.4M` with multi-`BAN` (`1–4` tombstones) GRPO sets all-time records on Track-A ID (**`98.6%`**), Track-B ID (**`96.2%`**), Track-A Deep `k_fail = 4` (**`99.0%`**, `0/400` repeated mistakes), and Lean `105` Arm B search (**`58/105 = 55.2%`**, `+23` over `B = 16`, `0` pure axioms, `12` live mid-branch `LEARN` solves, and first `miniF2F.Algebra` solves), while `9.71M` remains the greedy zero-shot Pareto optimum at `18.6M` unique corpus tokens.
+
+---
+
+## 1. System Design & Verification Gate (Milestones 0–2, 5.0–5.2)
+
+TraceTT replaces free-form English Chain-of-Thought with a **closed 252-token 1-byte protocol** split into three explicit memory zones:
+- **Zone 1 (`<Z1>`):** Static problem specification (`LEARN` definitions + `GOAL ?0`).
+- **Zone 2 (`<Z2>`):** Append-only persistent memory holding verified mid-branch `LEARN` lemmas and bounded (`<= 64` token) root `BAN` tombstones + `WitPolicy::Latest(1)` counterexamples.
+- **Zone 3 (`<Z3>`):** Active proof/synthesis branch stack. Calling `BACK @k` or `BACK ?h` atomically truncates dead attempts from Zone 3, restores pre-attempt kernel state, and writes a single diagnostic `BAN` tombstone into Zone 2.
+
+Two independent deterministic backends share the exact same 3-zone Rust `SearchMachine` (`crates/tracett-core`) and 256-token LL(2) + scope/arity logit mask (`mask.rs`):
+- **Track A (`backend="track_a"`):** Rust bidirectional elaborator, fuel-bounded NbE evaluator (`EVAL`/`decide`), counterexample fuzzer (`O_FUZZ`), and in-process `libz3.so` SMT-LIB2 encoder (`O_SMT`). **Pre-RL Gate (Milestone 2):** `100,000 / 100,000` ground `EVAL == Z3` tests + `20,000 / 20,000` bounded-domain quantified `BruteForce == Z3` tests with **0 discrepancies** and **0 hangs**, catching 3 real encoder/rlimit bugs before RL ever ran.
+- **Track B (`backend="lean"`):** Pure Lean 4 `v4.37.1` `MetaM` persistent stdio RPC server (`lean/TraceTT/Server.lean`, zero Mathlib) behind a sharded 4-worker Rust pool (**`13,080` tactic steps/sec** in `1.24 GB` total RSS), supporting `INTRO`, `IND` (`Nat`/`List`/`Bool`/`Or`/`And`/`ex`/`Eq`), `RW`, `UNFOLD`, `elim`, `subst`, zero-axiom `Prop`-theorem `LEARN`, and hybrid Z3 `O_SMT` routing for reachability invariants (`StateSpace.Inv`) and integer algebra (`miniF2F.Algebra`).
+
+---
+
+## 2. Core Architectural & Protocol Ablations (Experiments 01–09)
+
+### 2.1 3-Zone Transactional Pruning vs. Matched Flat CoT (`Exp 05–06`)
+
+![Figure 1: Matched-Training 3-Zone vs. Flat CoT Multi-Failure Depth Scaling](figures/fig1_depth_scaling_3zone_vs_flat.svg)
+
+To eliminate train/test format-shift confounders from `Exp 05`, `Exp 06` trained three fresh matched `12l_256d` SFT models natively on `three_zone`, `three_zone_no_wit`, and continuous chronological `flat_cot` over the exact same `20,000` problems and `1,891,743` supervised target tokens. All three tie at in-distribution depths `k_fail ∈ {0, 1, 2}` (`97%–99%`), but by OOD depth **`k_fail = 4`**:
+- `flat_cot` context explodes `2.47×` (`1,088` vs. `441` tokens), accuracy falls to **`83.0%`** (`-12.0 pp` vs. `three_zone_no_wit` `95.0%`), peak VRAM rises `2.31×` (`2.31 GB` vs. `1.00 GB`), and throughput drops `2.9×` (`0.81` vs. `2.35 ep/s`).
+
+### 2.2 Recency-Bounded `WIT` Pareto Frontier (`Exp 07, 09`)
+
+![Figure 2: Recency-Bounded WIT Policy Pareto Frontier](figures/fig2_wit_pareto_frontier.svg)
+
+Full-set tight-CI evaluation (`Exp 07`, `4,080` episodes) exposed a crisp mechanistic split on Track A:
+- **`WIT` (`all`) wins synthesis accuracy:** Frozen ID `500` (`98.4%` vs. `96.6%`, `p = 0.0117`), Disjoint Rung-1 `140` (`80.0%` vs. `68.6%`, `p = 3.05e-5`), and `k_fail = 6` `multi_arg_dag` (`62.0%` vs. `42.0%`, `p = 0.0414`).
+- **`no_wit` wins deep-prefix efficiency:** `k_fail = 4` `modular_cut` (`100.0%` vs. `82.0%`, `p = 0.00391`) and `k_fail = 6` throughput (`+40%`) & VRAM (`-27%`).
+- On Track B (`Exp 09`, `reach_invariants`, `n = 100`), stripping witnesses collapses recovery (`89% → 57%` at `k_fail = 4`), while **`WitPolicy::Latest(1)`** hits the exact **`89%`** accuracy of `all` (`b = 0, c = 0, p = 1.000`) with `-13.1%` shorter prompts — establishing `latest_1` as the unified default across all Milestone 6 models.
+
+### 2.3 `2×2` `MUDD × XSA` Architecture Factorial (`Exp 08`)
+
+![Figure 3: 2x2 MUDD x XSA Factorial Architecture Ablation](figures/fig3_mudd_xsa_factorial.svg)
+
+Across all four factorial variants (`Plain`, `XSA-only`, `MUDD-only`, `MUDD + XSA`) trained identically on `data/sft_v2/`:
+- **`Plain` (`--no-mudd --no-xsa`, `9.71M`)** achieved the best `val_loss` (`0.0184` vs. `0.0194`), beat `MUDD + XSA` on Rung-1 OOD (`78.6%` vs. `72.1%`, `p = 0.0225`), trained **`1.62×` faster** (`16m 48s` vs. `27m 10s`), used **`2.7×` less train VRAM** (`2.33 GB` vs. `6.28 GB`), and decoded `1.6×–2.2×` faster.
+- `MUDD-only` severely overfit ID (`99.0%`) and collapsed OOD (`40.7%` Rung-1, `3.9%` OOD), while `MUDD × XSA` exhibited a narrow super-additive rescue strictly at extreme `k_fail = 6` `multi_arg_dag` (`60%` vs. `30%`, `p = 0.00149`).
+
+### 2.4 Sign-Aware Rollback GRPO vs. Naive GRPO (`Exp 02–04, 10, 12`)
+
+Assigning flat negative gradients to every turn in failed episodes (`--rollback-mode naive`) caused immediate **`BACK` collapse (`8 → 0` rollbacks)** in `Exp 02`. Protecting `RECOVERY_BACK` and `DIAGNOSTIC` (`O_FUZZ`/`EVAL`) turns when `advantage < 0` and masking `ROLLED_BACK_ATTEMPT` turns when `advantage > 0` (`--rollback-mode sign_aware`) preserved autonomous recovery across every subsequent RL run (`Exp 03, 04, 10, 12, 14, 15`), lifting Track-B Lean `Init 30` `+23.3 pp` (`46.7% → 70.0%`, `p = 0.0156`, `Exp 10`) and Track-A OOD `180` `+25.5 pp` (`17.8% → 43.3%`, `p = 3.54e-9`, `Exp 14`).
+
+---
+
+## 3. Joint Track A + Track B Transfer & Reviewer Controls (Experiments 11, 13b, 14)
+
+![Figure 4: Joint A+B Transfer, Step-Matched Control, & Unmasked Decoding](figures/fig4_joint_transfer_and_controls.svg)
+
+Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into a single `Plain` transformer solved **all 9/9 Spec Worked Examples (`6.1`–`6.9`, `0.00% E_TERM`)** and produced two critical control findings:
+1. **Step-Matched Transfer Decomposition (`Exp 13b` & `Exp 14`):** Training a `3,920`-step Track-B-only control (`sft_track_b_plain_stepmatched.pt`) separated Experiment 11's `+11/30` jump on Lean `Init 30` into `+7/30` optimization horizon (`14 → 21/30`, `p = 0.0391`) plus `+4/30` (`4–0`) Joint A+B gain (`21 → 25/30`). Powering the test on our `105`-theorem Lean 4 extended suite (`Exp 14`) confirmed that `v1` Joint led `14–2` on structural families (`Nat+List+Int+Inv`) while dipping `-5` on `Bool`; once `v2` restored Bool/Iff exposure, **`sft_joint_ab_v2` statistically beat the step-matched Track-B specialist (`52/105` vs. `42/105`, `b = 13, c = 3, p = 0.0213`, `0` axioms on all `44/89` pure proofs)**.
+2. **Raw 256-Way Unmasked Mastery (`Exp 13b` Control 1 & `Exp 14`):** Disabling `mask.rs` completely (`use_mask=False`) produced **`0 / 1,149` discordant pairs** across Spec 9 (`9/9`), Track-A ID `500` (`487/500`), Track-A Rung-1 `140` (`113/140`), and Track-B ID `500` (`477/500`), matched **bit-for-bit (`10/52`, `p = 1.000`)** on external LLVM/Souper `52`, and retained `22/30` (vs. `24/30`, `p = 0.500`) on Lean `Init 30` — proving `mask.rs` is strictly an OOD syntax guardrail (`19.5% → 0.0% E_TERM`), not a hidden solver.
+
+---
+
+## 4. Test-Time Compute Scaling & Parameter Scaling Law (Experiments 13, 14b, 15)
+
+### 4.1 Compute-Matched Test-Time Search (`B ∈ {16, 64, 256}`, `9.71M` vs. `28.4M`)
+
+![Figure 5: Compute-Matched Test-Time Search Scaling](figures/fig5_test_time_search_scaling.svg)
+
+| Benchmark (`n`) | Model | Arm A (`Best-of-N`) | **Arm B (`BAN` Escal.)** | Arm C (`BFS-Tree`) | Best Arm VRAM | Paired Highlight (`B = 256`) |
+|---|---|---:|---:|---:|---:|---|
+| Track-A OOD (`180`) | `9.71M` `v1` (Exp 13) | `34/180` (`18.9%`) | `36/180` (`20.0%`) | `33/180` (`18.3%`) | `~1.0 GB` | Baseline before `EVAL` probing |
+| Track-A OOD (`180`) | **`9.71M` `v2` (Exp 14b)** | `84/180` (`46.7%`) | **`91/180` (`50.6%`)** | `83/180` (`46.1%`) | **`1.01 GB`** | **Arm B > Arm A (`p = 0.0391`) & > Arm C (`p = 0.0215`)** |
+| Track-A OOD (`180`) | `28.4M` `v2` (Exp 15) | `86/180` (`47.8%`) | **`88/180` (`48.9%`)** | `85/180` (`47.2%`) | `1.81 GB` | Union `10M + 28M` = **`103/180 (57.2%)`** |
+| Track-B OOD (`180`) | `28.4M` `v2` (Exp 15) | `120/180` (`66.7%`) | **`121/180` (`67.2%`)** | `120/180` (`66.7%`) | **`1.43 GB`** | Arm C completes in `47.3s` (`0` `dup_ban`) |
+| Lean Extended (`105`) | `9.71M` `v2` (Exp 14b) | `56/105` (`53.3%`) | **`57/105` (`54.3%`)** | `49/105` (`46.7%`) | **`0.70 GB`** | `0` pure axioms (`49/89`); Arm B > C (`p = 0.0215`) |
+| Lean Extended (`105`) | **`28.4M` `v2` (Exp 15)** | `55/105` (`52.4%`) | **`58/105` (`55.2%`)** | `38/105` (`36.2%`) | `1.59 GB` | **Project record; `12` pure `LEARN` + `2/8` `miniF2F`**; union **`64/105`** |
+| LLVM / Souper (`52`) | `9.71M` / `28.4M` `v2` | **`12/52` (`23.1%`)** | **`12/52` (`23.1%`)** | `11/52` (`21.2%`) | `1.39–2.97 GB` | Union `10M + 28M` = **`16/52 (30.8%)`** |
+
+### 4.2 Matched `Plain` Parameter Scaling Law (`2.95M → 9.71M → 28.4M`, `Exp 15`)
+
+![Figure 6: Matched Plain Parameter Scaling Law](figures/fig6_parameter_scaling_law.svg)
+
+- **Monotonic capacity gains:** Across `4,608`-step matched SFT on `data/joint_ab_v2/`, scaling `2.95M → 9.71M → 28.4M` climbs steadily on Track-A ID (`97.0% → 97.4% → 98.4%`, `98.6%` post-GRPO), Track-B ID (`94.2% → 95.0% → 95.6%`, `96.2%` post-GRPO), Track-A Rung-1 (`55.7% → 67.1% → 76.4%`, `p = 0.0023`), Deep `k_fail = 4` (`99.0%` post-GRPO with `0/400` repeated mistakes), and live mid-branch `LEARN` solves (`4 → 3 → 10` SFT, `12` pure solves under Arm B search).
+- **Fixed-data sweet spot vs. test-time search:** At `18.6M` unique corpus tokens (`0.65` tok/param for `28.4M`), **`9.71M` (`1.92` tok/param)** stays optimal for single-shot greedy zero-shot transfer (`52/105` Lean 105, `78/180` Track-A OOD), whereas **`28.4M` + multi-`BAN` GRPO** overtakes `9.71M` once paired with test-time `BAN` Escalation on Lean `105` (`58/105`, unlocking `miniF2F.Algebra`).
+
+---
+
+## 5. Complete Experiment Index & Reproduction Commands
+
+| Exp | Report | JSON Artifact | Key Finding |
+|---|---|---|---|
+| **01** | [`01_stage1_sft_12l_256d.md`](experiments/01_stage1_sft_12l_256d.md) | — | Baseline `sft_v1` `89.0%` greedy (`0.00% E_TERM`); mental hex arithmetic bottleneck |
+| **02** | [`02_milestone4_core_ablations.md`](experiments/02_milestone4_core_ablations.md) | — | 4 core ablations; naive GRPO causes `BACK` collapse (`8 → 0`), Sign-Aware preserves it |
+| **03** | [`03_sft_v2_eval_offload_and_grpo_v2.md`](experiments/03_sft_v2_eval_offload_and_grpo_v2.md) | — | `EVAL` constant-folding offload jumps ID greedy `89% → 98%` |
+| **04** | [`04_ood_rlvr_curriculum.md`](experiments/04_ood_rlvr_curriculum.md) | — | 3-rung gradual OOD RLVR lifts Rung-1 `71.4% → 79.5%`, cuts OOD `dup_ban` `-47%` |
+| **05** | [`05_forced_recovery_3zone_wit.md`](experiments/05_forced_recovery_3zone_wit.md) | `exp05_forced_recovery.json` | 100% autonomous `BACK` + `98.5%` recovery (`0%` banned repeats) |
+| **06** | [`06_matched_3zone_vs_flat_cot.md`](experiments/06_matched_3zone_vs_flat_cot.md) | `exp06_matched_depth_ablation.json` | Matched 3-Zone beats Flat CoT `+12 pp` at `k_fail = 4` (`2.47×` fewer toks, `2.9×` faster) |
+| **07** | [`07_grpo_no_wit_ablation.md`](experiments/07_grpo_no_wit_ablation.md) | `exp07_fullset_eval.json` | Tight-CI split: `WIT` wins synthesis (`p=3e-5`), `no_wit` wins deep-prefix efficiency (`p=0.004`) |
+| **08** | [`08_mudd_xsa_ablation.md`](experiments/08_mudd_xsa_ablation.md) | `exp08_mudd_xsa_ablation.json` | 2×2 factorial: `Plain 9.71M` beats `MUDD+XSA` on R1 (`p=0.023`), `1.62×` faster, `2.7×` less VRAM |
+| **09** | [`09_track_b_sft_and_wit_ablation.md`](experiments/09_track_b_sft_and_wit_ablation.md) | `exp09_track_b_sft.json` | Track-B Lean 4 SFT: `5/5` Spec, `94.8%` ID, `WitPolicy::Latest(1)` Pareto win (`89%`, `-13%` toks) |
+| **10** | [`10_track_b_grpo_and_lean_transfer.md`](experiments/10_track_b_grpo_and_lean_transfer.md) | `exp10_track_b_grpo.json` | Track-B GRPO lifts unseen Lean `Init 30` `46.7% → 70.0%` (`p=0.0156`, `0` pure axioms) |
+| **11** | [`11_joint_track_a_and_b.md`](experiments/11_joint_track_a_and_b.md) | `exp11_joint_ab.json` | Single `9.71M` Joint A+B solves **9/9 Spec** + bidirectional OOD transfer (`p=0.00635`) |
+| **12** | [`12_joint_ab_grpo.md`](experiments/12_joint_ab_grpo.md) | `exp12_joint_grpo.json` | Joint GRPO `v1` heals Rung-1 `70% → 80.7%` (`p=0.000275`) & holds `97.5%` Deep `k_fail=4` |
+| **13** | [`13_test_time_compute_scaling.md`](experiments/13_test_time_compute_scaling.md) | `exp13_test_time_search.json` | `v1` search: Lean `Init 30` `80% → 90%`, `BFS-Tree` `17.6×` faster on Track-B OOD |
+| **13b** | [`13b_reviewer_controls.md`](experiments/13b_reviewer_controls.md) | `exp13b_reviewer_controls.json` | Unmasked `0/1,149` discordant pairs; step-matched `3,920`-step Track-B decomposition |
+| **14** | [`14_phase63_learn_eval_and_external_transfer.md`](experiments/14_phase63_learn_eval_and_external_transfer.md) | `exp14_phase63_results.json` | Witness `EVAL` doubles Track-A OOD (`17.8% → 43.3%`, `p=3.54e-9`); `52/105` Lean (`p=0.0213`) |
+| **14b** | [`14b_v2_search_and_k4.md`](experiments/14b_v2_search_and_k4.md) | `exp14b_v2_search_and_k4.json` | `v2` Arm B breaks `50%` Track-A OOD (`91/180`, `p=0.0391` vs. Best-of-N) & `57/105` Lean |
+| **15** | [`15_scaling_sweep.md`](experiments/15_scaling_sweep.md) | `exp15_scaling_and_search.json` | `3M→9.71M→28.4M` scaling, `28.4M` GRPO `98.6%/96.2%/99.0%` records, `58/105` Lean + `miniF2F` |
+
+### Quick Reproduction
+
+```bash
+# Build Lean 4 server + verify all Rust (30) & CPU Python (110) unit/integration tests
+(cd lean && lake build)
+cargo test --offline -p tracett-core
+CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
+
+# Regenerate all 6 publication SVG figures directly from checkpoints/exp05..exp15*.json
+.venv/bin/python scripts/make_figures.py
+
+# Launch interactive Track-A + Lean 4 Language Workbench (http://127.0.0.1:8765)
+.venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765
+```

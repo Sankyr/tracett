@@ -1817,12 +1817,14 @@ def _build_forced_failure_prefix(
     backend: str,
     rng: random.Random,
     wit_policy: str = "latest_1",
+    max_forced_bans: int = 4,
 ) -> list[str]:
-    """Construct 1..3 kernel-verified forced-failure prefix turns (`FAIL E_TEST WIT` / `BAN`)
+    """Construct `1..max_forced_bans` kernel-verified forced-failure prefix turns (`FAIL E_TEST WIT` / `BAN`)
     for a Track-A or Track-B problem without modifying `prob` in-place.
 
     Returns `[]` cleanly if no quick verified failure prefix applies to `prob`.
     """
+    max_bans = max(1, int(max_forced_bans))
     setup = list(prob["setup_cmds"])
     if backend == "track_a":
         code_ty = _extract_track_a_code_type(setup)
@@ -1858,13 +1860,19 @@ def _build_forced_failure_prefix(
         if out_ty in ("BV8", "BV16", "BV32", "BV64"):
             wrong_exprs.append(f"(c_const (bv {out_ty} N0))")
             wrong_exprs.append(f"(c_const (bv {out_ty} N1))")
+            wrong_exprs.append(f"(c_const (bv {out_ty} N2))")
+            wrong_exprs.append(f"(c_const (bv {out_ty} N3))")
+            wrong_exprs.append(f"(c_const (bv {out_ty} N7))")
             if in_ty == out_ty:
                 wrong_exprs.append("(c_op bnot (c_var N0))")
+                wrong_exprs.append(f"(c_op add (c_var N0) (c_const (bv {out_ty} N1)))")
+                wrong_exprs.append(f"(c_op bxor (c_var N0) (c_const (bv {out_ty} N1)))")
         if not wrong_exprs:
             return []
         rng.shuffle(wrong_exprs)
-        target_k = rng.randint(1, min(2, len(wrong_exprs)))
+        target_k = rng.randint(1, min(max_bans, len(wrong_exprs)))
         prefix: list[str] = []
+        seen_bans: set[str] = set()
         sess = tracett_core.Session(backend="track_a", wit_policy=wit_policy, max_turns=64)
         for c in setup:
             if sess.step_str(c).startswith("FAIL"):
@@ -1891,9 +1899,10 @@ def _build_forced_failure_prefix(
                 if not (frep.startswith("FAIL E_TEST") and "WIT [" in frep):
                     continue
                 brep = sh.step_str(back_cmd)
-                if brep.startswith("BAN") and not sh.terminated:
+                if brep.startswith("BAN") and brep not in seen_bans and not sh.terminated:
                     for rc in (step_cmd, try_cmd, fuzz_cmd, back_cmd):
                         sess.step_str(rc)
+                    seen_bans.add(brep)
                     prefix.extend([step_cmd, try_cmd, fuzz_cmd, back_cmd])
                     injected += 1
                     break
@@ -1921,7 +1930,7 @@ def _build_forced_failure_prefix(
                 if sess.step_str("INTRO").startswith("FAIL"):
                     return []
                 prefix.append("INTRO")
-            k_fail = rng.choice([1, 2, 3, 4])
+            k_fail = rng.randint(1, max_bans)
             base_b = rng.randint(30, 80)
             injected = 0
             for i in range(k_fail):
@@ -1978,12 +1987,21 @@ def _build_forced_failure_prefix(
         h_cur = sess.focus
         n_ctx = len(intros)
 
-        # (3a) Try wrong `IND $k` -> `TRY ?(h+1) := refl` (FAIL) -> `BACK ?h` (BAN ?h := IND $k FAIL ...)
+        # (3a) Try up to `target_k` distinct wrong `IND $k` -> FAIL -> `BACK ?h` tombstones
+        target_k = rng.randint(1, max_bans)
         cand_vars = list(range(n_ctx - 1, -1, -1))
+        rng.shuffle(cand_vars)
+        tb_prefix: list[str] = list(intros)
+        seen_tb_bans: set[str] = set()
+        tb_injected = 0
         for k in cand_vars:
+            if tb_injected >= target_k:
+                break
             sh = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
-            for c in setup + intros:
+            for c in setup + tb_prefix:
                 sh.step_str(c)
+            if sh.focus != h_cur or sh.terminated:
+                break
             r_ind = sh.step_str(f"IND ${k}")
             if not r_ind.startswith("OK [") or sh.focus is None:
                 continue
@@ -1998,8 +2016,12 @@ def _build_forced_failure_prefix(
             if fail_cmd is None:
                 continue
             r_bk = sh.step_str(f"BACK ?{h_cur}")
-            if r_bk.startswith("BAN") and sh.focus == h_cur and not sh.terminated:
-                return intros + [f"IND ${k}", fail_cmd, f"BACK ?{h_cur}"]
+            if r_bk.startswith("BAN") and r_bk not in seen_tb_bans and sh.focus == h_cur and not sh.terminated:
+                seen_tb_bans.add(r_bk)
+                tb_prefix.extend([f"IND ${k}", fail_cmd, f"BACK ?{h_cur}"])
+                tb_injected += 1
+        if tb_injected >= 1:
+            return tb_prefix
 
         # (3b) Fallback for direct `refl`-unsolvable or `prop_logic` goals:
         #      emit 1 failing `TRY ?h := refl` / `TRY ?h := $0` so Zone 3 has an active `FAIL` to recover from
@@ -2030,10 +2052,12 @@ class JointABGradualOODCurriculum:
         seed: int = 42,
         eval_exclude_keys: set[str] | None = None,
         forced_fail_prob: float = 0.0,
+        max_forced_bans: int = 4,
         wit_policy: str = "latest_1",
     ) -> None:
         self.rng = random.Random(seed)
         self.forced_fail_prob = float(forced_fail_prob)
+        self.max_forced_bans = max(1, int(max_forced_bans))
         self.wit_policy = str(wit_policy)
         excl = set(eval_exclude_keys or ())
         # Always exclude ALL 9 Spec Worked Examples, ALL 105 Lean extended theorems, and ALL 52 Souper targets!
@@ -2078,7 +2102,11 @@ class JointABGradualOODCurriculum:
             if self.forced_fail_prob > 0.0 and not p_copy.get("forced_prefix_cmds"):
                 if self.rng.random() < self.forced_fail_prob:
                     fpref = _build_forced_failure_prefix(
-                        p_copy, backend=backend, rng=self.rng, wit_policy=self.wit_policy
+                        p_copy,
+                        backend=backend,
+                        rng=self.rng,
+                        wit_policy=self.wit_policy,
+                        max_forced_bans=self.max_forced_bans,
                     )
                     if fpref:
                         p_copy["forced_prefix_cmds"] = fpref
@@ -2208,6 +2236,7 @@ def train_grpo(
     backend: str = "track_a",
     wit_policy: str = "all",
     forced_fail_prob: float = 0.0,
+    max_forced_bans: int = 4,
 ) -> dict[str, Any]:
     """Run Stage-2 Sign-Aware (or Naive) GRPO self-play starting from `model`."""
     device_obj = torch.device(device)
@@ -2249,6 +2278,7 @@ def train_grpo(
             seed=seed,
             eval_exclude_keys=exclude_keys,
             forced_fail_prob=forced_fail_prob,
+            max_forced_bans=max_forced_bans,
             wit_policy=wit_policy,
         )
     elif curriculum_mode == "track_b_ood":
@@ -2466,7 +2496,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--curriculum", type=str, default="azr", choices=["azr", "gradual_ood", "track_b_ood", "joint_ab_ood"])
     p.add_argument("--backend", type=str, default="track_a", choices=["track_a", "lean", "joint_ab"])
     p.add_argument("--wit-policy", type=str, default="all")
-    p.add_argument("--forced-fail-prob", type=float, default=0.0, help="Probability of pre-seeding 1..3 forced failures per sampled problem.")
+    p.add_argument("--forced-fail-prob", type=float, default=0.0, help="Probability of pre-seeding 1..max_forced_bans forced failures per sampled problem.")
+    p.add_argument("--max-forced-bans", type=int, default=4, help="Max consecutive Zone-2 BAN tombstones injected by forced-failure seeding.")
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
     p.add_argument("--hard-prob", type=float, default=0.70)
@@ -2514,6 +2545,7 @@ def main() -> None:
         backend=args.backend,
         wit_policy=args.wit_policy,
         forced_fail_prob=args.forced_fail_prob,
+        max_forced_bans=args.max_forced_bans,
     )
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

@@ -32,12 +32,60 @@ def test_preset_parameter_counts() -> None:
     n_8l = model_8l.count_parameters()
     assert 9_000_000 <= n_8l <= 10_800_000, f"8l_320d param count out of range: {n_8l:,}"
 
+    cfg_3m = ModelConfig.preset("8l_160d")
+    cfg_3m.use_mudd = False
+    cfg_3m.use_xsa = False
+    n_3m = TraceTTLM(cfg_3m).count_parameters()
+    assert 2_700_000 <= n_3m <= 3_300_000, f"8l_160d plain param count out of range: {n_3m:,}"
+
+    cfg_28m = ModelConfig.preset("16l_384d")
+    cfg_28m.use_mudd = False
+    cfg_28m.use_xsa = False
+    n_28m = TraceTTLM(cfg_28m).count_parameters()
+    assert 26_000_000 <= n_28m <= 31_000_000, f"16l_384d plain param count out of range: {n_28m:,}"
+
     # Verify ModelConfig round-trips cleanly through dataclasses.asdict
     assert ModelConfig(**asdict(cfg_12l)) == cfg_12l
     assert ModelConfig(**asdict(cfg_8l)) == cfg_8l
+    assert ModelConfig(**asdict(cfg_3m)) == cfg_3m
+    assert ModelConfig(**asdict(cfg_28m)) == cfg_28m
 
     with pytest.raises(ValueError, match="Unknown ModelConfig preset"):
         ModelConfig.preset("nonexistent_preset")
+
+
+@pytest.mark.parametrize("preset_name", ["8l_160d", "16l_384d"])
+def test_scaling_presets_forward_backward_and_kv_cache_parity_cpu(preset_name: str) -> None:
+    """Fast CPU forward, backward, and incremental KV-cache parity check for Phase 6.4 presets."""
+    torch.manual_seed(64)
+    cfg = ModelConfig.preset(preset_name)
+    cfg.use_mudd = False
+    cfg.use_xsa = False
+    model = TraceTTLM(cfg)
+
+    # Forward + backward smoke on short sequence
+    tokens = torch.randint(0, cfg.vocab_size, (1, 10), dtype=torch.long)
+    targets = torch.randint(0, cfg.vocab_size, (1, 10), dtype=torch.long)
+    logits = model(tokens)
+    assert logits.shape == (1, 10, cfg.vocab_size)
+    assert torch.isfinite(logits).all()
+    loss = F.cross_entropy(logits.reshape(-1, cfg.vocab_size), targets.reshape(-1))
+    loss.backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+
+    # Exact KV-cache parity (prefill + token-by-token)
+    model.eval()
+    with torch.no_grad():
+        full_logits = model(tokens)
+        prefill_logits, cache = model(tokens[:, :6], use_cache=True)
+        step_list = [prefill_logits]
+        for t in range(6, 10):
+            sl, cache = model(tokens[:, t : t + 1], kv_cache=cache, use_cache=True)
+            step_list.append(sl)
+        cached_logits = torch.cat(step_list, dim=1)
+        max_diff = (cached_logits - full_logits).abs().max().item()
+        assert max_diff < 1e-4, f"{preset_name} KV-cache parity failed: max_diff={max_diff}"
 
 
 @pytest.mark.parametrize("use_mudd", [True, False])

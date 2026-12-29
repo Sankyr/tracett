@@ -554,7 +554,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--arch",
         type=str,
         default="12l_256d",
-        choices=("12l_256d", "8l_320d", "tiny_test"),
+        choices=("8l_160d", "12l_256d", "16l_384d", "8l_320d", "tiny_test"),
         help="ModelConfig preset name",
     )
     parser.add_argument("--epochs", type=int, default=3)

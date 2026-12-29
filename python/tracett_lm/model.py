@@ -38,6 +38,15 @@ class ModelConfig:
     def preset(cls, name: str) -> ModelConfig:
         """Return a named architecture preset."""
         presets: dict[str, ModelConfig] = {
+            "8l_160d": cls(
+                vocab_size=256,
+                d_model=160,
+                n_layers=8,
+                n_heads=5,
+                head_dim=None,
+                d_ff=544,
+                max_seq_len=4096,
+            ),
             "12l_256d": cls(
                 vocab_size=256,
                 d_model=256,
@@ -45,6 +54,15 @@ class ModelConfig:
                 n_heads=8,
                 head_dim=None,
                 d_ff=704,
+                max_seq_len=4096,
+            ),
+            "16l_384d": cls(
+                vocab_size=256,
+                d_model=384,
+                n_layers=16,
+                n_heads=6,
+                head_dim=None,
+                d_ff=1024,
                 max_seq_len=4096,
             ),
             "8l_320d": cls(

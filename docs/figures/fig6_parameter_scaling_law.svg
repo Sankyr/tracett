@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 430" width="1040" height="430">
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.title { font-size: 17px; font-weight: 700; fill: #0F172A; }
+.subtitle { font-size: 12px; fill: #475569; }
+.panel-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+.axis-label { font-size: 11.5px; font-weight: 600; fill: #334155; }
+.tick { font-size: 10.5px; fill: #475569; }
+.val { font-size: 10px; font-weight: 600; fill: #0F172A; }
+.legend { font-size: 11px; fill: #1E293B; }
+.note { font-size: 10px; fill: #64748B; }
+</style>
+<rect x="0" y="0" width="1040" height="430" fill="#FFFFFF" rx="6"/>
+<text x="24" y="28" class="title">Figure 6: Matched Plain Parameter Scaling Law on data/joint_ab_v2/ (2.95M -&gt; 9.71M -&gt; 28.4M)</text>
+<text x="24" y="46" class="subtitle">Exact 4,608-step / 8-epoch SFT sweep + Stage-2 Joint GRPO: monotonic ID &amp; Rung-1 scaling vs. fixed-data (18.6M tok) zero-shot transfer sweet spot at 9.71M.</text>
+<line x1="24.0" y1="66.0" x2="40.0" y2="66.0" stroke="#2563EB" stroke-width="2.6"/>
+<circle cx="32.0" cy="66.0" r="3.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="45.0" y="70.0" class="legend" text-anchor="start">Track-A ID 500 (SFT)</text>
+<line x1="180.0" y1="66.0" x2="196.0" y2="66.0" stroke="#0D9488" stroke-width="2.6"/>
+<circle cx="188.0" cy="66.0" r="3.2" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="201.0" y="70.0" class="legend" text-anchor="start">Track-B ID 500 (SFT)</text>
+<line x1="336.0" y1="66.0" x2="352.0" y2="66.0" stroke="#7C3AED" stroke-width="2.6"/>
+<circle cx="344.0" cy="66.0" r="3.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="357.0" y="70.0" class="legend" text-anchor="start">Track-A Rung-1 140 (SFT)</text>
+<line x1="517.6" y1="66.0" x2="533.6" y2="66.0" stroke="#EA580C" stroke-width="2.6"/>
+<circle cx="525.6" cy="66.0" r="3.2" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="538.6" y="70.0" class="legend" text-anchor="start">Track-A OOD 180 (SFT / GRPO)</text>
+<line x1="724.8" y1="66.0" x2="740.8" y2="66.0" stroke="#DC2626" stroke-width="2.4" stroke-dasharray="4,3"/>
+<text x="745.8" y="70.0" class="legend" text-anchor="start">Lean 105 (SFT)</text>
+<rect x="65.0" y="102.0" width="420.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="65.0" y="92.0" class="panel-title" text-anchor="start">A. SFT Scaling Curves (with GRPO stars at 9.71M &amp; 28.4M)</text>
+<line x1="65.0" y1="357.0" x2="485.0" y2="357.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="360.5" class="tick" text-anchor="end">20%</text>
+<line x1="65.0" y1="296.3" x2="485.0" y2="296.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="299.8" class="tick" text-anchor="end">40%</text>
+<line x1="65.0" y1="235.6" x2="485.0" y2="235.6" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="239.1" class="tick" text-anchor="end">60%</text>
+<line x1="65.0" y1="174.9" x2="485.0" y2="174.9" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="178.4" class="tick" text-anchor="end">80%</text>
+<line x1="65.0" y1="114.1" x2="485.0" y2="114.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="58.0" y="117.6" class="tick" text-anchor="end">100%</text>
+<line x1="65.0" y1="357.0" x2="485.0" y2="357.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="65.0" y1="102.0" x2="65.0" y2="357.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="135.0" y1="357.0" x2="135.0" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="135.0" y="373.0" class="tick" text-anchor="middle">2.95M</text>
+<line x1="275.0" y1="357.0" x2="275.0" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="275.0" y="373.0" class="tick" text-anchor="middle">9.71M</text>
+<line x1="415.0" y1="357.0" x2="415.0" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="415.0" y="373.0" class="tick" text-anchor="middle">28.4M</text>
+<text x="25.0" y="229.5" class="axis-label" text-anchor="middle" transform="rotate(-90.0 25.0 229.5)">Greedy Pass@1 (%)</text>
+<text x="275.0" y="391.0" class="axis-label" text-anchor="middle">Model Parameters (Plain Transformer)</text>
+<polyline fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="135.0,123.2 275.0,122.0 415.0,119.0"/>
+<circle cx="135.0" cy="123.2" r="4.0" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="275.0" cy="122.0" r="4.0" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="415.0" cy="119.0" r="4.0" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="421.0" y="111.0" class="val" text-anchor="start" fill="#2563EB">98.4%</text>
+<polyline fill="none" stroke="#0D9488" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="135.0,131.8 275.0,129.3 415.0,127.5"/>
+<circle cx="135.0" cy="131.8" r="4.0" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="275.0" cy="129.3" r="4.0" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="415.0" cy="127.5" r="4.0" fill="#0D9488" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="421.0" y="140.5" class="val" text-anchor="start" fill="#0D9488">95.6%</text>
+<polyline fill="none" stroke="#7C3AED" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="135.0,248.6 275.0,213.9 415.0,185.7"/>
+<circle cx="135.0" cy="248.6" r="4.0" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="275.0" cy="213.9" r="4.0" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="415.0" cy="185.7" r="4.0" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="421.0" y="177.7" class="val" text-anchor="start" fill="#7C3AED">76.4%</text>
+<polyline fill="none" stroke="#EA580C" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="135.0,323.3 275.0,336.8 415.0,330.0"/>
+<circle cx="135.0" cy="323.3" r="4.0" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="275.0" cy="336.8" r="4.0" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="415.0" cy="330.0" r="4.0" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="421.0" y="343.0" class="val" text-anchor="start" fill="#EA580C">28.9%</text>
+<polyline fill="none" stroke="#DC2626" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="135.0,296.3 275.0,267.4 415.0,296.3"/>
+<circle cx="135.0" cy="296.3" r="4.0" fill="#DC2626" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="275.0" cy="267.4" r="4.0" fill="#DC2626" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="275.0" y="259.4" class="val" text-anchor="middle" fill="#DC2626">49.5%</text>
+<circle cx="415.0" cy="296.3" r="4.0" fill="#DC2626" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="421.0" y="288.3" class="val" text-anchor="start" fill="#DC2626">40.0%</text>
+<circle cx="275.0" cy="286.2" r="5.2" fill="#EA580C" stroke="#0F172A" stroke-width="1.4"/>
+<text x="283.0" y="290.2" class="val" text-anchor="start" fill="#EA580C">RL: 43.3%</text>
+<circle cx="415.0" cy="301.3" r="5.2" fill="#EA580C" stroke="#0F172A" stroke-width="1.4"/>
+<text x="423.0" y="305.3" class="val" text-anchor="start" fill="#EA580C">RL: 38.3%</text>
+<rect x="560.0" y="102.0" width="200.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="560.0" y="92.0" class="panel-title" text-anchor="start">B. Live LEARN Solves (Lean 105)</text>
+<line x1="560.0" y1="357.0" x2="760.0" y2="357.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="553.0" y="360.5" class="tick" text-anchor="end">0</text>
+<line x1="560.0" y1="298.2" x2="760.0" y2="298.2" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="553.0" y="301.7" class="tick" text-anchor="end">3</text>
+<line x1="560.0" y1="239.3" x2="760.0" y2="239.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="553.0" y="242.8" class="tick" text-anchor="end">6</text>
+<line x1="560.0" y1="180.5" x2="760.0" y2="180.5" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="553.0" y="184.0" class="tick" text-anchor="end">9</text>
+<line x1="560.0" y1="121.6" x2="760.0" y2="121.6" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="553.0" y="125.1" class="tick" text-anchor="end">12</text>
+<line x1="560.0" y1="357.0" x2="760.0" y2="357.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="560.0" y1="102.0" x2="560.0" y2="357.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="593.3" y1="357.0" x2="593.3" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="593.3" y="373.0" class="tick" text-anchor="middle">2.95M</text>
+<line x1="660.0" y1="357.0" x2="660.0" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="660.0" y="373.0" class="tick" text-anchor="middle">9.71M</text>
+<line x1="726.7" y1="357.0" x2="726.7" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="726.7" y="373.0" class="tick" text-anchor="middle">28.4M</text>
+<text x="520.0" y="229.5" class="axis-label" text-anchor="middle" transform="rotate(-90.0 520.0 229.5)">Solved via LEARN</text>
+<text x="660.0" y="391.0" class="axis-label" text-anchor="middle">SFT Scale</text>
+<rect x="575.3" y="278.5" width="36.0" height="78.5" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="593.3" y="273.5" class="val" text-anchor="middle" fill="#7C3AED">4</text>
+<rect x="642.0" y="298.2" width="36.0" height="58.8" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="660.0" y="293.2" class="val" text-anchor="middle" fill="#7C3AED">3</text>
+<rect x="708.7" y="160.8" width="36.0" height="196.2" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="726.7" y="155.8" class="val" text-anchor="middle" fill="#7C3AED">10</text>
+<rect x="825.0" y="102.0" width="190.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="825.0" y="92.0" class="panel-title" text-anchor="start">C. Latency (ms/tok) &amp; VRAM</text>
+<line x1="825.0" y1="357.0" x2="1015.0" y2="357.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="818.0" y="360.5" class="tick" text-anchor="end">0.0</text>
+<line x1="825.0" y1="284.1" x2="1015.0" y2="284.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="818.0" y="287.6" class="tick" text-anchor="end">1.0</text>
+<line x1="825.0" y1="211.3" x2="1015.0" y2="211.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="818.0" y="214.8" class="tick" text-anchor="end">2.0</text>
+<line x1="825.0" y1="138.4" x2="1015.0" y2="138.4" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="818.0" y="141.9" class="tick" text-anchor="end">3.0</text>
+<line x1="825.0" y1="357.0" x2="1015.0" y2="357.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="825.0" y1="102.0" x2="825.0" y2="357.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="856.7" y1="357.0" x2="856.7" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="856.7" y="373.0" class="tick" text-anchor="middle">2.95M</text>
+<line x1="920.0" y1="357.0" x2="920.0" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="920.0" y="373.0" class="tick" text-anchor="middle">9.71M</text>
+<line x1="983.3" y1="357.0" x2="983.3" y2="361.0" stroke="#334155" stroke-width="1.0"/>
+<text x="983.3" y="373.0" class="tick" text-anchor="middle">28.4M</text>
+<text x="785.0" y="229.5" class="axis-label" text-anchor="middle" transform="rotate(-90.0 785.0 229.5)">ms/tok / GB</text>
+<text x="920.0" y="391.0" class="axis-label" text-anchor="middle">SFT Scale</text>
+<rect x="837.7" y="243.9" width="17.0" height="113.1" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="858.7" y="337.8" width="17.0" height="19.2" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="846.7" y="239.9" class="note" text-anchor="middle" fill="#2563EB">1.55</text>
+<text x="866.7" y="333.8" class="note" text-anchor="middle" fill="#0D9488">0.26G</text>
+<rect x="901.0" y="190.2" width="17.0" height="166.8" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="922.0" y="326.5" width="17.0" height="30.5" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="910.0" y="186.2" class="note" text-anchor="middle" fill="#2563EB">2.29</text>
+<text x="930.0" y="322.5" class="note" text-anchor="middle" fill="#0D9488">0.42G</text>
+<rect x="964.3" y="149.4" width="17.0" height="207.6" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="985.3" y="285.8" width="17.0" height="71.2" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="973.3" y="145.4" class="note" text-anchor="middle" fill="#2563EB">2.85</text>
+<text x="993.3" y="281.8" class="note" text-anchor="middle" fill="#0D9488">0.98G</text>
+<text x="24.0" y="412.0" class="note" text-anchor="start">28.4M GRPO hits all-time project highs on Track-A ID (98.6%), Track-B ID (96.2%), and Deep k_fail=4 (99.0%, 0 repeat_wrong); 9.71M remains Pareto-optimal for external Lean 105.</text>
+</svg>

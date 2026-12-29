@@ -92,6 +92,73 @@ def test_joint_ab_curriculum_alternation_exclusions_and_forced_fail() -> None:
     assert lean_seeded >= 4, f"Expected >= 4/6 Lean problems seeded at forced_fail_prob=1.0, got {lean_seeded}"
 
 
+def test_multi_ban_forced_failure_up_to_4_tombstones_and_parity() -> None:
+    """Phase 6.4: Verify `_build_forced_failure_prefix(..., max_forced_bans=4)` injects up to 4
+    distinct Zone-2 BAN tombstones on Track A and preserves exact on-policy log-prob parity.
+    """
+    rng = random.Random(640)
+    ta_prob = sample_rung1_problem(rng, 10, "r1_add_add_const_fold")
+    max_seen_bans = 0
+    best_pref: list[str] = []
+    for trial in range(12):
+        pref = _build_forced_failure_prefix(
+            ta_prob,
+            backend="track_a",
+            rng=random.Random(1000 + trial),
+            wit_policy="latest_1",
+            max_forced_bans=4,
+        )
+        n_bans = sum(1 for c in pref if c == "BACK @0")
+        if n_bans > max_seen_bans:
+            max_seen_bans = n_bans
+            best_pref = pref
+    assert max_seen_bans >= 3, f"Expected 3..4 BAN tombstones across trials, max_seen={max_seen_bans}"
+
+    # Verify exact on-policy log-prob parity on the multi-BAN prompt
+    torch.manual_seed(641)
+    cfg = ModelConfig.preset("tiny_test")
+    cfg.use_mudd = False
+    cfg.use_xsa = False
+    model = TraceTTLM(cfg)
+    model.eval()
+    ta_multi = dict(ta_prob)
+    ta_multi["forced_prefix_cmds"] = best_pref
+    groups = collect_batched_rollouts(
+        model,
+        [ta_multi],
+        group_size=4,
+        device="cpu",
+        max_turns=2,
+        max_cmd_tokens=28,
+        rollout_temperatures=[0.9, 1.25],
+        post_ban_temperature=1.3,
+        top_p=1.0,
+        use_mask=True,
+        backend="track_a",
+        wit_policy="latest_1",
+        seed=64,
+    )
+    max_diff = 0.0
+    checked = 0
+    with torch.inference_mode():
+        for ep in groups[0]:
+            for turn in ep.turns:
+                recomputed = compute_turn_policy_logprobs(
+                    model,
+                    turn,
+                    device=torch.device("cpu"),
+                    temperature=None,
+                    amp_dtype=torch.float32,
+                    use_amp=False,
+                )
+                assert isinstance(recomputed, torch.Tensor)
+                old_t = torch.tensor(turn.old_logprobs[: len(turn.cmd_tokens)], dtype=torch.float32)
+                max_diff = max(max_diff, float((recomputed - old_t).abs().max().item()))
+                checked += 1
+    assert checked >= 4
+    assert max_diff < 1e-4, f"Multi-BAN log-prob parity failed: max_diff={max_diff}"
+
+
 def test_joint_grpo_exact_on_policy_logprob_parity_both_backends_forced_fail() -> None:
     """Verify exact on-policy log-prob parity (max_diff < 1e-4) across BOTH Track A and Lean 4
     with `wit_policy='latest_1'`, mixed temperatures, `post_ban_temperature=1.3`, and forced failures.
