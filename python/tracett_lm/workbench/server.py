@@ -9,6 +9,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -21,16 +22,39 @@ import torch
 import torch.nn.functional as F
 import tracett_core
 
-from tracett_lm.data.segmenter import strip_wit_from_tokens
+from tracett_lm.data.segmenter import extract_sft_segments, strip_wit_from_tokens
+from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
+from tracett_lm.eval.benchmarks.lean_transfer import (
+    LEAN_EXTENDED_TRANSFER_BENCHMARK,
+    LEAN_INIT_TRANSFER_BENCHMARK,
+    PURE_LEAN_TRANSFER_FAMILIES,
+)
+from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.runner import build_forced_recovery_problems
 from tracett_lm.model.checkpoint import load_checkpoint
-from tracett_lm.model.decode import batched_decode_one_turn
+from tracett_lm.model.decode import (
+    amp_context,
+    apply_turn0_mask_guards,
+    batched_decode_one_turn,
+)
 from tracett_lm.search import (
+    has_surviving_zone2_learn,
+    is_pure_lean_problem,
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
 )
-from tracett_lm.session import make_session
+from tracett_lm.session import make_session, replay_session
+from tracett_lm.train.curricula import (
+    RUNG1_TEMPLATES,
+    TB_RUNG1_TEMPLATES,
+    TB_RUNG2_TEMPLATES,
+    _build_forced_failure_prefix,
+    sample_rung1_problem,
+    sample_tb_rung1_problem,
+    sample_tb_rung2_problem,
+)
 from tracett_lm.tokens import (
     BACK_ID,
     BAN_ID,
@@ -168,8 +192,31 @@ def evaluate_wit_counterexample(
 # Checkpoint Auto-Discovery & Live Model Assistant
 # ============================================================================
 
+def _format_arch_preset_badge(n_params: int | None, mcfg: dict[str, Any]) -> str | None:
+    """Format a compact architecture & parameter-count badge (e.g. `9.71M 12l_256d`)."""
+    nl = mcfg.get("n_layers")
+    dm = mcfg.get("d_model")
+    if nl is None or dm is None:
+        return None
+    preset = f"{int(nl)}l_{int(dm)}d"
+    if n_params is None:
+        return preset
+    if n_params >= 1_000_000:
+        m = n_params / 1_000_000.0
+        if preset == "8l_160d" and 2.8 <= m <= 3.2:
+            p_str = "3M"
+        elif m >= 10.0:
+            p_str = f"{m:.1f}M"
+        else:
+            p_str = f"{m:.2f}M"
+        return f"{p_str} {preset}"
+    if n_params >= 1_000:
+        return f"{n_params / 1_000.0:.0f}K {preset}"
+    return f"{n_params} {preset}"
+
+
 def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
-    """Inspect a `.pt` checkpoint on CPU to detect architecture, training stage, and native flags."""
+    """Inspect a `.pt` checkpoint on CPU to detect architecture, params, stage, and native flags."""
     name = ckpt_path.stem
     lower = name.lower()
     is_grpo = "grpo" in lower
@@ -189,10 +236,13 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
         "size_mb": round(ckpt_path.stat().st_size / (1024 * 1024), 1),
         "stage": "GRPO" if is_grpo else "SFT",
         "backend": inferred_backend,
+        "n_params": None,
+        "arch_label": None,
         "use_mudd": True,
         "use_xsa": True,
         "default_strip_wit": default_strip_wit,
         "default_flat_cot": default_flat_cot,
+        "default_wit_policy": "none" if default_strip_wit else ("latest_1" if inferred_backend in ("joint_ab", "lean") else "all"),
         "val_loss": None,
         "grpo_step": None,
         "tags": [],
@@ -210,24 +260,38 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
             meta["default_strip_wit"] = bool(raw["strip_wit"])
         if "flat_cot" in raw:
             meta["default_flat_cot"] = bool(raw["flat_cot"])
+        if raw.get("wit_policy") in ("all", "latest_1", "none"):
+            meta["default_wit_policy"] = str(raw["wit_policy"])
+        elif meta["default_strip_wit"]:
+            meta["default_wit_policy"] = "none"
+        elif meta["backend"] in ("joint_ab", "lean"):
+            meta["default_wit_policy"] = "latest_1"
         if raw.get("val_loss") is not None:
             meta["val_loss"] = round(float(raw["val_loss"]), 4)
         if raw.get("grpo_step") is not None:
             meta["grpo_step"] = int(raw["grpo_step"])
             meta["stage"] = "GRPO"
+        sd = raw.get("model_state_dict")
+        if isinstance(sd, dict):
+            meta["n_params"] = int(sum(int(t.numel()) for t in sd.values() if isinstance(t, torch.Tensor)))
+        meta["arch_label"] = _format_arch_preset_badge(meta["n_params"], mcfg)
         del raw
     except Exception:
         pass
 
     tags: list[str] = [meta["stage"]]
+    if meta["arch_label"]:
+        tags.append(meta["arch_label"])
     if meta["backend"] == "joint_ab":
         tags.append("Joint A+B")
     elif meta["backend"] == "lean":
         tags.append("Track-B")
     if meta["default_flat_cot"]:
         tags.append("flat_cot")
-    elif meta["default_strip_wit"]:
+    elif meta["default_strip_wit"] or meta["default_wit_policy"] == "none":
         tags.append("no_wit")
+    elif meta["default_wit_policy"] == "latest_1":
+        tags.append("latest_1")
     else:
         tags.append("WIT")
 
@@ -250,6 +314,19 @@ def discover_checkpoints(checkpoints_dir: str | Path) -> list[dict[str, Any]]:
         return []
     files = sorted(p.glob("*.pt"), key=lambda x: x.name)
     return [infer_checkpoint_metadata(f) for f in files]
+
+
+def _safe_detokenize(tokens: list[int]) -> str:
+    """Detokenize a token sequence, falling back cleanly if unmasked decoding emits IDs >= 252."""
+    if not tokens:
+        return ""
+    try:
+        return tracett_core.py_detokenize(tokens)
+    except ValueError:
+        return " ".join(
+            TOKEN_STRS[int(t)] if 0 <= int(t) < len(TOKEN_STRS) else f"<tok:{int(t)}>"
+            for t in tokens
+        )
 
 
 @dataclass
@@ -312,12 +389,14 @@ class ModelManager:
         device: str = "cpu",
         temperature: float = 0.0,
         top_p: float = 0.95,
+        post_ban_temperature: float | None = None,
+        use_mask: bool = True,
         strip_wit: bool = False,
         flat_cot: bool = False,
         max_cmd_tokens: int = 140,
         seed: int | None = None,
     ) -> dict[str, Any]:
-        """Generate one logit-masked command from the active checkpoint without mutating `session`."""
+        """Generate one command from the active checkpoint without mutating `session`."""
         t0 = time.time()
         model = self.ensure_loaded(ckpt_name, device=device)
         dev_obj = torch.device(self.loaded_device)
@@ -332,6 +411,12 @@ class ModelManager:
         if len(prompt) > max_prompt_cap:
             prompt = [BOS_ID] + prompt[-(max_prompt_cap - 1) :]
 
+        base_t = float(temperature)
+        if post_ban_temperature is not None and (BAN_ID in prompt):
+            eff_t = max(base_t, float(post_ban_temperature)) if base_t > 0.0 else float(post_ban_temperature)
+        else:
+            eff_t = base_t
+
         gen = torch.Generator(device="cpu")
         gen.manual_seed(int(seed) if seed is not None else random.randint(1, 2**31 - 1))
 
@@ -339,26 +424,126 @@ class ModelManager:
             model,
             [session],
             [prompt],
-            [float(temperature)],
+            [eff_t],
             top_p=top_p,
             max_cmd_tokens=max_cmd_tokens,
             device_obj=dev_obj,
             cpu_gen=gen,
-            use_mask=True,
+            use_mask=use_mask,
             zone3_empties=[zone3_empty],
             already_trimmed=True,
         )
         cmd_tokens = cmds[0]
-        cmd_text = tracett_core.py_detokenize(cmd_tokens)
+        cmd_text = _safe_detokenize(cmd_tokens)
         return {
             "cmd": cmd_text,
-            "human": pretty_print_cmd(cmd_text),
+            "human": pretty_print_cmd(cmd_text) if cmd_text else "",
             "tokens": cmd_tokens,
             "prompt_tokens": len(prompt),
             "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
             "device": self.loaded_device,
+            "use_mask": use_mask,
+            "temperature": base_t,
+            "effective_temperature": eff_t,
+            "top_p": float(top_p),
             "strip_wit": strip_wit,
             "flat_cot": flat_cot,
+        }
+
+    @torch.inference_mode()
+    def predict_next_token_probs(
+        self,
+        session: Any,
+        *,
+        flat_history: list[int],
+        prefix_tokens: list[int],
+        ckpt_name: str | None = None,
+        device: str = "cpu",
+        temperature: float = 0.0,
+        use_mask: bool = True,
+        strip_wit: bool = False,
+        flat_cot: bool = False,
+        top_k: int = 12,
+    ) -> dict[str, Any]:
+        """Compute next-token probabilities & Shannon entropy at `prefix_tokens`."""
+        if self.model is None:
+            if not ckpt_name:
+                return {"loaded": False, "top_k": [], "probs": {}, "entropy_nats": None, "entropy_bits": None}
+            model = self.ensure_loaded(ckpt_name, device=device)
+        else:
+            if ckpt_name:
+                model = self.ensure_loaded(ckpt_name, device=device)
+            else:
+                model = self.model
+
+        dev_obj = torch.device(self.loaded_device)
+        max_seq_len = int(model.config.max_seq_len)
+
+        raw_snap = list(session.snapshot_tokens())
+        zone3_empty = bool(raw_snap and raw_snap[-1] == Z3_ID)
+        prompt = list(flat_history) if flat_cot else list(raw_snap)
+        if strip_wit:
+            prompt = strip_wit_from_tokens(prompt)
+        full_seq = prompt + [int(t) for t in prefix_tokens if 0 <= int(t) < tracett_core.USED_VOCAB_SIZE]
+        if len(full_seq) > max_seq_len:
+            full_seq = [BOS_ID] + full_seq[-(max_seq_len - 1) :]
+
+        inp = torch.tensor([full_seq], dtype=torch.long, device=dev_obj)
+        with amp_context(dev_obj):
+            logits = model(inp, use_cache=False)
+        next_logits = logits[0, -1, :].float().cpu()
+
+        if use_mask:
+            mask = list(session.logit_mask(prefix_tokens))
+            if not prefix_tokens:
+                apply_turn0_mask_guards(session, mask, zone3_empty=zone3_empty)
+            if any(mask):
+                mask_t = torch.tensor(mask, dtype=torch.bool)
+                next_logits = next_logits.masked_fill(~mask_t, float("-inf"))
+            else:
+                return {
+                    "loaded": True,
+                    "top_k": [],
+                    "probs": {},
+                    "entropy_nats": 0.0,
+                    "entropy_bits": 0.0,
+                    "use_mask": use_mask,
+                    "temperature": float(temperature),
+                }
+
+        temp_scale = float(temperature) if float(temperature) > 0.0 else 1.0
+        scaled = next_logits / temp_scale
+        log_probs = F.log_softmax(scaled, dim=-1)
+        probs_t = log_probs.exp()
+        # Clamp strictly to valid vocab 0..USED_VOCAB_SIZE-1 when presenting
+        used_n = int(tracett_core.USED_VOCAB_SIZE)
+        p_vals = probs_t[:used_n].tolist()
+        lp_vals = log_probs[:used_n].tolist()
+        entropy_nats = -sum(p * lp for p, lp in zip(p_vals, lp_vals) if p > 1e-12 and math.isfinite(lp))
+        entropy_bits = entropy_nats / math.log(2.0)
+
+        ranked = sorted(range(used_n), key=lambda i: p_vals[i], reverse=True)
+        k_lim = max(1, min(32, int(top_k)))
+        top_entries = [
+            {
+                "id": tid,
+                "text": TOKEN_STRS[tid],
+                "prob": round(float(p_vals[tid]), 5),
+            }
+            for tid in ranked[:k_lim]
+            if p_vals[tid] > 1e-6
+        ]
+        probs_map = {str(tid): round(float(p_vals[tid]), 4) for tid in range(used_n) if p_vals[tid] >= 0.005}
+        return {
+            "loaded": True,
+            "checkpoint": Path(self.loaded_path).name if self.loaded_path else None,
+            "device": self.loaded_device,
+            "use_mask": use_mask,
+            "temperature": float(temperature),
+            "entropy_nats": round(entropy_nats, 4),
+            "entropy_bits": round(entropy_bits, 4),
+            "top_k": top_entries,
+            "probs": probs_map,
         }
 
 
@@ -377,6 +562,11 @@ WORKBENCH_DATASET_SPECS: dict[str, dict[str, str | None]] = {
         "backend": "track_a",
         "rel_path": "data/sft_v2/ood_eval_problems.jsonl",
     },
+    "souper_52": {
+        "label": "Track A: LLVM / Souper BV Targets (52)",
+        "backend": "track_a",
+        "rel_path": None,
+    },
     "track_b_id": {
         "label": "Track B (Lean 4): Frozen ID Eval (500)",
         "backend": "lean",
@@ -392,6 +582,24 @@ WORKBENCH_DATASET_SPECS: dict[str, dict[str, str | None]] = {
         "backend": "lean",
         "rel_path": None,
     },
+    "lean_extended_105": {
+        "label": "Track B (Lean 4): Extended Transfer (105)",
+        "backend": "lean",
+        "rel_path": None,
+    },
+}
+
+WORKBENCH_PROCEDURAL_SOURCES: dict[str, dict[str, Any]] = {
+    "gen_track_a_r1": {
+        "label": "Generate: Track-A Rung-1 Compositional",
+        "backend": "track_a",
+        "families": list(RUNG1_TEMPLATES),
+    },
+    "gen_track_b_r12": {
+        "label": "Generate: Track-B Rung-1/2 Compositional",
+        "backend": "lean",
+        "families": list(TB_RUNG1_TEMPLATES) + list(TB_RUNG2_TEMPLATES),
+    },
 }
 
 
@@ -402,6 +610,10 @@ class WorkbenchState:
     root_dir: Path
     checkpoints_dir: Path | None = None
     backend: str = "track_a"
+    wit_policy: str = "latest_1"
+    max_turns: int = 128
+    smt_timeout_ms: int = 5000
+    non_mutating_cap: int = 8
     session: Any = None
     problem: dict[str, Any] = field(default_factory=dict)
     flat_history: list[int] = field(default_factory=list)
@@ -410,6 +622,7 @@ class WorkbenchState:
     known_holes: dict[str, dict[str, Any]] = field(default_factory=dict)
     model_manager: ModelManager | None = None
     _datasets_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    _gen_counter: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -422,9 +635,11 @@ class WorkbenchState:
             spec = WORKBENCH_DATASET_SPECS.get(key)
             rows: list[dict[str, Any]] = []
             if key == "lean_init_30":
-                from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
-
                 rows = [dict(r) for r in LEAN_INIT_TRANSFER_BENCHMARK]
+            elif key == "lean_extended_105":
+                rows = [dict(r) for r in LEAN_EXTENDED_TRANSFER_BENCHMARK]
+            elif key == "souper_52":
+                rows = [dict(r) for r in SOUPER_TRANSFER_BENCHMARK]
             elif spec is not None and spec["rel_path"]:
                 path = self.root_dir / spec["rel_path"]
                 if path.exists():
@@ -464,8 +679,11 @@ class WorkbenchState:
                 {"id": "lean", "label": "Track B (Lean 4 MetaM)"},
             ],
             "datasets": datasets_payload,
+            "procedural_sources": WORKBENCH_PROCEDURAL_SOURCES,
             "checkpoints": self.model_manager.list_checkpoints(),
             "search_strategies": SEARCH_STRATEGIES,
+            "default_search_strategy": "ban_escalation",
+            "default_max_cmd_tokens": 140,
             "cuda_available": bool(torch.cuda.is_available()),
             "cuda_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
             "vocab": [{"id": i, "text": s} for i, s in enumerate(TOKEN_STRS)],
@@ -512,10 +730,21 @@ class WorkbenchState:
         setup_cmds: list[str] | None = None,
         title: str | None = None,
         backend: str | None = None,
+        wit_policy: str | None = None,
+        max_turns: int | None = None,
+        smt_timeout_ms: int | None = None,
+        non_mutating_cap: int | None = None,
+        seed: int | None = None,
     ) -> dict[str, Any]:
+        sess_kwargs = {
+            "wit_policy": wit_policy,
+            "max_turns": max_turns,
+            "smt_timeout_ms": smt_timeout_ms,
+            "non_mutating_cap": non_mutating_cap,
+        }
         if source == "spec":
             match = next((ex for ex in SPEC_WORKED_EXAMPLES if ex["id"] == problem_id), SPEC_WORKED_EXAMPLES[0])
-            return self.load_problem(match, backend=backend)
+            return self.load_problem(match, backend=backend, **sess_kwargs)
 
         if source == "custom":
             cmds = [c.strip() for c in (setup_cmds or []) if c.strip()]
@@ -533,6 +762,39 @@ class WorkbenchState:
                     "walkthrough": [],
                 },
                 backend=eff_backend,
+                **sess_kwargs,
+            )
+
+        if source in WORKBENCH_PROCEDURAL_SOURCES:
+            self._gen_counter += 1
+            rng = random.Random(int(seed) if seed is not None else random.randint(1, 2**31 - 1))
+            if source == "gen_track_a_r1":
+                tmpl = family if family in RUNG1_TEMPLATES else rng.choice(RUNG1_TEMPLATES)
+                row = sample_rung1_problem(rng, self._gen_counter, tmpl)
+                default_backend = "track_a"
+                src_label = WORKBENCH_PROCEDURAL_SOURCES[source]["label"]
+            else:
+                all_tb = list(TB_RUNG1_TEMPLATES) + list(TB_RUNG2_TEMPLATES)
+                tmpl = family if family in all_tb else rng.choice(all_tb)
+                if tmpl in TB_RUNG1_TEMPLATES:
+                    row = sample_tb_rung1_problem(rng, self._gen_counter, tmpl)
+                else:
+                    row = sample_tb_rung2_problem(rng, self._gen_counter, tmpl)
+                default_backend = "lean"
+                src_label = WORKBENCH_PROCEDURAL_SOURCES[source]["label"]
+            walkthrough = [{"cmd": c, "hint": f"Gold step {i + 1}"} for i, c in enumerate(row.get("gold_cmds", []))]
+            return self.load_problem(
+                {
+                    "id": row["id"],
+                    "title": f"{row['id']} ({row['family']})",
+                    "family": row["family"],
+                    "backend": default_backend,
+                    "description": f"Procedurally generated problem ({src_label} / {row['family']}).",
+                    "setup_cmds": list(row["setup_cmds"]),
+                    "walkthrough": walkthrough,
+                },
+                backend=backend or default_backend,
+                **sess_kwargs,
             )
 
         spec = WORKBENCH_DATASET_SPECS.get(source)
@@ -559,14 +821,36 @@ class WorkbenchState:
                 "walkthrough": walkthrough,
             },
             backend=backend or default_backend,
+            **sess_kwargs,
         )
 
-    def load_problem(self, prob: dict[str, Any], *, backend: str | None = None) -> dict[str, Any]:
+    def load_problem(
+        self,
+        prob: dict[str, Any],
+        *,
+        backend: str | None = None,
+        wit_policy: str | None = None,
+        max_turns: int | None = None,
+        smt_timeout_ms: int | None = None,
+        non_mutating_cap: int | None = None,
+    ) -> dict[str, Any]:
         eff_backend = backend or prob.get("backend") or "track_a"
         if eff_backend not in ("track_a", "lean"):
             raise ValueError(f"Unsupported backend {eff_backend!r} (expected 'track_a' or 'lean').")
+        eff_wit = wit_policy if wit_policy is not None else self.wit_policy
+        if eff_wit not in ("all", "latest_1", "none") and not (eff_wit.startswith("latest_") and eff_wit[7:].isdigit()):
+            raise ValueError(f"Unsupported wit_policy {eff_wit!r} (expected 'latest_1', 'all', or 'none').")
+        eff_max_turns = max(8, min(1024, int(max_turns if max_turns is not None else self.max_turns)))
+        eff_smt_ms = max(250, min(60000, int(smt_timeout_ms if smt_timeout_ms is not None else self.smt_timeout_ms)))
+        eff_non_mut = max(1, min(64, int(non_mutating_cap if non_mutating_cap is not None else self.non_mutating_cap)))
         try:
-            sess = make_session(max_turns=128, smt_timeout_ms=5000, backend=eff_backend)
+            sess = make_session(
+                max_turns=eff_max_turns,
+                smt_timeout_ms=eff_smt_ms,
+                non_mutating_cap=eff_non_mut,
+                backend=eff_backend,
+                wit_policy=eff_wit,
+            )
         except Exception as exc:
             if eff_backend == "lean":
                 raise RuntimeError(
@@ -591,6 +875,10 @@ class WorkbenchState:
                         "status": "open",
                     }
         self.backend = eff_backend
+        self.wit_policy = eff_wit
+        self.max_turns = eff_max_turns
+        self.smt_timeout_ms = eff_smt_ms
+        self.non_mutating_cap = eff_non_mut
         self.session = sess
         self.problem = {**prob, "backend": eff_backend}
         self.flat_history = list(sess.snapshot_tokens())
@@ -599,7 +887,7 @@ class WorkbenchState:
         kernel_label = "Lean 4 MetaM" if eff_backend == "lean" else "Rust Track-A"
         self.last_event = {
             "kind": "init",
-            "title": f"Problem loaded into Zone 1 ({kernel_label})",
+            "title": f"Problem loaded into Zone 1 ({kernel_label}, wit={eff_wit})",
             "detail": prob.get("description", "Ready for your first command or a model suggestion."),
             "flash_z3": False,
             "pop_z2": False,
@@ -607,21 +895,198 @@ class WorkbenchState:
         }
         return self.get_state()
 
-    def reset(self) -> dict[str, Any]:
-        return self.load_problem(self.problem, backend=self.backend)
+    def reset(
+        self,
+        *,
+        wit_policy: str | None = None,
+        max_turns: int | None = None,
+        smt_timeout_ms: int | None = None,
+        non_mutating_cap: int | None = None,
+    ) -> dict[str, Any]:
+        return self.load_problem(
+            self.problem,
+            backend=self.backend,
+            wit_policy=wit_policy,
+            max_turns=max_turns,
+            smt_timeout_ms=smt_timeout_ms,
+            non_mutating_cap=non_mutating_cap,
+        )
+
+    def undo_turn(self) -> dict[str, Any]:
+        """UI Undo: replay `turn_log[:-1]` cleanly from setup without emitting a kernel `BACK`."""
+        if not self.turn_log:
+            return self.get_state()
+        prev_cmds = [t["cmd"] for t in self.turn_log[:-1]]
+        undone_cmd = self.turn_log[-1]["cmd"]
+        # Validate clean replay via `replay_session` and step through `execute_command` to rebuild UI metadata
+        _ = replay_session(
+            self.problem.get("setup_cmds", []),
+            prev_cmds,
+            backend=self.backend,
+            wit_policy=self.wit_policy,
+            max_turns=self.max_turns,
+            smt_timeout_ms=self.smt_timeout_ms,
+            non_mutating_cap=self.non_mutating_cap,
+        )
+        self.reset()
+        for cmd in prev_cmds:
+            self.execute_command(cmd_str=cmd)
+        self.last_event = {
+            "kind": "warn",
+            "title": f"Undid last turn (UI replay to turn {len(prev_cmds)})",
+            "cmd": undone_cmd,
+            "cmd_human": pretty_print_cmd(undone_cmd),
+            "reply": "",
+            "reply_human": "",
+            "detail": f"Removed `{undone_cmd}` from session history without emitting a kernel BACK.",
+            "elapsed_ms": 0.0,
+            "flash_z3": False,
+            "pop_z2": False,
+            "wit_eval": None,
+        }
+        return self.get_state()
+
+    def seed_failures(self, k_fail: int, *, seed: int = 42) -> dict[str, Any]:
+        """Inject `k_fail` kernel-verified `FAIL -> BACK -> BAN` rounds into the active problem."""
+        k_int = int(k_fail)
+        if k_int < 0 or k_int > 4:
+            raise ValueError("k_fail must be in {0, 1, 2, 3, 4}")
+        if k_int == 0:
+            return {"k_fail_requested": 0, "seeded_cmds": [], "state": self.reset()}
+
+        gold_cmds = [w["cmd"] for w in self.problem.get("walkthrough", []) if w.get("cmd")]
+        prob_row = {
+            "id": str(self.problem.get("id") or "workbench"),
+            "family": str(self.problem.get("family") or "custom"),
+            "setup_cmds": list(self.problem.get("setup_cmds") or []),
+            "gold_cmds": gold_cmds,
+        }
+        seeded_cmds: list[str] = []
+        if self.backend == "track_a":
+            if gold_cmds:
+                built = build_forced_recovery_problems(
+                    problems_override=[prob_row],
+                    n_problems=1,
+                    n_failures=k_int,
+                    seed=seed,
+                )
+                if built:
+                    seeded_cmds = list(built[0]["post_back_cmds"])
+            if not seeded_cmds:
+                seeded_cmds = _build_forced_failure_prefix(
+                    prob_row,
+                    backend="track_a",
+                    rng=random.Random(seed),
+                    wit_policy=self.wit_policy,
+                    max_bans=k_int,
+                )
+        else:
+            if gold_cmds:
+                built_tb = build_track_b_forced_recovery_problems(
+                    [prob_row], n_failures=k_int, max_per_family=1
+                )
+                if built_tb:
+                    seeded_cmds = list(built_tb[0]["forced_prefix_cmds"])
+            if not seeded_cmds:
+                seeded_cmds = _build_forced_failure_prefix(
+                    prob_row,
+                    backend="lean",
+                    rng=random.Random(seed),
+                    wit_policy=self.wit_policy,
+                    max_bans=k_int,
+                )
+
+        if not seeded_cmds:
+            raise ValueError(
+                f"Could not synthesize {k_int} kernel-verified forced failure(s) for {prob_row['id']}."
+            )
+
+        self.reset()
+        for cmd in seeded_cmds:
+            self.execute_command(cmd_str=cmd)
+        self.last_event["title"] = f"Seeded {k_int} Forced Failure(s) ({len(seeded_cmds)} turns)"
+        self.last_event["detail"] = (
+            f"Injected {len(seeded_cmds)} kernel-verified failure/rollback turns (wit_policy={self.wit_policy})."
+        )
+        return {"k_fail_requested": k_int, "seeded_cmds": seeded_cmds, "state": self.get_state()}
+
+    def export_trace(self) -> dict[str, Any]:
+        """Return canonical v11 command list, plain-text transcript, and JSON summary."""
+        setup_cmds = list(self.problem.get("setup_cmds") or [])
+        solver_cmds = [t["cmd"] for t in self.turn_log]
+        all_cmds = setup_cmds + solver_cmds
+        return {
+            "problem_id": self.problem.get("id", ""),
+            "title": self.problem.get("title", ""),
+            "family": self.problem.get("family", ""),
+            "backend": self.backend,
+            "wit_policy": self.wit_policy,
+            "succeeded": bool(self.session.succeeded),
+            "terminated": bool(self.session.terminated),
+            "tracked_axiom_count": int(self.session.tracked_axiom_count),
+            "setup_cmds": setup_cmds,
+            "solver_cmds": solver_cmds,
+            "all_cmds": all_cmds,
+            "canonical_text": "\n".join(all_cmds) + ("\n" if all_cmds else ""),
+            "snapshot_text": self.session.snapshot_text(),
+            "turn_log": list(self.turn_log),
+        }
+
+    def get_sft_segments(self) -> dict[str, Any]:
+        """Extract Stage-1 SFT segments & per-token loss weights once the session reaches QED."""
+        if not self.session.succeeded:
+            raise ValueError("Reach QED (succeeded=True) before inspecting SFT segments and loss weights.")
+        all_cmds = list(self.problem.get("setup_cmds") or []) + [t["cmd"] for t in self.turn_log]
+        segs = extract_sft_segments(
+            all_cmds,
+            rolled_back_weight=0.0,
+            trace_format="three_zone",
+            backend=self.backend,
+            wit_policy=self.wit_policy,
+        )
+        formatted_segs: list[dict[str, Any]] = []
+        total_toks = 0
+        sup_toks = 0
+        for idx, (toks, wts) in enumerate(segs):
+            seg_sup = sum(1 for w in wts if w > 0.0)
+            total_toks += len(toks)
+            sup_toks += seg_sup
+            formatted_segs.append(
+                {
+                    "index": idx,
+                    "num_tokens": len(toks),
+                    "supervised_tokens": seg_sup,
+                    "tokens": [
+                        {
+                            "id": int(t),
+                            "text": TOKEN_STRS[int(t)] if 0 <= int(t) < len(TOKEN_STRS) else f"<{t}>",
+                            "weight": round(float(w), 3),
+                        }
+                        for t, w in zip(toks, wts)
+                    ],
+                }
+            )
+        return {
+            "backend": self.backend,
+            "wit_policy": self.wit_policy,
+            "num_segments": len(formatted_segs),
+            "total_tokens": total_toks,
+            "supervised_tokens": sup_toks,
+            "segments": formatted_segs,
+        }
 
     def run_model_search(
         self,
         *,
         ckpt_name: str,
-        strategy: str = "bfs_tree",
+        strategy: str = "ban_escalation",
         budget: int = 64,
         device: str = "cpu",
         wit_policy: str | None = None,
         strip_wit: bool = False,
         branch_factor: int = 4,
         max_turns: int = 16,
-        max_cmd_tokens: int = 120,
+        max_cmd_tokens: int = 140,
         seed: int | None = None,
     ) -> dict[str, Any]:
         """Run one of the Phase 6.2 test-time search arms on the loaded problem and replay if solved."""
@@ -634,7 +1099,7 @@ class WorkbenchState:
         eff_branch = max(2, min(8, int(branch_factor)))
         eff_max_turns = max(4, min(32, int(max_turns)))
         eff_max_cmd_toks = max(16, min(160, int(max_cmd_tokens)))
-        eff_wit = wit_policy if wit_policy in ("all", "latest_1", "none") else ("none" if strip_wit else "latest_1")
+        eff_wit = wit_policy if wit_policy in ("all", "latest_1", "none") else ("none" if strip_wit else self.wit_policy)
         eff_seed = int(seed) if seed is not None else random.randint(1, 2**31 - 1)
 
         model = self.model_manager.ensure_loaded(ckpt_name, device=device)
@@ -705,7 +1170,7 @@ class WorkbenchState:
         replayed_turns = 0
 
         if passed and win_toks:
-            self.reset()
+            self.reset(wit_policy=eff_wit)
             for cmd_toks in win_toks:
                 self.execute_command(cmd_tokens=cmd_toks)
                 replayed_turns += 1
@@ -715,6 +1180,12 @@ class WorkbenchState:
                     f"(Found via {strategy} in {outcome.get('steps_to_solve')} kernel steps, {elapsed_s}s; "
                     f"replayed {replayed_turns} turns.)"
                 ).strip()
+
+        win_snap = outcome.get("winning_snapshot")
+        if win_snap is not None:
+            solved_used_learn = has_surviving_zone2_learn(win_snap)
+        else:
+            solved_used_learn = bool(outcome.get("solved_used_learn", False))
 
         search_summary = {
             "strategy": strategy,
@@ -731,6 +1202,12 @@ class WorkbenchState:
             "nodes_expanded": outcome.get("nodes_expanded"),
             "pruned_fails": outcome.get("pruned_fails"),
             "pure_tracked_axioms": int(outcome.get("pure_tracked_axioms", 0)),
+            "solved_used_learn": bool(solved_used_learn),
+            "solved_used_eval": bool(outcome.get("solved_used_eval", False)),
+            "solved_used_wit_probe": bool(outcome.get("solved_used_wit_probe", False)),
+            "dup_ban_count": int(outcome.get("dup_ban_count", 0)),
+            "eval_calls": int(outcome.get("eval_calls", 0)),
+            "learn_calls": int(outcome.get("learn_calls", 0)),
             "winning_cmds": outcome.get("winning_cmds"),
             "replayed_turns": replayed_turns,
         }
@@ -741,7 +1218,7 @@ class WorkbenchState:
         focus_before = self.session.focus
         if cmd_tokens is not None:
             toks = [int(t) for t in cmd_tokens if int(t) != NEWLINE_ID]
-            cmd_text = tracett_core.py_detokenize(toks)
+            cmd_text = _safe_detokenize(toks)
             rep_raw, rep_text = self.session.step_tokens(toks)
             rep_toks = list(rep_raw)
         else:
@@ -984,8 +1461,30 @@ class WorkbenchState:
             next_hint = {"index": idx, "total": len(wt), **wt[idx]}
 
         assert self.model_manager is not None
+        pure_lean = is_pure_lean_problem(self.problem, self.backend)
+        ax_cnt = int(self.session.tracked_axiom_count)
+        if self.backend == "lean":
+            if pure_lean:
+                if ax_cnt > 0:
+                    axiom_audit = "pure_violated"
+                elif self.session.succeeded:
+                    axiom_audit = "pure_0ax"
+                else:
+                    axiom_audit = "pure_pending"
+            else:
+                axiom_audit = "hybrid_allowed"
+        else:
+            axiom_audit = "track_a"
+
         return {
             "backend": self.backend,
+            "wit_policy": self.wit_policy,
+            "session_config": {
+                "wit_policy": self.wit_policy,
+                "max_turns": self.max_turns,
+                "smt_timeout_ms": self.smt_timeout_ms,
+                "non_mutating_cap": self.non_mutating_cap,
+            },
             "problem": {
                 "id": self.problem.get("id", ""),
                 "title": self.problem.get("title", ""),
@@ -997,11 +1496,14 @@ class WorkbenchState:
             },
             "next_hint": next_hint,
             "turn": len(self.turn_log),
+            "turn_log": list(self.turn_log),
             "total_kernel_turns": int(self.session.total_turns),
             "focus": focus_id,
             "succeeded": bool(self.session.succeeded),
             "terminated": bool(self.session.terminated),
-            "tracked_axiom_count": int(self.session.tracked_axiom_count),
+            "tracked_axiom_count": ax_cnt,
+            "pure_lean_problem": pure_lean,
+            "axiom_audit": axiom_audit,
             "snapshot": snap_parsed,
             "snapshot_text": self.session.snapshot_text(),
             "holes": holes_list,
@@ -1101,6 +1603,16 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                     self._send_json({"source": source, "items": items})
                     return
 
+                if path == "/api/session/export":
+                    with state._lock:
+                        self._send_json(state.export_trace())
+                    return
+
+                if path == "/api/session/sft_segments":
+                    with state._lock:
+                        self._send_json(state.get_sft_segments())
+                    return
+
                 self._send_json({"error": f"Not found: {path}"}, status=HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -1121,12 +1633,36 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             setup_cmds=body.get("setup_cmds"),
                             title=body.get("title"),
                             backend=body.get("backend") or None,
+                            wit_policy=body.get("wit_policy") or None,
+                            max_turns=body.get("max_turns"),
+                            smt_timeout_ms=body.get("smt_timeout_ms"),
+                            non_mutating_cap=body.get("non_mutating_cap"),
+                            seed=body.get("seed"),
+                        )
+                        self._send_json(res)
+                        return
+
+                    if path == "/api/problem/seed_failures":
+                        res = state.seed_failures(
+                            k_fail=int(body.get("k_fail", 1)),
+                            seed=int(body.get("seed", 42)),
                         )
                         self._send_json(res)
                         return
 
                     if path == "/api/session/reset":
-                        self._send_json(state.reset())
+                        self._send_json(
+                            state.reset(
+                                wit_policy=body.get("wit_policy") or None,
+                                max_turns=body.get("max_turns"),
+                                smt_timeout_ms=body.get("smt_timeout_ms"),
+                                non_mutating_cap=body.get("non_mutating_cap"),
+                            )
+                        )
+                        return
+
+                    if path == "/api/session/undo":
+                        self._send_json(state.undo_turn())
                         return
 
                     if path == "/api/session/step":
@@ -1151,19 +1687,45 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         self._send_json(state.get_state())
                         return
 
+                    if path == "/api/model/next_probs":
+                        assert state.model_manager is not None
+                        pref = body.get("tokens")
+                        if pref is None:
+                            txt = str(body.get("text") or "")
+                            pref = list(tracett_core.py_tokenize(txt)) if txt.strip() else []
+                        res = state.model_manager.predict_next_token_probs(
+                            state.session,
+                            flat_history=state.flat_history,
+                            prefix_tokens=[int(t) for t in pref],
+                            ckpt_name=body.get("checkpoint") or None,
+                            device=str(body.get("device", "cpu")),
+                            temperature=float(body.get("temperature", 0.0)),
+                            use_mask=bool(body.get("use_mask", True)),
+                            strip_wit=bool(body.get("strip_wit", False)),
+                            flat_cot=bool(body.get("flat_cot", False)),
+                            top_k=int(body.get("top_k", 12)),
+                        )
+                        self._send_json(res)
+                        return
+
                     if path == "/api/model/suggest":
                         assert state.model_manager is not None
                         ckpt = body.get("checkpoint")
                         if not ckpt:
                             raise ValueError("Select a checkpoint first")
+                        pbt = body.get("post_ban_temperature")
                         pred = state.model_manager.predict_next_command(
                             state.session,
                             flat_history=state.flat_history,
                             ckpt_name=ckpt,
                             device=body.get("device", "cpu"),
                             temperature=float(body.get("temperature", 0.0)),
+                            top_p=float(body.get("top_p", 0.95)),
+                            post_ban_temperature=float(pbt) if pbt not in (None, "") else None,
+                            use_mask=bool(body.get("use_mask", True)),
                             strip_wit=bool(body.get("strip_wit", False)),
                             flat_cot=bool(body.get("flat_cot", False)),
+                            max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
                         )
                         self._send_json({"suggestion": pred, "state": state.get_state()})
@@ -1177,14 +1739,19 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         if state.session.terminated:
                             self._send_json({"suggestion": None, "state": state.get_state()})
                             return
+                        pbt = body.get("post_ban_temperature")
                         pred = state.model_manager.predict_next_command(
                             state.session,
                             flat_history=state.flat_history,
                             ckpt_name=ckpt,
                             device=body.get("device", "cpu"),
                             temperature=float(body.get("temperature", 0.0)),
+                            top_p=float(body.get("top_p", 0.95)),
+                            post_ban_temperature=float(pbt) if pbt not in (None, "") else None,
+                            use_mask=bool(body.get("use_mask", True)),
                             strip_wit=bool(body.get("strip_wit", False)),
                             flat_cot=bool(body.get("flat_cot", False)),
+                            max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
                         )
                         new_state = state.execute_command(cmd_tokens=pred["tokens"])
@@ -1197,14 +1764,14 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             raise ValueError("Select a checkpoint first")
                         res = state.run_model_search(
                             ckpt_name=ckpt,
-                            strategy=str(body.get("strategy", "bfs_tree")),
+                            strategy=str(body.get("strategy", "ban_escalation")),
                             budget=int(body.get("budget", 64)),
                             device=str(body.get("device", "cpu")),
                             wit_policy=body.get("wit_policy") or None,
                             strip_wit=bool(body.get("strip_wit", False)),
                             branch_factor=int(body.get("branch_factor", 4)),
                             max_turns=int(body.get("max_turns", 16)),
-                            max_cmd_tokens=int(body.get("max_cmd_tokens", 120)),
+                            max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
                         )
                         self._send_json(res)

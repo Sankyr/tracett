@@ -98,6 +98,7 @@ code, pre, .mono {
 .badge-rust { background: var(--accent-soft); border: 1px solid var(--primary); color: var(--primary); }
 .badge-sec { background: var(--secondary); color: var(--secondary-foreground); }
 .badge-ok { border: 1px solid var(--success); color: var(--success); background: rgba(52, 211, 153, 0.14); }
+.badge-warn { border: 1px solid var(--warning); color: var(--warning); background: rgba(251, 191, 36, 0.12); }
 .badge-err { border: 1px solid var(--error); color: var(--error); background: transparent; }
 .badge-pri-out { border: 1px solid var(--primary); color: var(--primary); background: transparent; }
 .warn-banner {
@@ -119,7 +120,7 @@ code, pre, .mono {
   font-weight: 600;
 }
 
-button, select, input[type="text"], textarea {
+button, select, input[type="text"], input[type="number"], textarea {
   font: inherit;
   color: var(--foreground);
   background: var(--content);
@@ -129,7 +130,13 @@ button, select, input[type="text"], textarea {
   outline: none;
   transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
 }
-select:focus, input[type="text"]:focus, textarea:focus { border-color: var(--primary); }
+.mini-num {
+  width: 64px;
+  padding: 3px 6px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+select:focus, input[type="text"]:focus, input[type="number"]:focus, textarea:focus { border-color: var(--primary); }
 button { cursor: pointer; font-weight: 500; font-size: 12px; }
 button:hover:not(:disabled) { border-color: var(--primary); }
 button:disabled { opacity: 0.42; cursor: not-allowed; }
@@ -143,6 +150,13 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .btn-danger { border-color: var(--error); color: var(--error); }
 .btn-success { border-color: var(--success); color: var(--success); }
 .btn-sm { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
+
+.sub-panel {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--content);
+  border: 1px dashed var(--border);
+}
 
 .seg-group {
   display: inline-flex;
@@ -236,6 +250,29 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   border: 1px solid var(--card-border);
 }
 
+.prob-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--content);
+  border: 1px solid var(--card-border);
+  color: var(--muted-foreground);
+}
+.prob-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+}
+.prob-pill strong { color: var(--success); }
+
 .palette-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
@@ -252,6 +289,9 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 }
 .pal-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .tok-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 2px 7px;
   border-radius: 5px;
   font-size: 11px;
@@ -271,7 +311,52 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   font-weight: 600;
   box-shadow: 0 0 0 1px var(--accent-soft);
 }
+.tok-chip.legal.high-prob {
+  border-color: var(--success);
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.25);
+}
 .tok-chip.legal:hover { transform: translateY(-1px); background: var(--accent-soft); }
+.tok-prob {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--success);
+  font-weight: 700;
+}
+
+.sft-seg-box {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--content);
+  border: 1px solid var(--card-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sft-tok-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.sft-tok {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  border: 1px solid transparent;
+}
+.sft-tok-sup {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.sft-tok-mask {
+  background: var(--card);
+  border-color: var(--card-border);
+  color: var(--muted-foreground);
+  opacity: 0.72;
+}
 
 .divider { border-top: 1px solid var(--card-border); margin: 10px 0; }
 .banner {

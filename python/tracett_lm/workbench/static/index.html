@@ -36,30 +36,86 @@
         <div class="row between" style="padding-top:9px; border-top:1px solid var(--card-border);">
           <div class="row">
             <label class="text-xs muted fw-600">Problem:</label>
-            <select id="sel-source" style="min-width:165px;">
+            <select id="sel-source" style="min-width:175px;">
               <option value="spec">Spec Worked Examples (9)</option>
               <option value="sft_v1">Track A: Frozen ID Eval (sft_v1)</option>
               <option value="sft_v2_ood">Track A: Frozen OOD Eval (sft_v2)</option>
+              <option value="souper_52">Track A: LLVM / Souper BV Targets (52)</option>
               <option value="track_b_id">Track B (Lean 4): Frozen ID Eval (500)</option>
               <option value="track_b_ood">Track B (Lean 4): Frozen OOD Eval (180)</option>
               <option value="lean_init_30">Track B (Lean 4): Init.Core / Init.Data (30)</option>
+              <option value="lean_extended_105">Track B (Lean 4): Extended Transfer (105)</option>
+              <option value="gen_track_a_r1">Generate: Track-A Rung-1 Compositional</option>
+              <option value="gen_track_b_r12">Generate: Track-B Rung-1/2 Compositional</option>
             </select>
-            <select id="sel-family" style="display:none; min-width:160px;"></select>
-            <select id="sel-problem" style="min-width:250px; max-width:360px;"></select>
+            <select id="sel-family" style="display:none; min-width:155px;"></select>
+            <select id="sel-problem" style="min-width:230px; max-width:340px;"></select>
             <select id="sel-backend" title="Active kernel backend (auto-selected by preset; overrideable)">
               <option value="track_a">Track A (Rust)</option>
               <option value="lean">Track B (Lean 4)</option>
             </select>
-            <button id="btn-random" title="Pick a random problem matching active source/family">🎲 Random</button>
-            <button id="btn-custom">✎ Custom Setup</button>
-            <button id="btn-reset">↺ Reset</button>
+            <button id="btn-random" title="Pick or generate a random problem matching active source/family">🎲 Random</button>
+            <button id="btn-custom">✎ Custom</button>
           </div>
 
           <div class="row mono text-xs muted">
             <span>Turns: <strong id="turn-num" style="color:var(--foreground);">0</strong></span>
             <span>Snapshot: <strong id="snap-toks" style="color:var(--foreground);">0</strong> tok</span>
-            <span>Axioms: <strong id="axiom-cnt" style="color:var(--foreground);">0</strong></span>
+            <span id="axiom-pill" class="row" style="gap:4px;">
+              <span>Axioms: <strong id="axiom-cnt" style="color:var(--foreground);">0</strong></span>
+              <span id="axiom-audit-tag" class="badge mono" style="display:none;"></span>
+            </span>
             <span id="status-badge" class="pill">OPEN</span>
+          </div>
+        </div>
+
+        <!-- Session Controls Row: Live WitPolicy, Multi-BAN Seeder, Undo/Reset/Export/SFT Mask -->
+        <div class="row between" style="padding-top:8px; border-top:1px solid var(--card-border);">
+          <div class="row">
+            <label class="text-xs muted fw-600">Session:</label>
+            <select id="sel-wit-policy" title="Live kernel Zone-2 WIT witness retention policy">
+              <option value="latest_1" selected>WIT Policy: latest_1</option>
+              <option value="all">WIT Policy: all</option>
+              <option value="none">WIT Policy: none</option>
+            </select>
+            <button id="btn-kernel-cfg" class="btn-sm" title="Configure max_turns, smt_timeout_ms, and non_mutating_cap">⚙ Kernel</button>
+            <span class="muted text-2xs">|</span>
+            <select id="sel-seed-kfail" title="Inject k_fail kernel-verified FAIL -> BACK -> BAN rounds">
+              <option value="1" selected>k_fail = 1</option>
+              <option value="2">k_fail = 2</option>
+              <option value="3">k_fail = 3</option>
+              <option value="4">k_fail = 4</option>
+              <option value="0">k_fail = 0 (clean)</option>
+            </select>
+            <button id="btn-seed-fail" class="btn-sm" title="Inject forced-failure BAN tombstones into the active problem">⚡ Seed BANs</button>
+          </div>
+
+          <div class="row">
+            <button id="btn-undo-turn" class="btn-sm" title="Undo last turn via clean replay (without emitting kernel BACK)" disabled>↶ Undo</button>
+            <button id="btn-reset" class="btn-sm">↺ Reset</button>
+            <button id="btn-export-trace" class="btn-sm" title="Export canonical v11 commands and JSON summary">⬇ Export</button>
+            <button id="btn-sft-modal" class="btn-sm" title="Inspect Stage-1 SFT segments and loss weights (available after QED)" disabled>🔬 SFT Mask</button>
+          </div>
+        </div>
+
+        <!-- Collapsible Kernel Session Knobs -->
+        <div id="kernel-cfg-panel" class="sub-panel" style="display:none;">
+          <div class="row between">
+            <div class="row text-xs muted">
+              <label class="row" style="gap:4px;">
+                <span>max_turns</span>
+                <input id="inp-max-turns" type="number" min="8" max="1024" value="128" class="mono mini-num" />
+              </label>
+              <label class="row" style="gap:4px;">
+                <span>smt_timeout_ms</span>
+                <input id="inp-smt-ms" type="number" min="250" max="60000" step="250" value="5000" class="mono mini-num" style="width:82px;" />
+              </label>
+              <label class="row" style="gap:4px;">
+                <span>non_mutating_cap</span>
+                <input id="inp-nonmut-cap" type="number" min="1" max="64" value="8" class="mono mini-num" />
+              </label>
+            </div>
+            <button id="btn-apply-kernel-cfg" class="btn-sm btn-primary">Apply &amp; Reset Session</button>
           </div>
         </div>
 
@@ -86,20 +142,19 @@
       <div class="card-body">
         <div class="row between">
           <div class="row">
-            <select id="sel-ckpt" style="min-width:265px;"></select>
+            <select id="sel-ckpt" style="min-width:260px; max-width:390px;"></select>
             <select id="sel-device" title="Inference device">
               <option value="cpu" selected>CPU</option>
               <option value="cuda" id="opt-cuda">GPU (CUDA)</option>
             </select>
-            <label class="check-lbl" title="Strip WIT [...] clauses from prompt">
+            <label class="check-lbl" title="Enforce LL(2) + scope logit mask during decoding (uncheck for unmasked Experiment 13b comparison)">
+              <input type="checkbox" id="chk-use-mask" checked /> use_mask
+            </label>
+            <label class="check-lbl" title="Strip WIT [...] clauses from model prompt">
               <input type="checkbox" id="chk-strip-wit" /> strip_wit
             </label>
             <label class="check-lbl" title="Use flat chronological CoT prompt">
               <input type="checkbox" id="chk-flat-cot" /> flat_cot
-            </label>
-            <label class="row text-xs muted" style="gap:5px;">
-              <span>T=<strong id="temp-val" class="mono" style="color:var(--foreground);">0.00</strong></span>
-              <input type="range" id="rng-temp" min="0" max="1.4" step="0.05" value="0" style="width:92px;" />
             </label>
           </div>
 
@@ -111,13 +166,38 @@
             <button id="btn-unload" class="btn-sm muted" title="Unload checkpoint and free VRAM">Unload</button>
           </div>
         </div>
+
+        <!-- Decoding Knobs Row -->
+        <div class="row between" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--card-border);">
+          <div class="row text-xs muted">
+            <label class="row" style="gap:5px;">
+              <span>T=<strong id="temp-val" class="mono" style="color:var(--foreground);">0.00</strong></span>
+              <input type="range" id="rng-temp" min="0" max="1.4" step="0.05" value="0" style="width:88px;" />
+            </label>
+            <label class="row" style="gap:4px;" title="Nucleus sampling top_p">
+              <span>top_p</span>
+              <input id="inp-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.95" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;" title="Optional temperature boost when Zone-2 contains a BAN tombstone">
+              <span>post_ban_T</span>
+              <input id="inp-post-ban-temp" type="number" min="0" max="2.0" step="0.05" placeholder="off" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;" title="Optional RNG seed for reproducible sampling">
+              <span>seed</span>
+              <input id="inp-model-seed" type="number" min="0" step="1" placeholder="auto" class="mono mini-num" style="width:74px;" />
+            </label>
+          </div>
+          <span class="text-2xs muted">Model prompt flags override session snapshot view only; session kernel retains its active WIT policy.</span>
+        </div>
+
+        <!-- Test-Time Search Bar -->
         <div class="row between" style="margin-top:9px; padding-top:9px; border-top:1px solid var(--card-border);">
           <div class="row">
             <span class="text-xs muted fw-600">Search:</span>
-            <select id="sel-search-strategy" style="min-width:230px;" title="Test-time compute search strategy (Phase 6.2)">
-              <option value="bfs_tree" selected>Arm C: BFS-Tree (Verifier-Pruned)</option>
+            <select id="sel-search-strategy" style="min-width:225px;" title="Test-time compute search strategy (Phase 6.2)">
+              <option value="ban_escalation" selected>Arm B: BAN Escalation</option>
+              <option value="bfs_tree">Arm C: BFS-Tree (Verifier-Pruned)</option>
               <option value="best_of_n">Arm A: Best-of-N (Parallel)</option>
-              <option value="ban_escalation">Arm B: BAN Escalation</option>
             </select>
             <select id="sel-search-budget" title="Maximum verifier kernel steps">
               <option value="16">Budget: 16 steps</option>
@@ -129,10 +209,34 @@
               <option value="all">WIT: all</option>
               <option value="none">WIT: none</option>
             </select>
+            <button id="btn-search-cfg" class="btn-sm" title="Configure branch_factor, max_turns, max_cmd_tokens, and seed">⚙ Tuning</button>
             <button id="btn-run-search" class="btn-primary" title="Run multi-step search and replay winning proof into the live session">🔍 Run Search</button>
           </div>
           <div id="search-result-bar" class="row mono text-2xs muted" style="display:none;"></div>
         </div>
+
+        <!-- Collapsible Search Tuning Panel -->
+        <div id="search-cfg-panel" class="sub-panel" style="display:none; margin-top:8px;">
+          <div class="row text-xs muted">
+            <label class="row" style="gap:4px;">
+              <span>branch_factor</span>
+              <input id="inp-search-bf" type="number" min="2" max="8" value="4" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;">
+              <span>max_turns</span>
+              <input id="inp-search-max-turns" type="number" min="4" max="32" value="16" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;">
+              <span>max_cmd_tokens</span>
+              <input id="inp-search-max-cmd" type="number" min="16" max="160" value="140" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;">
+              <span>seed</span>
+              <input id="inp-search-seed" type="number" min="0" step="1" placeholder="auto" class="mono mini-num" style="width:78px;" />
+            </label>
+          </div>
+        </div>
+
         <div id="model-backend-warn" class="warn-banner">
           ⚠ Active session uses <strong>Track B (Lean 4 MetaM)</strong>, but the selected checkpoint was trained on <strong>Track A (Rust BV synthesis)</strong>. Logit masking still enforces Track-B grammar, though predictions will reflect Track-A priors.
         </div>
@@ -220,6 +324,9 @@
           <span class="muted text-2xs">Type TraceTT v11 directly or click glowing legal tokens driven live by <code class="mono">session.logit_mask()</code></span>
         </div>
         <div class="row">
+          <label class="check-lbl text-xs muted" title="Overlay next-token probabilities & entropy when a checkpoint is loaded">
+            <input type="checkbox" id="chk-prob-overlay" checked /> Prob overlay
+          </label>
           <label class="check-lbl text-xs muted">
             <input type="checkbox" id="chk-legal-only" /> Legal tokens only
           </label>
@@ -234,6 +341,7 @@
                  placeholder="Type a TraceTT command (e.g. STEP @0 : ... , TRY ?0 := ... , CALL ?1 := O_SMT, BACK @0, QED) or click tokens below…" />
           <span id="comp-mask-count" class="pill mono" style="display:inline-flex; align-items:center;">0 legal / 252</span>
         </div>
+        <div id="comp-prob-strip" class="prob-strip mono text-2xs" style="display:none;"></div>
         <div id="comp-preview" class="human-line" style="display:none; margin-top:0;"></div>
         <div id="comp-palette" class="palette-grid"></div>
       </div>
@@ -271,6 +379,47 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
             <button id="btn-custom-load" class="btn-primary">Load into Kernel</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export Trace Modal -->
+  <div id="export-modal" class="modal-backdrop">
+    <div class="modal" style="max-width:740px;">
+      <div class="card-hdr">
+        <span class="fw-600 text-xs">Export Canonical TraceTT v11 Transcript</span>
+        <button id="btn-export-close" class="btn-sm">✕</button>
+      </div>
+      <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div id="export-meta" class="row text-2xs muted mono"></div>
+        <textarea id="export-textarea" rows="10" class="mono" style="width:100%; resize:vertical;" readonly></textarea>
+        <div class="row between">
+          <span id="export-copy-status" class="text-2xs ok-txt"></span>
+          <div class="row">
+            <button id="btn-export-copy">📋 Copy v11 Commands</button>
+            <button id="btn-export-download" class="btn-primary">⬇ Download JSON</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SFT Segments / Loss-Mask Inspector Modal -->
+  <div id="sft-modal" class="modal-backdrop">
+    <div class="modal" style="max-width:860px; max-height:85vh; display:flex; flex-direction:column;">
+      <div class="card-hdr">
+        <div class="row">
+          <span class="fw-600 text-xs">Stage-1 SFT Segments &amp; Loss-Mask Inspector</span>
+          <span id="sft-summary-badge" class="badge badge-sec mono"></span>
+        </div>
+        <button id="btn-sft-close" class="btn-sm">✕</button>
+      </div>
+      <div class="card-body" style="overflow-y:auto; display:flex; flex-direction:column; gap:10px;">
+        <div class="row text-2xs muted">
+          <span class="sft-tok sft-tok-sup mono">weight = 1.0 (supervised)</span>
+          <span class="sft-tok sft-tok-mask mono">weight = 0.0 (masked: framing / Zone-1 / kernel replies / rolled-back attempts)</span>
+        </div>
+        <div id="sft-segments-body" style="display:flex; flex-direction:column; gap:10px;"></div>
       </div>
     </div>
   </div>

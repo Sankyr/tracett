@@ -3,6 +3,8 @@ let STATE = null;
 let VIEW_MODE = "both"; // "both" | "raw" | "bytes"
 let COMP_TOKENS = [];
 let LEGAL_SET = new Set();
+let NEXT_PROBS = {}; // { "<token_id>": prob }
+let LAST_EXPORT = null;
 let AUTO_STOP = false;
 let BUSY = false;
 
@@ -57,12 +59,63 @@ function renderCodeBlock(item) {
   `;
 }
 
+function getSessionConfigParams() {
+  const maxTurns = parseInt($("inp-max-turns").value, 10);
+  const smtMs = parseInt($("inp-smt-ms").value, 10);
+  const nonMut = parseInt($("inp-nonmut-cap").value, 10);
+  return {
+    wit_policy: $("sel-wit-policy").value || "latest_1",
+    max_turns: Number.isFinite(maxTurns) ? maxTurns : 128,
+    smt_timeout_ms: Number.isFinite(smtMs) ? smtMs : 5000,
+    non_mutating_cap: Number.isFinite(nonMut) ? nonMut : 8,
+  };
+}
+
 function setBusy(flag) {
   BUSY = flag;
-  ["btn-suggest", "btn-model-step", "btn-autosolve", "btn-run-search", "comp-exec", "btn-run-hint", "btn-reset", "btn-random"].forEach(id => {
+  [
+    "btn-suggest", "btn-model-step", "btn-autosolve", "btn-run-search",
+    "comp-exec", "btn-run-hint", "btn-reset", "btn-random",
+    "btn-seed-fail", "btn-apply-kernel-cfg",
+  ].forEach(id => {
     const el = $(id);
     if (el) el.disabled = flag;
   });
+  if (!flag && STATE) {
+    $("btn-undo-turn").disabled = STATE.turn <= 0;
+    $("btn-sft-modal").disabled = !STATE.succeeded;
+  } else if (flag) {
+    $("btn-undo-turn").disabled = true;
+    $("btn-sft-modal").disabled = true;
+  }
+}
+
+function renderAxiomAudit(s) {
+  const tag = $("axiom-audit-tag");
+  if (!tag) return;
+  const audit = s.axiom_audit || "track_a";
+  if (s.backend !== "lean") {
+    tag.style.display = "none";
+    return;
+  }
+  tag.style.display = "inline-flex";
+  if (audit === "pure_0ax") {
+    tag.textContent = "pure 0-ax ✓";
+    tag.className = "badge badge-ok mono";
+    tag.title = "Strict zero-axiom pure Lean theorem verified with 0 tracked oracle axioms.";
+  } else if (audit === "pure_violated") {
+    tag.textContent = "⚠ pure axiom!";
+    tag.className = "badge badge-err mono";
+    tag.title = "Pure Lean theorem used an oracle axiom (violates strict 0-axiom audit).";
+  } else if (audit === "pure_pending") {
+    tag.textContent = "pure 0-ax req";
+    tag.className = "badge badge-sec mono";
+    tag.title = "Pure Lean theorem family: must finish with 0 tracked oracle axioms.";
+  } else {
+    tag.textContent = "hybrid O_SMT";
+    tag.className = "badge badge-warn mono";
+    tag.title = "Hybrid Lean family (StateSpace.Inv / miniF2F.Algebra): oracle axioms permitted.";
+  }
 }
 
 function renderState() {
@@ -75,6 +128,14 @@ function renderState() {
   if ($("sel-backend").value !== s.backend) {
     $("sel-backend").value = s.backend;
   }
+  if (s.wit_policy && $("sel-wit-policy").value !== s.wit_policy) {
+    $("sel-wit-policy").value = s.wit_policy;
+  }
+  if (s.session_config) {
+    $("inp-max-turns").value = s.session_config.max_turns ?? 128;
+    $("inp-smt-ms").value = s.session_config.smt_timeout_ms ?? 5000;
+    $("inp-nonmut-cap").value = s.session_config.non_mutating_cap ?? 8;
+  }
   $("oracle-hdr-sub").textContent = isLean ? "Lean 4 MetaM · decide · O_SMT" : "EVAL · O_FUZZ · O_SMT";
   $("comp-input").placeholder = isLean
     ? "Type a Track-B command (e.g. INTRO, IND $0, UNFOLD L0, RW $2, TRY ?2 := refl, CALL ?4 := O_SMT, BACK ?1, QED) or click tokens below…"
@@ -85,6 +146,12 @@ function renderState() {
   $("turn-num").textContent = s.turn;
   $("snap-toks").textContent = s.snapshot.total_tokens;
   $("axiom-cnt").textContent = s.tracked_axiom_count;
+  renderAxiomAudit(s);
+
+  if (!BUSY) {
+    $("btn-undo-turn").disabled = s.turn <= 0;
+    $("btn-sft-modal").disabled = !s.succeeded;
+  }
 
   const badge = $("status-badge");
   let stText = "OPEN";
@@ -258,8 +325,49 @@ function renderState() {
 }
 
 // =========================================================================
-// Live 252-Token LL(2) Logit-Mask Palette & Composer
+// Live 252-Token LL(2) Logit-Mask Palette, Probabilities, & Composer
 // =========================================================================
+async function refreshNextProbs(tokens) {
+  const strip = $("comp-prob-strip");
+  const showOverlay = $("chk-prob-overlay") && $("chk-prob-overlay").checked;
+  if (!showOverlay || !STATE || !STATE.loaded_model || !STATE.loaded_model.name || STATE.terminated) {
+    NEXT_PROBS = {};
+    if (strip) strip.style.display = "none";
+    return;
+  }
+  try {
+    const res = await api("/api/model/next_probs", "POST", {
+      tokens: tokens,
+      temperature: parseFloat($("rng-temp").value) || 0.0,
+      use_mask: $("chk-use-mask").checked,
+      strip_wit: $("chk-strip-wit").checked,
+      flat_cot: $("chk-flat-cot").checked,
+      top_k: 8,
+    });
+    if (!res.loaded) {
+      NEXT_PROBS = {};
+      strip.style.display = "none";
+      return;
+    }
+    NEXT_PROBS = res.probs || {};
+    const topItems = (res.top_k || []).slice(0, 6);
+    if (topItems.length) {
+      const pills = topItems.map(it => {
+        const lbl = it.text === "\n" ? "↵ NL" : it.text;
+        return `<span class="prob-pill"><span>${esc(lbl)}</span><strong>${(it.prob * 100).toFixed(1)}%</strong></span>`;
+      }).join("");
+      const maskLbl = res.use_mask ? "masked" : "unmasked";
+      strip.innerHTML = `<span class="fw-600">Next-tok (${esc(maskLbl)}, H=${res.entropy_bits.toFixed(2)}b):</span>${pills}`;
+      strip.style.display = "flex";
+    } else {
+      strip.style.display = "none";
+    }
+  } catch (_) {
+    NEXT_PROBS = {};
+    if (strip) strip.style.display = "none";
+  }
+}
+
 async function refreshMaskFromTokens(toks) {
   try {
     const res = await api("/api/session/mask", "POST", { tokens: toks });
@@ -267,6 +375,7 @@ async function refreshMaskFromTokens(toks) {
     LEGAL_SET = new Set(res.legal_ids);
     $("comp-input").value = res.prefix_text;
     $("comp-mask-count").textContent = `${res.legal_count} legal / 252`;
+    await refreshNextProbs(COMP_TOKENS);
     renderPalette();
     await refreshPreview(res.prefix_text);
   } catch (e) {
@@ -279,13 +388,16 @@ async function refreshMaskFromText(text) {
     const res = await api("/api/session/mask", "POST", { text });
     if (res.lex_error) {
       LEGAL_SET = new Set();
+      NEXT_PROBS = {};
       $("comp-mask-count").textContent = `lexing… (${res.lex_error})`;
+      if ($("comp-prob-strip")) $("comp-prob-strip").style.display = "none";
       renderPalette();
       return;
     }
     COMP_TOKENS = res.prefix_tokens;
     LEGAL_SET = new Set(res.legal_ids);
     $("comp-mask-count").textContent = `${res.legal_count} legal / 252`;
+    await refreshNextProbs(COMP_TOKENS);
     renderPalette();
     await refreshPreview(text);
   } catch (e) {
@@ -311,6 +423,7 @@ async function refreshPreview(cmdText) {
 function renderPalette() {
   if (!CATALOG) return;
   const legalOnly = $("chk-legal-only").checked;
+  const showProbs = $("chk-prob-overlay") && $("chk-prob-overlay").checked;
   const vocab = CATALOG.vocab;
   const groups = CATALOG.palette_groups;
 
@@ -320,7 +433,11 @@ function renderPalette() {
     const chips = ids.map(id => {
       const ok = LEGAL_SET.has(id);
       const rawLabel = vocab[id].text === "\n" ? "↵ NL" : vocab[id].text;
-      return `<button data-id="${id}" ${ok ? "" : "disabled"} class="tok-chip mono ${ok ? "legal" : ""}" title="u8 ID ${id}">${esc(rawLabel)}</button>`;
+      const p = showProbs ? (NEXT_PROBS[String(id)] || 0) : 0;
+      const probTag = ok && p >= 0.01 ? `<span class="tok-prob">${Math.round(p * 100)}%</span>` : "";
+      const hiCls = ok && p >= 0.15 ? "high-prob" : "";
+      const title = p > 0 ? `u8 ID ${id} · p=${(p * 100).toFixed(1)}%` : `u8 ID ${id}`;
+      return `<button data-id="${id}" ${ok ? "" : "disabled"} class="tok-chip mono ${ok ? "legal" : ""} ${hiCls}" title="${esc(title)}">${esc(rawLabel)}${probTag}</button>`;
     }).join("");
     return `
       <div class="pal-group">
@@ -361,8 +478,12 @@ async function executeComposer() {
 }
 
 // =========================================================================
-// Problem Picker Wiring
+// Problem Picker Wiring (Datasets + Spec + Procedural Generators)
 // =========================================================================
+function isProceduralSource(src) {
+  return Boolean(CATALOG && CATALOG.procedural_sources && CATALOG.procedural_sources[src]);
+}
+
 async function populateProblemList() {
   const src = $("sel-source").value;
   const famSel = $("sel-family");
@@ -370,6 +491,7 @@ async function populateProblemList() {
 
   if (src === "spec") {
     famSel.style.display = "none";
+    probSel.style.display = "inline-block";
     probSel.innerHTML = CATALOG.worked_examples.map(ex => {
       const bTag = ex.backend === "lean" ? "[Lean 4]" : "[Track A]";
       return `<option value="${esc(ex.id)}">${bTag} ${esc(ex.title)}</option>`;
@@ -377,6 +499,19 @@ async function populateProblemList() {
     return;
   }
 
+  if (isProceduralSource(src)) {
+    const pspec = CATALOG.procedural_sources[src];
+    famSel.style.display = "inline-block";
+    const prevFam = famSel.dataset.src === src ? famSel.value : "";
+    famSel.dataset.src = src;
+    famSel.innerHTML = `<option value="">Random template (${pspec.families.length})</option>` +
+      pspec.families.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
+    if (prevFam && pspec.families.includes(prevFam)) famSel.value = prevFam;
+    probSel.style.display = "none";
+    return;
+  }
+
+  probSel.style.display = "inline-block";
   const ds = CATALOG.datasets[src];
   famSel.style.display = "inline-block";
   const prevFam = famSel.dataset.src === src ? famSel.value : "";
@@ -386,7 +521,7 @@ async function populateProblemList() {
   if (prevFam && ds.families.includes(prevFam)) famSel.value = prevFam;
 
   const family = famSel.value;
-  const data = await api(`/api/problems?source=${encodeURIComponent(src)}&family=${encodeURIComponent(family)}&limit=120`);
+  const data = await api(`/api/problems?source=${encodeURIComponent(src)}&family=${encodeURIComponent(family)}&limit=140`);
   probSel.innerHTML = data.items.map(it =>
     `<option value="${esc(it.id)}">${esc(it.id)} — ${esc(it.preview.slice(0, 56))}</option>`
   ).join("");
@@ -396,20 +531,21 @@ async function loadSelectedProblem(randomPick = false, backendOverride = null) {
   showError("");
   const src = $("sel-source").value;
   const fam = src === "spec" ? null : ($("sel-family").value || null);
-  const pid = $("sel-problem").value;
+  const pid = isProceduralSource(src) ? null : $("sel-problem").value;
   try {
     const payload = {
       source: src,
       id: pid,
       family: fam,
-      random: randomPick,
+      random: randomPick || isProceduralSource(src),
+      ...getSessionConfigParams(),
     };
     if (backendOverride) {
       payload.backend = backendOverride;
     }
     STATE = await api("/api/problem/load", "POST", payload);
     clearSearchBanner();
-    if (randomPick && STATE.problem && STATE.problem.id) {
+    if (randomPick && !isProceduralSource(src) && STATE.problem && STATE.problem.id) {
       const opt = Array.from($("sel-problem").options).find(o => o.value === STATE.problem.id);
       if (opt) $("sel-problem").value = STATE.problem.id;
     }
@@ -436,7 +572,7 @@ function updateModelBackendWarning() {
       "⚠ Active session uses <strong>Track B (Lean 4 MetaM)</strong>, but the selected checkpoint was trained on <strong>Track A (Rust BV synthesis)</strong>. Logit masking still enforces Track-B grammar, though predictions will reflect Track-A priors.";
   } else {
     warnEl.innerHTML =
-      "⚠ Active session uses <strong>Track A (Rust BV synthesis)</strong>, but the selected checkpoint was trained on <strong>Track B (Lean 4 MetaM)</strong>. Logit masking still enforces Track-A grammar, though predictions will reflect Track-B priors.";
+      "⚠ Active session uses <strong>Track A (Rust BV synthesis)</strong>, but the selected checkpoint was trained on <strong>Track B (Lean 4 MetaM)</strong>. Logit masking still enforces Track-A grammar, though predictions will reflect Track-A priors.";
   }
   warnEl.style.display = "block";
 }
@@ -455,7 +591,7 @@ function syncCheckpointDefaults() {
   $("chk-strip-wit").checked = Boolean(meta.default_strip_wit);
   $("chk-flat-cot").checked = Boolean(meta.default_flat_cot);
   if ($("sel-search-wit")) {
-    $("sel-search-wit").value = meta.default_strip_wit ? "none" : "latest_1";
+    $("sel-search-wit").value = meta.default_wit_policy || (meta.default_strip_wit ? "none" : "latest_1");
   }
   const extra = meta.val_loss !== null ? [`val ${meta.val_loss}`] : meta.grpo_step !== null ? [`step ${meta.grpo_step}`] : [];
   tagsEl.innerHTML = [...meta.tags, ...extra].map(t => `<span class="badge badge-sec mono">${esc(t)}</span>`).join("");
@@ -463,13 +599,27 @@ function syncCheckpointDefaults() {
 }
 
 function getModelParams() {
-  return {
+  const topP = parseFloat($("inp-top-p").value);
+  const pbtRaw = $("inp-post-ban-temp").value.trim();
+  const seedRaw = $("inp-model-seed").value.trim();
+  const maxCmd = parseInt($("inp-search-max-cmd").value, 10);
+  const out = {
     checkpoint: $("sel-ckpt").value,
     device: $("sel-device").value,
     temperature: parseFloat($("rng-temp").value),
+    top_p: Number.isFinite(topP) ? topP : 0.95,
+    use_mask: $("chk-use-mask").checked,
     strip_wit: $("chk-strip-wit").checked,
     flat_cot: $("chk-flat-cot").checked,
+    max_cmd_tokens: Number.isFinite(maxCmd) ? maxCmd : 140,
   };
+  if (pbtRaw !== "" && Number.isFinite(parseFloat(pbtRaw))) {
+    out.post_ban_temperature = parseFloat(pbtRaw);
+  }
+  if (seedRaw !== "" && Number.isFinite(parseInt(seedRaw, 10))) {
+    out.seed = parseInt(seedRaw, 10);
+  }
+  return out;
 }
 
 async function doModelSuggest() {
@@ -482,7 +632,9 @@ async function doModelSuggest() {
     const sug = res.suggestion;
     $("comp-input").value = sug.cmd;
     await refreshMaskFromTokens(sug.tokens);
-    $("model-status").textContent = `Suggested (${sug.elapsed_ms} ms on ${sug.device.toUpperCase()}, ${sug.prompt_tokens} prompt tok)`;
+    const maskTag = sug.use_mask ? "masked" : "unmasked";
+    const tempTag = sug.effective_temperature !== undefined ? `, T=${sug.effective_temperature.toFixed(2)}` : "";
+    $("model-status").textContent = `Suggested (${sug.elapsed_ms} ms on ${sug.device.toUpperCase()}, ${sug.prompt_tokens} prompt tok, ${maskTag}${tempTag})`;
   } catch (e) {
     showError(e.message);
   } finally {
@@ -499,7 +651,7 @@ async function doModelStep() {
     renderState();
     await refreshMaskFromTokens([]);
     if (res.suggestion) {
-      $("model-status").textContent = `Stepped (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()})`;
+      $("model-status").textContent = `Stepped (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()}, ${res.suggestion.use_mask ? "masked" : "unmasked"})`;
     }
   } catch (e) {
     showError(e.message);
@@ -552,6 +704,25 @@ async function doModelSearch() {
   const budget = parseInt($("sel-search-budget").value, 10) || 64;
   const witPolicy = $("sel-search-wit").value || "latest_1";
   const device = $("sel-device").value;
+  const branchFactor = parseInt($("inp-search-bf").value, 10) || 4;
+  const maxTurns = parseInt($("inp-search-max-turns").value, 10) || 16;
+  const maxCmdTokens = parseInt($("inp-search-max-cmd").value, 10) || 140;
+  const seedRaw = $("inp-search-seed").value.trim();
+  const payload = {
+    checkpoint: ckpt,
+    strategy: strategy,
+    budget: budget,
+    device: device,
+    wit_policy: witPolicy,
+    strip_wit: $("chk-strip-wit").checked,
+    branch_factor: branchFactor,
+    max_turns: maxTurns,
+    max_cmd_tokens: maxCmdTokens,
+  };
+  if (seedRaw !== "" && Number.isFinite(parseInt(seedRaw, 10))) {
+    payload.seed = parseInt(seedRaw, 10);
+  }
+
   setBusy(true);
   $("model-status").textContent = `Running ${strategy} (budget=${budget} on ${device.toUpperCase()})…`;
   const bar = $("search-result-bar");
@@ -560,14 +731,7 @@ async function doModelSearch() {
     bar.innerHTML = `<span class="badge badge-primary mono">SEARCHING…</span><span>${esc(strategy)} · budget ${budget}</span>`;
   }
   try {
-    const res = await api("/api/model/search", "POST", {
-      checkpoint: ckpt,
-      strategy: strategy,
-      budget: budget,
-      device: device,
-      wit_policy: witPolicy,
-      strip_wit: $("chk-strip-wit").checked,
-    });
+    const res = await api("/api/model/search", "POST", payload);
     STATE = res.state;
     renderState();
     await refreshMaskFromTokens([]);
@@ -582,13 +746,23 @@ async function doModelSearch() {
     if (sr.nodes_expanded !== null && sr.nodes_expanded !== undefined) {
       extras.push(`expanded ${sr.nodes_expanded}, pruned ${sr.pruned_fails || 0}`);
     }
+    if (sr.dup_ban_count) {
+      extras.push(`dup_ban ${sr.dup_ban_count}`);
+    }
+
+    const telemBadges = [];
+    if (sr.solved_used_learn) telemBadges.push(`<span class="badge badge-lean mono" title="Surviving Zone-2 mid-branch LEARN lemma">LEARN ✓</span>`);
+    if (sr.solved_used_eval) telemBadges.push(`<span class="badge badge-rust mono" title="Solved trajectory executed EVAL">EVAL ✓</span>`);
+    if (sr.solved_used_wit_probe) telemBadges.push(`<span class="badge badge-warn mono" title="Solved trajectory probed WIT counterexample via EVAL">WIT-PROBE ✓</span>`);
+    const badgeHtml = telemBadges.join("");
+
     if (sr.passed) {
       const summary = `Solved via ${sr.strategy} in ${sr.steps_to_solve}/${sr.budget} steps (${sr.elapsed_s}s, ${sr.replayed_turns} turns replayed)`;
       $("model-status").textContent = summary;
       if (bar) {
         bar.style.display = "flex";
         bar.innerHTML =
-          `<span class="badge badge-ok mono">QED FOUND</span>` +
+          `<span class="badge badge-ok mono">QED FOUND</span>${badgeHtml}` +
           `<span>${esc(sr.steps_to_solve)}/${esc(sr.budget)} steps · ${esc(sr.elapsed_s)}s` +
           (extras.length ? ` · ${esc(extras.join(" · "))}` : "") +
           `</span>`;
@@ -614,6 +788,55 @@ async function doModelSearch() {
 }
 
 // =========================================================================
+// Export Trace & SFT Loss-Mask Modals
+// =========================================================================
+async function openExportModal() {
+  showError("");
+  try {
+    LAST_EXPORT = await api("/api/session/export");
+    $("export-meta").innerHTML =
+      `<span>id=<strong>${esc(LAST_EXPORT.problem_id)}</strong></span>` +
+      `<span>backend=<strong>${esc(LAST_EXPORT.backend)}</strong></span>` +
+      `<span>wit=<strong>${esc(LAST_EXPORT.wit_policy)}</strong></span>` +
+      `<span>turns=<strong>${LAST_EXPORT.solver_cmds.length}</strong></span>` +
+      `<span>qed=<strong>${LAST_EXPORT.succeeded}</strong></span>`;
+    $("export-textarea").value = LAST_EXPORT.canonical_text;
+    $("export-copy-status").textContent = "";
+    $("export-modal").classList.add("open");
+  } catch (e) {
+    showError(e.message);
+  }
+}
+
+async function openSftModal() {
+  showError("");
+  try {
+    const data = await api("/api/session/sft_segments");
+    $("sft-summary-badge").textContent =
+      `${data.num_segments} seg(s) · ${data.supervised_tokens}/${data.total_tokens} supervised (${((100 * data.supervised_tokens) / Math.max(1, data.total_tokens)).toFixed(1)}%)`;
+    $("sft-segments-body").innerHTML = data.segments.map(seg => {
+      const toksHtml = seg.tokens.map(t => {
+        const lbl = t.text === "\n" ? "↵" : t.text;
+        const cls = t.weight > 0 ? "sft-tok-sup" : "sft-tok-mask";
+        return `<span class="sft-tok ${cls} mono" title="id=${t.id}, weight=${t.weight}">${esc(lbl)}</span>`;
+      }).join("");
+      return `
+        <div class="sft-seg-box">
+          <div class="row between text-2xs muted mono">
+            <strong>Segment #${seg.index + 1}</strong>
+            <span>${seg.supervised_tokens} / ${seg.num_tokens} supervised tokens</span>
+          </div>
+          <div class="sft-tok-wrap">${toksHtml}</div>
+        </div>
+      `;
+    }).join("");
+    $("sft-modal").classList.add("open");
+  } catch (e) {
+    showError(e.message);
+  }
+}
+
+// =========================================================================
 // Bootstrap
 // =========================================================================
 async function init() {
@@ -629,14 +852,24 @@ async function init() {
       $("opt-cuda").textContent = `GPU (${CATALOG.cuda_name || "CUDA"})`;
     }
 
+    // Default search strategy & max_cmd_tokens from catalog
+    if (CATALOG.default_search_strategy) {
+      $("sel-search-strategy").value = CATALOG.default_search_strategy;
+    }
+    if (CATALOG.default_max_cmd_tokens) {
+      $("inp-search-max-cmd").value = CATALOG.default_max_cmd_tokens;
+    }
+
     // Checkpoints dropdown
     const ckpts = CATALOG.checkpoints || [];
     if (ckpts.length) {
       $("sel-ckpt").innerHTML = ckpts.map(c =>
         `<option value="${esc(c.name)}">${esc(c.name)} [${esc(c.tags.join(", "))}]</option>`
       ).join("");
-      // Prefer joint flagship if present, else Track-A flagship
+      // Prefer newest v2 joint flagship if present, else v1 joint / Track-A flagship
       const pref =
+        ckpts.find(c => c.name === "grpo_joint_ab_v2_plain_16l_384d.pt") ||
+        ckpts.find(c => c.name === "grpo_joint_ab_v2_plain_12l_256d.pt") ||
         ckpts.find(c => c.name === "grpo_joint_ab_plain_12l_256d.pt") ||
         ckpts.find(c => c.name === "grpo_v3_ood_curriculum.pt") ||
         ckpts.find(c => c.name === "sft_v2_12l_256d.pt") ||
@@ -687,6 +920,7 @@ $("sel-backend").addEventListener("change", async () => {
         setup_cmds: STATE.problem.setup_cmds,
         title: STATE.problem.title,
         backend: targetBackend,
+        ...getSessionConfigParams(),
       });
       renderState();
       await refreshMaskFromTokens([]);
@@ -699,12 +933,93 @@ $("sel-backend").addEventListener("change", async () => {
   }
 });
 $("btn-random").addEventListener("click", () => loadSelectedProblem(true));
+
+// Session WitPolicy, Kernel Config, Seeder, Undo, Reset, Export, SFT Mask
+$("sel-wit-policy").addEventListener("change", async () => {
+  showError("");
+  try {
+    STATE = await api("/api/session/reset", "POST", getSessionConfigParams());
+    clearSearchBanner();
+    renderState();
+    await refreshMaskFromTokens([]);
+  } catch (e) {
+    showError(e.message);
+  }
+});
+$("btn-kernel-cfg").addEventListener("click", () => {
+  const p = $("kernel-cfg-panel");
+  p.style.display = p.style.display === "none" ? "block" : "none";
+});
+$("btn-apply-kernel-cfg").addEventListener("click", async () => {
+  showError("");
+  try {
+    STATE = await api("/api/session/reset", "POST", getSessionConfigParams());
+    clearSearchBanner();
+    renderState();
+    await refreshMaskFromTokens([]);
+  } catch (e) {
+    showError(e.message);
+  }
+});
+$("btn-seed-fail").addEventListener("click", async () => {
+  showError("");
+  const kFail = parseInt($("sel-seed-kfail").value, 10) || 0;
+  setBusy(true);
+  try {
+    const res = await api("/api/problem/seed_failures", "POST", { k_fail: kFail });
+    STATE = res.state;
+    clearSearchBanner();
+    renderState();
+    await refreshMaskFromTokens([]);
+  } catch (e) {
+    showError(e.message);
+  } finally {
+    setBusy(false);
+  }
+});
+$("btn-undo-turn").addEventListener("click", async () => {
+  showError("");
+  try {
+    STATE = await api("/api/session/undo", "POST", {});
+    renderState();
+    await refreshMaskFromTokens([]);
+  } catch (e) {
+    showError(e.message);
+  }
+});
 $("btn-reset").addEventListener("click", async () => {
-  STATE = await api("/api/session/reset", "POST", {});
+  showError("");
+  STATE = await api("/api/session/reset", "POST", getSessionConfigParams());
   clearSearchBanner();
   renderState();
   await refreshMaskFromTokens([]);
 });
+$("btn-export-trace").addEventListener("click", openExportModal);
+$("btn-export-close").addEventListener("click", () => $("export-modal").classList.remove("open"));
+$("btn-export-copy").addEventListener("click", async () => {
+  const txt = $("export-textarea").value;
+  try {
+    await navigator.clipboard.writeText(txt);
+    $("export-copy-status").textContent = "Copied to clipboard ✓";
+  } catch (_) {
+    $("export-textarea").select();
+    document.execCommand("copy");
+    $("export-copy-status").textContent = "Selected & copied ✓";
+  }
+});
+$("btn-export-download").addEventListener("click", () => {
+  if (!LAST_EXPORT) return;
+  const blob = new Blob([JSON.stringify(LAST_EXPORT, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `tracett_trace_${(LAST_EXPORT.problem_id || "session").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+$("btn-sft-modal").addEventListener("click", openSftModal);
+$("btn-sft-close").addEventListener("click", () => $("sft-modal").classList.remove("open"));
 
 $("btn-fill-hint").addEventListener("click", async () => {
   if (STATE && STATE.next_hint) {
@@ -748,8 +1063,10 @@ $("btn-custom-load").addEventListener("click", async () => {
       setup_cmds: lines,
       title: "Custom Problem",
       backend: chosenBackend,
+      ...getSessionConfigParams(),
     });
     closeModal();
+    clearSearchBanner();
     renderState();
     await refreshMaskFromTokens([]);
   } catch (e) {
@@ -761,15 +1078,26 @@ $("btn-custom-load").addEventListener("click", async () => {
 $("sel-ckpt").addEventListener("change", syncCheckpointDefaults);
 $("rng-temp").addEventListener("input", () => {
   $("temp-val").textContent = parseFloat($("rng-temp").value).toFixed(2);
+  refreshMaskFromTokens(COMP_TOKENS);
 });
+$("chk-use-mask").addEventListener("change", () => refreshMaskFromTokens(COMP_TOKENS));
+$("chk-strip-wit").addEventListener("change", () => refreshMaskFromTokens(COMP_TOKENS));
+$("chk-flat-cot").addEventListener("change", () => refreshMaskFromTokens(COMP_TOKENS));
 $("btn-suggest").addEventListener("click", doModelSuggest);
 $("btn-model-step").addEventListener("click", doModelStep);
 $("btn-autosolve").addEventListener("click", doAutoSolve);
+$("btn-search-cfg").addEventListener("click", () => {
+  const p = $("search-cfg-panel");
+  p.style.display = p.style.display === "none" ? "block" : "none";
+});
 $("btn-run-search").addEventListener("click", doModelSearch);
 $("btn-stop-auto").addEventListener("click", () => { AUTO_STOP = true; });
 $("btn-unload").addEventListener("click", async () => {
   STATE = await api("/api/model/unload", "POST", {});
+  NEXT_PROBS = {};
+  if ($("comp-prob-strip")) $("comp-prob-strip").style.display = "none";
   renderState();
+  renderPalette();
 });
 
 // Composer events
@@ -790,5 +1118,6 @@ $("comp-clear").addEventListener("click", () => {
   refreshMaskFromTokens([]);
 });
 $("chk-legal-only").addEventListener("change", renderPalette);
+$("chk-prob-overlay").addEventListener("change", () => refreshMaskFromTokens(COMP_TOKENS));
 
 init();

@@ -574,6 +574,264 @@ def test_workbench_search_strategies_api_and_winning_replay(tmp_path: Path, monk
         assert res_win["state"]["succeeded"] is True
         assert res_win["state"]["turn"] == 5
         assert "Found via bfs_tree" in res_win["state"]["last_event"]["detail"]
+        assert "solved_used_learn" in res_win["search"]
+        assert "solved_used_eval" in res_win["search"]
+        assert "solved_used_wit_probe" in res_win["search"]
+        assert "dup_ban_count" in res_win["search"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=2)
+        wb_state.model_manager.unload()
+
+
+def test_workbench_expanded_benchmarks_procedural_and_axiom_audit(tmp_path: Path) -> None:
+    """Verify lean_extended_105, souper_52, procedural generation, and Lean axiom_audit flags."""
+    st = WorkbenchState(root_dir=tmp_path, checkpoints_dir=tmp_path)
+    cat = st.get_catalog()
+    assert cat["default_search_strategy"] == "ban_escalation"
+    assert cat["default_max_cmd_tokens"] == 140
+
+    # Expanded external benchmarks
+    assert cat["datasets"]["lean_extended_105"]["count"] == 105
+    assert cat["datasets"]["lean_extended_105"]["backend"] == "lean"
+    assert cat["datasets"]["souper_52"]["count"] == 52
+    assert cat["datasets"]["souper_52"]["backend"] == "track_a"
+    assert set(cat["procedural_sources"].keys()) == {"gen_track_a_r1", "gen_track_b_r12"}
+
+    # Load a Souper 52 problem (Track A)
+    souper_items = st.list_dataset_problems("souper_52", limit=10)
+    assert len(souper_items) == 10
+    s_souper = st.load_problem_by_ref(source="souper_52", problem_id=souper_items[0]["id"])
+    assert s_souper["backend"] == "track_a"
+    assert s_souper["wit_policy"] == "latest_1"
+    assert s_souper["axiom_audit"] == "track_a"
+
+    # Load a pure Lean 105 theorem -> pure_pending -> QED -> pure_0ax
+    s_pure = st.load_problem_by_ref(source="lean_extended_105", problem_id="Init.Data.Nat.zero_add")
+    assert s_pure["backend"] == "lean"
+    assert s_pure["pure_lean_problem"] is True
+    assert s_pure["axiom_audit"] == "pure_pending"
+    st.execute_command("INTRO")
+    st.execute_command("TRY ?1 := refl")
+    s_pure_qed = st.execute_command("QED")
+    assert s_pure_qed["succeeded"] is True
+    assert s_pure_qed["axiom_audit"] == "pure_0ax"
+
+    # Load a hybrid StateSpace.Inv theorem from lean_extended_105 -> hybrid_allowed
+    inv_items = st.list_dataset_problems("lean_extended_105", family="StateSpace.Inv", limit=5)
+    assert len(inv_items) >= 1
+    s_hybrid = st.load_problem_by_ref(source="lean_extended_105", problem_id=inv_items[0]["id"])
+    assert s_hybrid["backend"] == "lean"
+    assert s_hybrid["pure_lean_problem"] is False
+    assert s_hybrid["axiom_audit"] == "hybrid_allowed"
+
+    # On-demand procedural problem generation (Track A Rung-1 and Track B Rung-1/2)
+    s_gen_a = st.load_problem_by_ref(source="gen_track_a_r1", seed=123)
+    assert s_gen_a["backend"] == "track_a"
+    assert len(s_gen_a["snapshot"]["zone1"]) >= 2
+
+    s_gen_b = st.load_problem_by_ref(source="gen_track_b_r12", seed=456)
+    assert s_gen_b["backend"] == "lean"
+    assert len(s_gen_b["snapshot"]["zone1"]) >= 1
+
+    # Forced-failure seeding on Track B (Lean 4) injects a verified tactic BAN tombstone
+    # (child-hole BACK ?1 records its BAN in Zone 3; root BACK records its BAN in Zone 2)
+    st.load_problem_by_ref(source="spec", problem_id="spec_6_6")
+    tb_seed = st.seed_failures(k_fail=1, seed=42)
+    assert tb_seed["k_fail_requested"] == 1
+    tb_snap = tb_seed["state"]["snapshot"]
+    tb_bans = [e for e in (tb_snap["zone2"] + tb_snap["zone3"]) if e["kind"] == "ban"]
+    assert len(tb_bans) >= 1
+
+
+def test_workbench_m56_apis_wit_policy_next_probs_undo_sft_and_seed_failures(tmp_path: Path) -> None:
+    """Verify live wit_policy, use_mask=False, next_probs, undo, export, sft_segments, and k_fail seeding."""
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir()
+    cfg = ModelConfig.preset("tiny_test")
+    cfg.use_mudd = False
+    cfg.use_xsa = False
+    model = TraceTTLM(cfg)
+    torch.save(
+        {
+            "model_config": dataclasses.asdict(cfg),
+            "model_state_dict": model.state_dict(),
+            "grpo_step": 60,
+            "wit_policy": "latest_1",
+        },
+        ckpt_dir / "grpo_joint_ab_v2_plain_tiny.pt",
+    )
+
+    found = {c["name"]: c for c in discover_checkpoints(ckpt_dir)}
+    meta = found["grpo_joint_ab_v2_plain_tiny.pt"]
+    assert meta["n_params"] is not None and meta["n_params"] > 0
+    assert meta["arch_label"] is not None
+    assert meta["default_wit_policy"] == "latest_1"
+    assert "latest_1" in meta["tags"]
+    assert "Joint A+B" in meta["tags"]
+
+    server, wb_state = create_workbench_server(
+        host="127.0.0.1", port=0, root_dir=tmp_path, checkpoints_dir=ckpt_dir
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _get(path: str) -> dict:
+        with urlopen(f"{base}{path}", timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _post(path: str, payload: dict) -> dict:
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        # 1. Verify HTML includes new controls and ban_escalation default
+        with urlopen(f"{base}/", timeout=10) as r:
+            html = r.read().decode("utf-8")
+        assert 'value="lean_extended_105"' in html
+        assert 'value="souper_52"' in html
+        assert 'id="sel-wit-policy"' in html
+        assert 'id="chk-use-mask"' in html
+        assert 'id="btn-undo-turn"' in html
+        assert 'id="btn-sft-modal"' in html
+        assert 'value="ban_escalation" selected' in html
+
+        # 2. Live wit_policy + kernel knobs via /api/problem/load & /api/session/reset
+        s_loaded = _post(
+            "/api/problem/load",
+            {
+                "source": "spec",
+                "id": "spec_6_1",
+                "wit_policy": "latest_1",
+                "max_turns": 64,
+                "smt_timeout_ms": 2500,
+                "non_mutating_cap": 6,
+            },
+        )
+        assert s_loaded["wit_policy"] == "latest_1"
+        assert s_loaded["session_config"] == {
+            "wit_policy": "latest_1",
+            "max_turns": 64,
+            "smt_timeout_ms": 2500,
+            "non_mutating_cap": 6,
+        }
+        s_reset_all = _post("/api/session/reset", {"wit_policy": "all"})
+        assert s_reset_all["wit_policy"] == "all"
+        _post("/api/session/reset", {"wit_policy": "latest_1"})
+
+        # 3. Forced-failure seeding (k_fail=1) injects a verified Zone-2 BAN tombstone
+        seeded = _post("/api/problem/seed_failures", {"k_fail": 1, "seed": 42})
+        assert seeded["k_fail_requested"] == 1
+        assert len(seeded["seeded_cmds"]) >= 2
+        z2_after_seed = seeded["state"]["snapshot"]["zone2"]
+        assert len(z2_after_seed) >= 1
+        assert z2_after_seed[0]["kind"] == "ban"
+
+        # 4. Model suggest with use_mask=False + top_p + post_ban_temperature + seed
+        sug_unmasked = _post(
+            "/api/model/suggest",
+            {
+                "checkpoint": "grpo_joint_ab_v2_plain_tiny.pt",
+                "device": "cpu",
+                "temperature": 0.6,
+                "top_p": 0.9,
+                "post_ban_temperature": 1.3,
+                "use_mask": False,
+                "seed": 19,
+            },
+        )
+        assert sug_unmasked["suggestion"]["use_mask"] is False
+        assert sug_unmasked["suggestion"]["effective_temperature"] == 1.3
+        assert len(sug_unmasked["suggestion"]["tokens"]) > 0
+
+        # 5. /api/model/next_probs respects use_mask=True vs use_mask=False
+        probs_masked = _post(
+            "/api/model/next_probs",
+            {
+                "tokens": [],
+                "use_mask": True,
+                "temperature": 0.0,
+                "top_k": 8,
+            },
+        )
+        assert probs_masked["loaded"] is True
+        assert probs_masked["use_mask"] is True
+        assert len(probs_masked["top_k"]) > 0
+        assert sum(it["prob"] for it in probs_masked["top_k"]) <= 1.0 + 1e-3
+        assert probs_masked["entropy_bits"] >= 0.0
+
+        probs_unmasked = _post(
+            "/api/model/next_probs",
+            {
+                "tokens": [],
+                "use_mask": False,
+                "temperature": 1.0,
+                "top_k": 8,
+            },
+        )
+        assert probs_unmasked["loaded"] is True
+        assert probs_unmasked["use_mask"] is False
+        assert probs_unmasked["entropy_bits"] > 0.0
+
+        # 6. UI Undo (/api/session/undo) replays turn_log[:-1] without emitting kernel BACK
+        _post(
+            "/api/problem/load",
+            {
+                "source": "custom",
+                "title": "Undo + SFT Test",
+                "backend": "track_a",
+                "setup_cmds": [
+                    "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N0)))",
+                    "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))",
+                ],
+            },
+        )
+        s1 = _post("/api/session/step", {"cmd": "STEP @0 : (Code BV8 BV8) := (c_var N0)"})
+        assert s1["turn"] == 1
+        s2 = _post("/api/session/step", {"cmd": "TRY ?0 := (pair @0 (pair ?1 ?2))"})
+        assert s2["turn"] == 2
+        s_undone = _post("/api/session/undo", {})
+        assert s_undone["turn"] == 1
+        assert len(s_undone["snapshot"]["zone2"]) == 0  # No BAN emitted by UI undo!
+        assert s_undone["focus"] == 0
+
+        # 7. Export trace works mid-session; SFT segments requires QED then succeeds after QED
+        exp_mid = _get("/api/session/export")
+        assert exp_mid["succeeded"] is False
+        assert len(exp_mid["solver_cmds"]) == 1
+
+        try:
+            _get("/api/session/sft_segments")
+            raise AssertionError("Expected HTTP 400 before QED")
+        except Exception:
+            pass
+
+        # Finish proof to QED
+        _post("/api/session/step", {"cmd": "TRY ?0 := (pair @0 (pair ?1 ?2))"})
+        _post("/api/session/step", {"cmd": "CALL ?1 := O_SMT"})
+        _post("/api/session/step", {"cmd": "TRY ?2 := decide"})
+        s_qed = _post("/api/session/step", {"cmd": "QED"})
+        assert s_qed["succeeded"] is True
+
+        exp_done = _get("/api/session/export")
+        assert exp_done["succeeded"] is True
+        assert "QED" in exp_done["canonical_text"]
+
+        sft = _get("/api/session/sft_segments")
+        assert sft["num_segments"] >= 1
+        assert sft["total_tokens"] > 0
+        assert 0 < sft["supervised_tokens"] < sft["total_tokens"]
+        assert any(t["weight"] == 1.0 for seg in sft["segments"] for t in seg["tokens"])
+        assert any(t["weight"] == 0.0 for seg in sft["segments"] for t in seg["tokens"])
     finally:
         server.shutdown()
         server.server_close()
