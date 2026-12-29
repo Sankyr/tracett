@@ -2,7 +2,13 @@
 
 Append-only log of protocol, architecture, training, and benchmark ideas—recording both **resolved decisions** adopted across Milestones 5–6 and **active post-Milestone 6 backlog items** queued for future work.
 
-> **Milestone Roadmaps:** See [`docs/MILESTONE5_HANDOFF.md`](MILESTONE5_HANDOFF.md) (Track-B Lean 4 `MetaM` backend, complete) and [`docs/MILESTONE6_HANDOFF.md`](MILESTONE6_HANDOFF.md) (Joint RLVR, test-time search, mid-branch `LEARN`/witness `EVAL`, and parameter scaling).
+> **Milestone Roadmaps:** See [`docs/MILESTONE5_HANDOFF.md`](MILESTONE5_HANDOFF.md) (Track-B Lean 4 `MetaM` backend, complete), [`docs/MILESTONE6_HANDOFF.md`](MILESTONE6_HANDOFF.md) (Joint RLVR, search, mid-branch `LEARN`/witness `EVAL`, & `3M→28M` scaling, complete), and [`docs/REPORT.md`](REPORT.md) (unified Experiments 01–15 technical report).
+>
+> **Candidate Milestone 7 Tracks:**
+> - **Track A (Self-Improving Data Flywheel for `10M–28M`):** [§3](#3-self-improving-data-flywheel-for-10m28m-expert-iteration-longer-rl--corpus-scaling) + [§5.2](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3)
+> - **Track B (External Credibility & Public Leaderboard Anchors):** [§4](#4-combinatorial-puzzle-benchmarks-sudoku-extreme--maze-hard-arxiv251004871--trm) + [§5.1](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3) + [§6](#6-classical-enumerative--random-search-oracle-baselines-at-matched-budget-b--16-64-256)
+> - **Track C (Learned Value-Guided Tree Search / `BAN`-Sharing MCTS):** [§7](#7-learned-value-guided-tree-search-fixing-arm-c--ban-sharing-verifier-mcts)
+> - **Track D (Real-World Compiler & Zero-Axiom Proof-Carrying Kernel):** [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track)
 
 ---
 
@@ -51,26 +57,26 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ---
 
-## 3. Pushing the 9.71M `Plain` Model Further (Expert Iteration, Longer RL, & Zero-Support Gaps)
+## 3. Self-Improving Data Flywheel for `10M–28M` (Expert Iteration, Longer RL, & Corpus Scaling)
 
-- **Status:** Queued after Phase 6.4 (`3M → 10M → 28M` matched scaling sweep)
-- **Trigger to revisit:** Once Phase 6.4 separates parameter-capacity effects (`d_model` widening) from data/RL bottlenecks on fixed `data/joint_ab_v1/` (or `v2`).
-- **Motivation ([Experiment 14](experiments/14_phase63_learn_eval_and_external_transfer.md) & [Experiment 14b](experiments/14b_v2_search_and_k4.md)):**
-  - The 9.71M `Plain 12l_256d` flagship (`grpo_joint_ab_v2_plain_12l_256d.pt`) is **not** saturated on grammar/language modeling (`0/1,149` unmasked discordant pairs on Spec+ID+Rung-1, `val_ppl ≈ 1.019`), and still holds substantial greedy headroom above `k=1`:
-    - **Track-A Frozen OOD `180`:** `43.3%` (`78/180`) greedy → **`50.6%` (`91/180`)** Arm B `BAN` Escalation (`93/180` union across arms), unlocking `7/30` on `ood_div_pow2_add_sub_fold` and `4/30` on `ood_masked_xor_shift_fold` from `0/30` greedy.
-    - **Lean 4 Extended `105`:** `45.7%` (`48/105`) greedy → **`54.3%` (`57/105`)** Arm B (`61/105` union across arms, strict `0` axioms on pure `Init.*` proofs, with `2–6` live mid-branch `LEARN` solves per arm).
-    - **GRPO horizon:** `grpo_v2` ran only `60` steps (`2,880` episodes), ending with low KL (`0.0006–0.024`) and healthy entropy (`0.024–0.046`).
-  - At the same time, packing 10 joint families into `d_model = 256` showed early multi-task interference (`val_loss` `0.0166 → 0.0190`; `ood_bithack_mask_compose` `29/30 → 20/30`; `ood_list_triple_concat_nil` `10/30 → 0/30` under GRPO; low `LEARN` conversion rate on unpadded multi-lemma proofs like `Nat.add_comm`, `Nat.right_distrib`, and `List.reverse_reverse`).
+- **Status:** Queued (Candidate Milestone 7 Track A — ready now that Phase 6.4 / [Experiment 15](experiments/15_scaling_sweep.md) is complete)
+- **Trigger to revisit:** When optimizing local `9.71M–28.4M` models for maximum single-checkpoint accuracy across Track-A OOD `180`, Lean `105`, and Souper `52`.
+- **Motivation ([Experiment 14](experiments/14_phase63_learn_eval_and_external_transfer.md), [Experiment 14b](experiments/14b_v2_search_and_k4.md), & [Experiment 15](experiments/15_scaling_sweep.md)):**
+  - **Both `9.71M` and `28.4M` have wide greedy-to-search headroom** (and only ran `60` GRPO steps = `2,880` episodes):
+    - **Track-A Frozen OOD `180`:** `9.71M` jumps `43.3% → 50.6%` (`91/180` Arm B), `28.4M` jumps `38.3% → 48.9%` (`88/180` Arm B; union **`103/180 = 57.2%`**).
+    - **Lean 4 Extended `105` (`0` pure axioms):** `9.71M` jumps `45.7% → 54.3%` (`57/105` Arm B), and `28.4M` surges `+23` theorems from `35/105 → 58/105 (55.2%)` Arm B (`12` pure `LEARN` solves + first `2/8` `miniF2F.Algebra` solves; union **`64/105 = 61.0%`**).
+    - **Souper `52`:** `19.2% → 23.1%` (`12/52` single model; union **`16/52 = 30.8%`**).
+  - **Data-starvation diagnosis at `28.4M` (Experiment 15):** While `28.4M` set all-time records on Track-A ID (`98.6%`), Track-B ID (`96.2%`), Track-A Rung-1 SFT (`76.4%`, `p = 0.0023`), Deep `k_fail = 4` (`99.0%`, `0/400` repeated mistakes), and Lean `105` Arm B (`58/105`), its fixed `18.6M`-token corpus gave only **`0.65` unique tokens/param** (vs. `1.92` for `9.71M`), causing sharper SFT specialization and greedy `LEARN` over-triggering (`47` attempts on Lean `105`). Scaling the verified corpus from `18.6M → ~60–100M` tokens (`2–3+` tokens/param) is the highest-leverage lever for `28.4M`.
 
-### Candidate High-Leverage Experiments (at 10M and/or 28M)
+### Candidate High-Leverage Experiments (at `9.71M` and `28.4M`)
 
-1. **Expert Iteration (STaR / ReST) from Verifier-Verified Search Traces *(Highest leverage)***
-   - Run Arm B (`BAN` Escalation) and Arm A (`Best-of-N`) on disjoint curriculum/frontier problems (strictly excluding frozen eval/OOD/external benchmarks), collect kernel-verified `QED` trajectories (especially `EVAL`-probing folds and zero-axiom mid-branch `LEARN` proofs), deduplicate/serialize in 3-zone format, and distill back into Stage-1 SFT + Stage-2 GRPO.
+1. **Expert Iteration (STaR / ReST) & Corpus Scaling (`18.6M → 60–100M` tokens) *(Highest leverage)***
+   - Run Arm B (`BAN` Escalation) and Arm A (`Best-of-N`) on disjoint curriculum/frontier generators (strictly excluding frozen eval/OOD/external benchmarks), harvest kernel-verified `QED` trajectories (especially `EVAL`-probing folds and zero-axiom mid-branch `LEARN` proofs), optionally augment with verified frontier-teacher traces (§5.2), deduplicate/serialize in 3-zone format, and retrain `9.71M` + `28.4M` Stage-1 SFT + Stage-2 GRPO.
 2. **Longer Balanced Stage-2 GRPO (`150–250` steps)**
-   - Extend beyond `60` steps with periodic retention replay on `ood_list_triple_concat_nil`-adjacent and `bithack`-adjacent ID/R1 families (plus slightly higher KL anchor if cross-family drift appears) to convert search-only probability mass into `k=1` greedy solves without regressing sibling families.
+   - Extend beyond `60` steps with periodic retention replay on `ood_list_triple_concat_nil`-adjacent and `bithack`-adjacent ID/R1 families (plus multi-`BAN` `1–4` seeding) to convert `B = 256` search mass into `k = 1` greedy solves without regressing sibling families.
 3. **Close Remaining Zero-Support Training Gaps (Domain-General, Zero Benchmark Contamination)**
    - **`cost == 0` Track-A identities (`Lt (cost ^0) N1`):** Seed trivial algebraic-cancellation synthesis specs returning `(c_var N0)` (directly unlocks the `souper_identity_algebra` `0/12` regime).
-   - **Pure `Int` arithmetic `O_SMT` goals on Track B:** Seed quantifier-free/linear `Int` arithmetic goals dispatched to `O_SMT` (directly unlocks the `miniF2F.Algebra` `0/8` regime).
+   - **Pure `Int` arithmetic `O_SMT` goals on Track B:** Seed quantifier-free/linear `Int` arithmetic goals dispatched to `O_SMT` (expands beyond the `2/8` `miniF2F.Algebra` solves unlocked by `28.4M` Arm B in Exp 15).
    - **Deeper propositional case splits (`4`-variable `prop_logic`) & `ite` + fold compositions:** Expand generator arity/composition depth slightly to cover `ood_prop_four_var_cases` (`0/30`) and `ood_relu_plus_fold` (`0/30`).
 
 ---
@@ -140,6 +146,42 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 ### Evaluation & Reporting
 - Pair every baseline directly against `9.71M` (`checkpoints/exp14b_v2_search_and_k4.json`) and `28.4M` (`checkpoints/exp15_scaling_and_search.json`) **Arm B (`BAN` Escalation)** at `B ∈ {16, 64, 256}` with 95% Wilson CIs, exact paired McNemar's tests, `steps-per-solve`, and wall-clock time.
 - Save outcomes to `checkpoints/exp16_classical_baselines.json` and document in `docs/experiments/16_classical_baselines.md`.
+
+---
+
+## 7. Learned Value-Guided Tree Search (Fixing Arm C / `BAN`-Sharing Verifier MCTS)
+
+- **Status:** Queued (Candidate Milestone 7 Track C — test-time search algorithm upgrade)
+- **Trigger to revisit:** When aiming to push test-time compute scaling past Arm B (`BAN` Escalation) or cut steps-to-solve on multi-step Lean proofs and deep Track-A syntheses.
+- **Motivation ([Experiment 14b](experiments/14b_v2_search_and_k4.md) & [Experiment 15](experiments/15_scaling_sweep.md)):**
+  - Across both `9.71M` and `28.4M`, **Arm C (`BFS-Tree`)** lagged **Arm B (`BAN` Escalation)** significantly on **Track-A OOD `180`** (`83` vs. `91`, `p = 0.0215` at `9.71M`) and collapsed sharply on **Lean `105`** (`49` vs. `57`, `p = 0.0215` at `9.71M`; **`38` vs. `58`, `p < 1e-5` at `28.4M`**).
+  - **Root cause:** Arm C currently ranks frontier nodes by raw length-normalized sequence log-probability (`sum_lp / tok_cnt`) and isolates sibling branches from each other. Syntactically high-probability dead ends (such as repeated `IND`/`LEARN` loops that fail unification) starve lower-probability winning proofs, and unlike Arm B, dead sibling attempts do not propagate `BAN` tombstones across the tree.
+
+### Planned Architecture & Search Protocol
+1. **Shared-Backbone Process Value Head (`V(snapshot) → [0, 1]`):**
+   - Attach a tiny scalar value head (`d_model → 1`, `< 0.01%` extra params) to the frozen/jointly-tuned `Plain` transformer predicting the probability of reaching kernel-verified `QED` from any `<Z1><Z2><Z3>` snapshot (trained directly on verifier outcomes from GRPO rollouts and search trees with binary cross-entropy).
+2. **`BAN`-Sharing Verifier PUCT / MCTS (`Arm D`):**
+   - Combine policy priors, learned `V(snapshot)` backups, and **cross-branch Zone-2 `BAN` tombstone sharing** (so when one tree branch hits a verified `FAIL E_TEST` / `FAIL E_CONF` / `FAIL E_UNIF`, its compact `BAN` tombstone can prune or condition sibling expansions under `wit_policy="latest_1"`).
+   - *(Optional v2 protocol check)* Evaluate whether allocating 1–2 of the 4 spare vocab slots (`252..255`) for explicit subgoal-plan / scratchpad markers further improves value calibration on multi-lemma Lean proofs.
+3. **Evaluation:**
+   - Benchmark `Arm D` head-to-head against Arm A (`Best-of-N`), Arm B (`BAN` Escalation), and Arm C (`BFS-Tree`) at matched `B ∈ {16, 64, 256}` on `Track-A OOD 180`, `Lean 105`, and `Souper 52` (paired McNemar's tests, `avg_steps_solved`, peak VRAM, and wall-clock latency).
+
+---
+
+## 8. Real-World Compiler Integration & Zero-Axiom Proof-Carrying Kernel (`v1.0` Systems Track)
+
+- **Status:** Queued (Candidate Milestone 7 Track D — production verification & compiler engineering)
+- **Trigger to revisit:** When evolving TraceTT from a self-contained research testbed into a real-world compiler superoptimizer and zero-axiom proof-carrying verification engine.
+- **Motivation:**
+  - In `v1.0-alpha`, `O_SMT` operates in **tracked-axiom mode** (`libz3.so` is trusted without checking an LRAT/Alethe proof object inside the kernel), `Souper 52` consists of hand-transcribed LLVM/Hacker's Delight targets rather than live LLVM IR ingestion, and `Server.lean` intentionally runs zero-Mathlib over a closed stdlib.
+
+### Planned Systems Milestones
+1. **Direct LLVM IR / Souper `.opt` Frontend & Alive2 Validation:**
+   - Parse real mined Souper `.opt` / LLVM IR bitvector DAGs directly into TraceTT Track-A `GOAL` specifications (handling bitwidths, `c_let` sharing, and explicit cost bounds) and emit verified LLVM rewrites double-checked with **Alive2** — scaling external compiler evaluation from `52` hand-encoded targets to `500+` real LLVM peepholes.
+2. **Zero-Axiom Proof-Carrying `O_SMT` Certificates:**
+   - Replace tracked-axiom `O_SMT` acceptance with checkable kernel certificates: on Track B, dispatch decidable BV / `Int` subgoals to Lean 4's native proof-producing tactics (`bv_decide` / `omega` / `grind`, zero `smtAxiom`); on Track A, integrate Alethe / DRAT / LRAT certificate checking so every `QED` across both tracks carries strictly **`0` trusted external axioms**.
+3. **External Lean 4 Premise Retrieval (`Std` / Real Repositories):**
+   - Extend `lean/TraceTT/Server.lean` with a lightweight premise-retrieval index over external Lean 4 libraries (`Init`/`Std`/user repos) that injects top-$k$ relevant declarations into Zone 1 (`LEARN L0..Lk`) while keeping the frozen 252-token syntax and persistent worker pool (`< 2 GB` RSS) intact.
 
 ---
 
