@@ -140,3 +140,30 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 ### Evaluation & Reporting
 - Pair every baseline directly against `9.71M` (`checkpoints/exp14b_v2_search_and_k4.json`) and `28.4M` (`checkpoints/exp15_scaling_and_search.json`) **Arm B (`BAN` Escalation)** at `B ∈ {16, 64, 256}` with 95% Wilson CIs, exact paired McNemar's tests, `steps-per-solve`, and wall-clock time.
 - Save outcomes to `checkpoints/exp16_classical_baselines.json` and document in `docs/experiments/16_classical_baselines.md`.
+
+---
+
+## 7. ~10M Looped / Recurrent-Depth Transformer Ablation (Matching or Beating `28.4M` Plain at `~10M` Params)
+
+- **Status:** Queued (post-Milestone 6 architecture ablation; zero spec/vocab changes required)
+- **Trigger to revisit:** After [Experiment 15](experiments/15_scaling_sweep.md) (`3M → 9.71M → 28.4M` parameter scaling), to test whether decoupling **serial reasoning depth** from **unique parameter count** via weight-tied recurrent layers captures `28.4M`'s compositional & search-ceiling gains without paying `28.4M`'s over-parameterization penalty on fixed corpora.
+- **Motivation ([Experiment 15](experiments/15_scaling_sweep.md)):**
+  - Experiment 15 revealed a sharp split between **data-to-parameter regularization** and **serial computational depth** on `data/joint_ab_v2/` (`18.60M` unique tokens):
+    - **`9.71M` (`1.92` unique tokens/param) beat `28.4M` (`0.65` tokens/param) on greedy zero-shot transfer** (Lean `105` SFT `52/105` vs. `42/105`, `p = 0.0129`; Track-B OOD `130/180` vs. `120/180`, `p = 0.0020`; GRPO Track-A OOD `78` vs. `69`), because `28.4M` over-specialized onto training idioms (firing `LEARN` prematurely on `47/105` Lean theorems vs. `18/105`) while `val_loss` was nearly flat (`0.0190 → 0.0188`).
+    - **Everywhere `28.4M` (`16l_384d`) *did* beat `9.71M` (`12l_256d`) pointed to deeper serial reasoning / wider hidden state**, not raw memorization: Track-A Disjoint Rung-1 `140` (`67.1% → 76.4%`, `p = 0.0023`), autonomous mid-branch `LEARN` solves (`3 → 10` SFT; `12` pure-`Init.*` under Arm B), Deep `k_fail = 4` anti-copying (`198/200 = 99.0%` and `197/200 = 98.5%`, `0/400` `repeat_wrong`), and `B = 256` Arm B search on Lean `105` (`58/105`, cracking `miniF2F.Algebra` `2/8`) and `ood_bithack_mask_compose` (`27/30` vs. `20/30`).
+  - A **~10M looped / recurrent-depth transformer** (inspired by Universal Transformers, Giannou et al., Geiping et al. *Huginn*, and Saunshi et al. 2025) stays in the `~1.7–1.9` unique tokens/param regularization sweet spot via weight sharing while matching or exceeding `16l_384d`'s width (`d = 384`) and effective depth (`18–26` layers).
+
+### Planned Architecture & Controlled Protocol
+
+1. **Candidate `~10.7M` Recurrent-Depth Preset (`looped_1p_4r_1c_384d` in `python/tracett_lm/model.py`):**
+   - `1` prelude `Plain` block + `4` weight-shared core `Plain` blocks looped `R` times + `1` coda `Plain` block at `d_model = 384, n_heads = 6, d_ff = 1024` (~`10.7M` unique params; `18` effective layers at `R = 4`, `26` at `R = 6`).
+   - Add per-iteration input injection (`h_t <- rmsnorm(h_t + W_inj(x_0))` or simple residual adapter `x_0 + h_t`) and optional loop-step embedding so the recurrent core knows its iteration index without breaking packed-document masking or exact KV-cache parity (`max_diff < 1e-4` CPU unit test).
+   - **KV-Cache Tradeoff Check:** Measure both per-iteration KV cache (exact, `effective_layers` KV entries) and shared-KV / last-loop-KV variants for rollout throughput (`ms/tok`) and VRAM on the 8 GB RTX 2070 SUPER.
+
+2. **Matched SFT + GRPO + Adaptive Test-Time Depth Evaluation:**
+   - **Stage-1 SFT:** Train on identical `data/joint_ab_v2/` (`4,608` steps, `seed = 42`, `block_size = 2048`), comparing fixed `R = 4` vs. randomized loop depth `R ∈ {2, 3, 4}` during training (to unlock test-time depth extrapolation to `R = 6` / `R = 8` on hard post-`BAN` and OOD turns).
+   - **Stage-2 Multi-`BAN` Joint GRPO:** Run the identical `60`-step `joint_ab_ood` GRPO pass (`--forced-fail-prob 0.20 --max-forced-bans 4 --wit-policy latest_1`), noting whether `~10.7M` weights/optimizer states cut GRPO peak VRAM cleanly below `28.4M`'s `3.87 GB`.
+   - **Head-to-Head Matrix (Paired vs. `9.71M` & `28.4M` Plain from Exp 14/14b/15):**
+     * Greedy `k = 1` across Spec 9, Track-A ID `500` / Rung-1 `140` / OOD `180` / Deep `k_fail = 4` (`200`) / Souper `52`, and Track-B ID `500` / OOD `180` / `reach_k4` `100` / Lean `105` (strict `0`-axiom audit + live `LEARN` & `EVAL` rates).
+     * **Inference-Time Depth Scaling (`R = 2 → 4 → 6 → 8`):** Test adaptive depth allocation (low `R` on clean turns, higher `R` on post-`BAN` / OOD turns) alongside compute-matched **Arm B (`BAN` Escalation)** at `B ∈ {16, 64, 256}` — comparing accuracy at matched *parameters* (`~10M`), matched *kernel steps* (`B`), and matched *wall-clock / FLOPs* (`ms/tok`).
+   - *(Note: Pair with Section 3's corpus diversity upgrades — `cost == 0` identities, `Int` `O_SMT` algebra, richer multi-lemma proofs — if testing absolute ceiling lifts beyond the `data/joint_ab_v2/` corpus plateau.)*
