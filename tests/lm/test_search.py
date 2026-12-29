@@ -6,6 +6,7 @@ import torch
 
 from tracett_lm.model import ModelConfig, TraceTTLM
 from tracett_lm.search import (
+    _is_pure_lean_problem,
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
@@ -59,6 +60,8 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
     assert rep_a["num_problems"] == 2
     assert set(rep_a["at_k"].keys()) == {"1", "2"}
     assert set(rep_a["at_budget"].keys()) == {"4", "8"}
+    for key in ("eval_any_rate", "learn_any_rate", "total_dup_ban_count", "problems_per_sec", "peak_vram_gb"):
+        assert key in rep_a
     for o in rep_a["problem_outcomes"]:
         assert "winning_cmd_tokens" in o and "winning_cmds" in o
 
@@ -76,6 +79,8 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
     )
     assert rep_b["arm"] == "ban_escalation"
     assert rep_b["num_problems"] == 2
+    for key in ("eval_any_rate", "learn_any_rate", "total_dup_ban_count", "problems_per_sec", "peak_vram_gb"):
+        assert key in rep_b
     for o in rep_b["problem_outcomes"]:
         assert o["total_steps"] <= 10  # <= max_budget + at most 1 escalation BACK
         assert "winning_cmd_tokens" in o and "winning_cmds" in o
@@ -95,9 +100,21 @@ def test_search_arms_a_b_c_track_a_cpu() -> None:
     )
     assert rep_c["arm"] == "bfs_tree"
     assert rep_c["num_problems"] == 2
+    for key in ("eval_any_rate", "learn_any_rate", "total_dup_ban_count", "problems_per_sec", "peak_vram_gb"):
+        assert key in rep_c
     assert all(o["total_steps"] <= 8 for o in rep_c["problem_outcomes"])
     for o in rep_c["problem_outcomes"]:
         assert "winning_cmd_tokens" in o and "winning_cmds" in o
+
+
+def test_pure_lean_problem_classification() -> None:
+    assert _is_pure_lean_problem({"family": "Init.Data.Nat"}, "lean") is True
+    assert _is_pure_lean_problem({"family": "Init.Core.Prop"}, "lean") is True
+    assert _is_pure_lean_problem({"family": "Init.Data.Int"}, "lean") is True
+    assert _is_pure_lean_problem({"family": "miniF2F.Algebra"}, "lean") is False
+    assert _is_pure_lean_problem({"family": "StateSpace.Inv"}, "lean") is False
+    assert _is_pure_lean_problem({"family": "reach_invariants"}, "lean") is False
+    assert _is_pure_lean_problem({"family": "Init.Data.Nat"}, "track_a") is False
 
 
 def test_search_arms_a_b_c_lean_cpu() -> None:

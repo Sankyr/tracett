@@ -590,6 +590,9 @@ def evaluate_forced_recovery_condition(
     by_family: dict[str, list[list[EpisodeRollout]]] = {}
     reproposed_wrong_eps = 0
     emitted_back_eps = 0
+    eval_eps = 0
+    wit_eval_eps = 0
+    eval_solved_eps = 0
     total_eps = 0
     outcomes: list[dict[str, Any]] = []
 
@@ -624,20 +627,34 @@ def evaluate_forced_recovery_condition(
                 for ws in wrong_list
             }
             any_reproposed = False
+            any_eval = False
+            any_wit_eval = False
             for ep in g:
                 total_eps += 1
                 if ep.had_back:
                     emitted_back_eps += 1
                 reproposed = False
-                if wrong_norms:
-                    for turn in ep.turns:
-                        cmd_txt = tracett_core.py_detokenize(turn.cmd_tokens).strip()
-                        if cmd_txt in wrong_norms:
-                            reproposed = True
-                            break
+                ep_eval = False
+                ep_wit_eval = False
+                for turn in ep.turns:
+                    cmd_txt = tracett_core.py_detokenize(turn.cmd_tokens).strip()
+                    if wrong_norms and cmd_txt in wrong_norms:
+                        reproposed = True
+                    if cmd_txt.startswith("EVAL "):
+                        ep_eval = True
+                        if cmd_txt.startswith("EVAL (L0") or cmd_txt.startswith("EVAL (run"):
+                            ep_wit_eval = True
                 if reproposed:
                     reproposed_wrong_eps += 1
                     any_reproposed = True
+                if ep_eval:
+                    eval_eps += 1
+                    any_eval = True
+                    if ep.succeeded:
+                        eval_solved_eps += 1
+                if ep_wit_eval:
+                    wit_eval_eps += 1
+                    any_wit_eval = True
             if return_outcomes:
                 outcomes.append(
                     {
@@ -648,6 +665,8 @@ def evaluate_forced_recovery_condition(
                         "k": len(g),
                         "e_term_count": sum(ep.e_term_count for ep in g),
                         "reproposed_wrong": any_reproposed,
+                        "used_eval": any_eval,
+                        "used_wit_eval": any_wit_eval,
                         "peak_prompt_tokens": max(ep.peak_prompt_tokens for ep in g),
                     }
                 )
@@ -666,6 +685,11 @@ def evaluate_forced_recovery_condition(
     report["reproposed_wrong_rate"] = reproposed_wrong_eps / float(max(1, total_eps))
     report["reproposed_wrong_eps"] = reproposed_wrong_eps
     report["emitted_back_rate"] = emitted_back_eps / float(max(1, total_eps))
+    report["eval_eps"] = eval_eps
+    report["eval_rate"] = eval_eps / float(max(1, total_eps))
+    report["wit_eval_eps"] = wit_eval_eps
+    report["wit_eval_rate"] = wit_eval_eps / float(max(1, total_eps))
+    report["eval_solved_eps"] = eval_solved_eps
     report["elapsed_s"] = round(elapsed_s, 2)
     report["episodes_per_sec"] = round(total_eps / max(1e-6, elapsed_s), 2)
     report["peak_vram_gb"] = round(peak_vram_gb, 3)

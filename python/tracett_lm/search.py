@@ -45,15 +45,20 @@ from tracett_lm.grpo import (
     BACK_ID,
     BAN_ID,
     BOS_ID,
+    EVAL_ID,
     FAIL_ID,
     FOCUS_ID,
+    LEARN_ID,
     NEWLINE_ID,
     PAD_ID,
     Z3_ID,
     _sample_from_masked_logits,
     collect_batched_rollouts,
 )
-from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
+from tracett_lm.lean_bench_transfer import (
+    LEAN_INIT_TRANSFER_BENCHMARK,
+    PURE_LEAN_TRANSFER_FAMILIES,
+)
 from tracett_lm.model import TraceTTLM
 from tracett_lm.sft import load_checkpoint
 from tracett_lm.ablations import wilson_ci
@@ -66,8 +71,35 @@ DEFAULT_K_LADDER: tuple[int, ...] = (1, 4, 16, 64)
 def _is_pure_lean_problem(prob: dict[str, Any], backend: str) -> bool:
     if backend != "lean":
         return False
-    fam_l = str(prob.get("family", "")).lower()
-    return not ("reach" in fam_l or "statespace" in fam_l or "inv" in fam_l)
+    fam = str(prob.get("family", ""))
+    if fam in PURE_LEAN_TRANSFER_FAMILIES:
+        return True
+    fam_l = fam.lower()
+    return not (
+        "reach" in fam_l
+        or "statespace" in fam_l
+        or "inv" in fam_l
+        or "minif2f" in fam_l
+        or "algebra" in fam_l
+    )
+
+
+def _winning_cmd_flags(winning_cmds: list[str] | None) -> tuple[bool, bool, bool]:
+    """Return `(used_eval, used_wit_probe, used_learn)` for a winning command sequence."""
+    if not winning_cmds:
+        return False, False, False
+    used_eval = False
+    used_wit_probe = False
+    used_learn = False
+    for c in winning_cmds:
+        cs = c.strip()
+        if cs.startswith("EVAL "):
+            used_eval = True
+            if cs.startswith("EVAL (L0") or cs.startswith("EVAL (run"):
+                used_wit_probe = True
+        elif cs.startswith("LEARN "):
+            used_learn = True
+    return used_eval, used_wit_probe, used_learn
 
 
 def _summarize_budget_outcomes(
@@ -75,6 +107,7 @@ def _summarize_budget_outcomes(
     *,
     budgets: tuple[int, ...] = DEFAULT_BUDGETS,
     elapsed_s: float = 0.0,
+    peak_vram_gb: float = 0.0,
 ) -> dict[str, Any]:
     """Summarize exact solve rates, 95% Wilson CIs, and compute efficiency at every budget `B`."""
     n = len(outcomes)
@@ -95,6 +128,39 @@ def _summarize_budget_outcomes(
     total_gen_tokens = sum(int(o["total_gen_tokens"]) for o in outcomes)
     solved_steps = [int(o["steps_to_solve"]) for o in outcomes if o["passed"]]
     pure_axioms = sum(int(o.get("pure_tracked_axioms", 0)) for o in outcomes if o["passed"])
+    pure_total = sum(1 for o in outcomes if o.get("pure_lean", False))
+    pure_passed_0ax = sum(
+        1
+        for o in outcomes
+        if o.get("pure_lean", False) and o["passed"] and int(o.get("pure_tracked_axioms", 0)) == 0
+    )
+
+    eval_any_problems = sum(1 for o in outcomes if int(o.get("eval_calls", 0)) > 0)
+    learn_any_problems = sum(1 for o in outcomes if int(o.get("learn_calls", 0)) > 0)
+    total_eval_calls = sum(int(o.get("eval_calls", 0)) for o in outcomes)
+    total_learn_calls = sum(int(o.get("learn_calls", 0)) for o in outcomes)
+    total_dup_ban_count = sum(int(o.get("dup_ban_count", 0)) for o in outcomes)
+    dup_ban_problems = sum(1 for o in outcomes if int(o.get("dup_ban_count", 0)) > 0)
+
+    solved_with_eval = 0
+    solved_with_wit_probe = 0
+    solved_with_learn = 0
+    for o in outcomes:
+        if o["passed"]:
+            ue, uwp, ul = _winning_cmd_flags(o.get("winning_cmds"))
+            o["solved_used_eval"] = ue
+            o["solved_used_wit_probe"] = uwp
+            o["solved_used_learn"] = ul
+            if ue:
+                solved_with_eval += 1
+            if uwp:
+                solved_with_wit_probe += 1
+            if ul:
+                solved_with_learn += 1
+        else:
+            o["solved_used_eval"] = False
+            o["solved_used_wit_probe"] = False
+            o["solved_used_learn"] = False
 
     by_fam: dict[str, list[dict[str, Any]]] = {}
     for o in outcomes:
@@ -117,7 +183,24 @@ def _summarize_budget_outcomes(
         "avg_steps_solved": round(sum(solved_steps) / max(1, len(solved_steps)), 2) if solved_steps else 0.0,
         "total_gen_tokens": total_gen_tokens,
         "pure_tracked_axioms": pure_axioms,
+        "pure_lean_total": pure_total,
+        "pure_lean_passed_0ax": pure_passed_0ax,
+        "eval_any_problems": eval_any_problems,
+        "eval_any_rate": round(eval_any_problems / max(1, n), 6),
+        "total_eval_calls": total_eval_calls,
+        "solved_with_eval": solved_with_eval,
+        "solved_with_wit_probe": solved_with_wit_probe,
+        "learn_any_problems": learn_any_problems,
+        "learn_any_rate": round(learn_any_problems / max(1, n), 6),
+        "total_learn_calls": total_learn_calls,
+        "solved_with_learn": solved_with_learn,
+        "total_dup_ban_count": total_dup_ban_count,
+        "dup_ban_problems": dup_ban_problems,
+        "dup_ban_rate": round(dup_ban_problems / max(1, n), 6),
         "elapsed_s": round(elapsed_s, 2),
+        "problems_per_sec": round(n / max(1e-6, elapsed_s), 3),
+        "steps_per_sec": round(total_steps / max(1e-6, elapsed_s), 2),
+        "peak_vram_gb": round(peak_vram_gb, 3),
         "problem_outcomes": outcomes,
     }
 
@@ -279,6 +362,9 @@ def run_arm_a_best_of_n(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run staged Parallel Best-of-N (`k in k_ladder`), short-circuiting per problem on QED."""
+    device_obj = torch.device(device)
+    if device_obj.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device_obj)
     t0 = time.time()
     max_k = max(k_ladder)
     max_budget = max(budgets)
@@ -287,11 +373,15 @@ def run_arm_a_best_of_n(
         {
             "id": p["id"],
             "family": p["family"],
+            "pure_lean": _is_pure_lean_problem(p, backend),
             "passed": False,
             "attempt_solved": None,
             "steps_to_solve": None,
             "total_steps": 0,
             "total_gen_tokens": 0,
+            "eval_calls": 0,
+            "learn_calls": 0,
+            "dup_ban_count": 0,
             "pure_tracked_axioms": 0,
             "winning_cmd_tokens": None,
             "winning_cmds": None,
@@ -352,6 +442,13 @@ def run_arm_a_best_of_n(
                     ep_toks = sum(len(t.cmd_tokens) for t in ep.turns)
                     st["total_steps"] += ep_steps
                     st["total_gen_tokens"] += ep_toks
+                    st["eval_calls"] += sum(
+                        1 for t in ep.turns if t.cmd_tokens and t.cmd_tokens[0] == EVAL_ID
+                    )
+                    st["learn_calls"] += sum(
+                        1 for t in ep.turns if t.cmd_tokens and t.cmd_tokens[0] == LEARN_ID
+                    )
+                    st["dup_ban_count"] += int(ep.dup_ban_count)
                     valid_solve = ep.succeeded and (not pure_lean or ep.tracked_axiom_count == 0)
                     if valid_solve and (not stop_at_budget or st["total_steps"] <= max_budget):
                         st["passed"] = True
@@ -373,7 +470,12 @@ def run_arm_a_best_of_n(
 
     # Compute exact pass@k stats alongside budget stats
     elapsed_s = time.time() - t0
-    rep = _summarize_budget_outcomes(state, budgets=budgets, elapsed_s=elapsed_s)
+    peak_vram_gb = (
+        torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
+    )
+    rep = _summarize_budget_outcomes(
+        state, budgets=budgets, elapsed_s=elapsed_s, peak_vram_gb=peak_vram_gb
+    )
     n = len(state)
     at_k: dict[str, Any] = {}
     for k in sorted(set(k_ladder)):
@@ -417,16 +519,16 @@ def _make_session(
     return sess
 
 
-def _try_escalate_root_ban(sess: Any, *, backend: str) -> tuple[bool, int, list[list[int]]]:
+def _try_escalate_root_ban(sess: Any, *, backend: str) -> tuple[bool, int, list[list[int]], str | None]:
     """Attempt a clean root `BACK` to compress a stalled Zone-3 branch into a Zone-2 `BAN` tombstone.
 
-    Returns `(produced_ban, extra_kernel_steps_used, executed_cmd_tokens)`.
+    Returns `(produced_ban, extra_kernel_steps_used, executed_cmd_tokens, ban_reply_text)`.
     """
     if sess.terminated or sess.succeeded:
-        return False, 0, []
+        return False, 0, [], None
     raw = sess.snapshot_tokens()
     if raw and raw[-1] == Z3_ID:
-        return False, 0, []
+        return False, 0, [], None
     candidates = ("BACK @0", "BACK ?0") if backend == "track_a" else ("BACK ?1", "BACK ?0", "BACK ?2")
     steps_used = 0
     executed_cmds: list[list[int]] = []
@@ -446,8 +548,8 @@ def _try_escalate_root_ban(sess: Any, *, backend: str) -> tuple[bool, int, list[
         steps_used += 1
         executed_cmds.append(toks)
         if rep_txt.startswith("BAN"):
-            return True, steps_used, executed_cmds
-    return False, steps_used, executed_cmds
+            return True, steps_used, executed_cmds, rep_txt
+    return False, steps_used, executed_cmds, None
 
 
 def run_arm_b_ban_escalation(
@@ -468,9 +570,11 @@ def run_arm_b_ban_escalation(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run batched Cross-Attempt `BAN` Escalation search up to `max(budgets)` kernel steps."""
+    device_obj = torch.device(device)
+    if device_obj.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device_obj)
     t0 = time.time()
     max_budget = max(budgets)
-    device_obj = torch.device(device)
     cpu_gen = torch.Generator(device="cpu")
     cpu_gen.manual_seed(int(seed))
 
@@ -502,6 +606,10 @@ def run_arm_b_ban_escalation(
                         "total_steps": 0,
                         "total_gen_tokens": 0,
                         "ban_escalations": 0,
+                        "eval_calls": 0,
+                        "learn_calls": 0,
+                        "dup_ban_count": 0,
+                        "seen_bans": set(),
                         "passed": False,
                         "steps_to_solve": None,
                         "pure_tracked_axioms": 0,
@@ -545,7 +653,16 @@ def run_arm_b_ban_escalation(
                     tr, cmd_toks = pair
                     sess = tr["sess"]
                     tr["total_gen_tokens"] += len(cmd_toks) + 1
-                    sess.step_tokens(cmd_toks)
+                    if cmd_toks and cmd_toks[0] == EVAL_ID:
+                        tr["eval_calls"] += 1
+                    elif cmd_toks and cmd_toks[0] == LEARN_ID:
+                        tr["learn_calls"] += 1
+                    _, rep_txt = sess.step_tokens(cmd_toks)
+                    if rep_txt.startswith("BAN"):
+                        if rep_txt in tr["seen_bans"]:
+                            tr["dup_ban_count"] += 1
+                        else:
+                            tr["seen_bans"].add(rep_txt)
                     tr["session_cmds"].append(list(cmd_toks))
                     tr["total_steps"] += 1
                     tr["turns_in_attempt"] += 1
@@ -578,12 +695,17 @@ def run_arm_b_ban_escalation(
                         tr["attempt_idx"] += 1
                         tr["turns_in_attempt"] = 0
                         if not sess.terminated and not sess.succeeded:
-                            got_ban, extra, esc_cmds = _try_escalate_root_ban(sess, backend=backend)
+                            got_ban, extra, esc_cmds, ban_txt = _try_escalate_root_ban(sess, backend=backend)
                             tr["total_steps"] += extra
                             tr["session_cmds"].extend(esc_cmds)
                             if got_ban:
                                 tr["ban_escalations"] += 1
                                 tr["bans_in_session"] += 1
+                                if ban_txt is not None:
+                                    if ban_txt in tr["seen_bans"]:
+                                        tr["dup_ban_count"] += 1
+                                    else:
+                                        tr["seen_bans"].add(ban_txt)
                         cur_bans = list(sess.snapshot_tokens()).count(BAN_ID)
                         if (
                             sess.terminated
@@ -604,6 +726,7 @@ def run_arm_b_ban_escalation(
                                 )
                                 tr["session_cmds"] = []
                                 tr["bans_in_session"] = 0
+                                tr["seen_bans"] = set()
 
                 if backend == "lean" and len(active) > 1:
                     with ThreadPoolExecutor(max_workers=min(4, len(active))) as pool:
@@ -617,11 +740,15 @@ def run_arm_b_ban_escalation(
                     {
                         "id": tr["prob"]["id"],
                         "family": tr["prob"]["family"],
+                        "pure_lean": tr["pure_lean"],
                         "passed": tr["passed"],
                         "steps_to_solve": tr["steps_to_solve"],
                         "total_steps": tr["total_steps"],
                         "total_gen_tokens": tr["total_gen_tokens"],
                         "ban_escalations": tr["ban_escalations"],
+                        "eval_calls": tr["eval_calls"],
+                        "learn_calls": tr["learn_calls"],
+                        "dup_ban_count": tr["dup_ban_count"],
                         "pure_tracked_axioms": tr["pure_tracked_axioms"],
                         "winning_cmd_tokens": tr["winning_cmd_tokens"],
                         "winning_cmds": tr["winning_cmds"],
@@ -630,7 +757,12 @@ def run_arm_b_ban_escalation(
     finally:
         raw_model.train(was_training)
 
-    rep = _summarize_budget_outcomes(all_outcomes, budgets=budgets, elapsed_s=time.time() - t0)
+    peak_vram_gb = (
+        torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
+    )
+    rep = _summarize_budget_outcomes(
+        all_outcomes, budgets=budgets, elapsed_s=time.time() - t0, peak_vram_gb=peak_vram_gb
+    )
     rep["arm"] = "ban_escalation"
     rep["total_ban_escalations"] = sum(int(o["ban_escalations"]) for o in all_outcomes)
     return rep
@@ -671,9 +803,11 @@ def run_arm_c_bfs_tree(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run GPU-batched Verifier-Pruned Log-Prob-Guided Best-First Tree Search up to `max(budgets)`."""
+    device_obj = torch.device(device)
+    if device_obj.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device_obj)
     t0 = time.time()
     max_budget = max(budgets)
-    device_obj = torch.device(device)
     cpu_gen = torch.Generator(device="cpu")
     cpu_gen.manual_seed(int(seed))
 
@@ -711,6 +845,9 @@ def run_arm_c_bfs_tree(
                         "total_gen_tokens": 0,
                         "nodes_expanded": 0,
                         "pruned_fails": 0,
+                        "eval_calls": 0,
+                        "learn_calls": 0,
+                        "dup_ban_count": 0,
                         "passed": False,
                         "steps_to_solve": None,
                         "pure_tracked_axioms": 0,
@@ -804,7 +941,14 @@ def run_arm_c_bfs_tree(
                             wit_policy=wit_policy,
                             max_turns=max_depth + 32,
                         )
+                        if c_toks and c_toks[0] == EVAL_ID:
+                            tr["eval_calls"] += 1
+                        elif c_toks and c_toks[0] == LEARN_ID:
+                            tr["learn_calls"] += 1
+                        pre_snap_txt = csess.snapshot_text()
                         rep_raw, rep_txt = csess.step_tokens(c_toks)
+                        if rep_txt.startswith("BAN") and rep_txt in pre_snap_txt:
+                            tr["dup_ban_count"] += 1
                         tr["total_steps"] += 1
 
                         valid_solve = csess.succeeded and (
@@ -883,12 +1027,16 @@ def run_arm_c_bfs_tree(
                     {
                         "id": tr["prob"]["id"],
                         "family": tr["prob"]["family"],
+                        "pure_lean": tr["pure_lean"],
                         "passed": tr["passed"],
                         "steps_to_solve": tr["steps_to_solve"],
                         "total_steps": tr["total_steps"],
                         "total_gen_tokens": tr["total_gen_tokens"],
                         "nodes_expanded": tr["nodes_expanded"],
                         "pruned_fails": tr["pruned_fails"],
+                        "eval_calls": tr["eval_calls"],
+                        "learn_calls": tr["learn_calls"],
+                        "dup_ban_count": tr["dup_ban_count"],
                         "pure_tracked_axioms": tr["pure_tracked_axioms"],
                         "winning_cmd_tokens": tr["winning_cmd_tokens"],
                         "winning_cmds": tr["winning_cmds"],
@@ -897,7 +1045,12 @@ def run_arm_c_bfs_tree(
     finally:
         raw_model.train(was_training)
 
-    rep = _summarize_budget_outcomes(all_outcomes, budgets=budgets, elapsed_s=time.time() - t0)
+    peak_vram_gb = (
+        torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
+    )
+    rep = _summarize_budget_outcomes(
+        all_outcomes, budgets=budgets, elapsed_s=time.time() - t0, peak_vram_gb=peak_vram_gb
+    )
     rep["arm"] = "bfs_tree"
     rep["branch_factor"] = branch_factor
     rep["total_pruned_fails"] = sum(int(o["pruned_fails"]) for o in all_outcomes)

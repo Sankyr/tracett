@@ -7,6 +7,7 @@
 - `v2` Joint SFT: `checkpoints/sft_joint_ab_v2_plain_12l_256d.pt` (`Plain 12l_256d`, `9.71M` params, `4,608` steps / `8` epochs on `data/joint_ab_v2/`, `best_val_loss = 0.0190`, `46m 36s`, `2.38 GB` VRAM)
 - `v2` Joint GRPO Flagship: `checkpoints/grpo_joint_ab_v2_plain_12l_256d.pt` (`60` steps = `2,880` live episodes, `--curriculum joint_ab_ood --wit-policy latest_1 --forced-fail-prob 0.25`, `31m 56s`, `1.85 GB` peak VRAM)  
 **Results JSONs:** `checkpoints/exp14_powered_transfer.json`, `checkpoints/exp14_phase63_results.json`, `checkpoints/grpo_joint_ab_v2_log.json`  
+**Follow-Up Verification:** See [Experiment 14b — `grpo_joint_ab_v2` Deep `k_fail = 4` Guardrail & Compute-Matched Test-Time Search](14b_v2_search_and_k4.md) (`97.0%–98.0%` Track-A Deep `k_fail = 4`, **`91/180 = 50.6%`** Track-A OOD Arm B beating `Best-of-N` at `p = 0.0391`, **`57/105 = 54.3%`** Lean `105` with `0` pure axioms, **`12/52 = 23.1%`** Souper `52`).  
 **Key Code & Tests:** [`lean/TraceTT/Server.lean`](../../lean/TraceTT/Server.lean), [`python/tracett_lm/lean_bench_transfer.py`](../../python/tracett_lm/lean_bench_transfer.py), [`python/tracett_lm/souper_transfer.py`](../../python/tracett_lm/souper_transfer.py), [`python/tracett_lm/eval_phase63.py`](../../python/tracett_lm/eval_phase63.py), [`tests/lm/test_phase63_datagen_and_benchmarks.py`](../../tests/lm/test_phase63_datagen_and_benchmarks.py)
 
 ---
