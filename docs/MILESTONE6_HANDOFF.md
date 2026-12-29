@@ -38,7 +38,8 @@
 | `checkpoints/grpo_joint_ab_plain_12l_256d.pt` | **Flagship 9.71M Joint A+B GRPO checkpoint (Phase 6.1 / Exp 12)** — 9/9 Spec (`0%` `E_TERM`), 97.4% Track-A ID, 80.7% Track-A Rung-1 record, 17.8% Track-A OOD, 97.5% Track-A `k_fail=4`, 95.4% Track-B ID, 80.0% Lean Init 30 (`0` axioms on pure proofs) |
 | `checkpoints/sft_joint_ab_plain_12l_256d.pt` | Stage-1 Joint A+B SFT baseline (Exp 11, 9/9 Spec, 83.3% Lean Init 30) |
 | `checkpoints/sft_v2_plain_12l_256d.pt` | Matched Track-A `Plain` specialist SFT baseline (Exp 08) |
-| `checkpoints/sft_track_b_plain_12l_256d.pt` | Matched Track-B `Plain` specialist SFT baseline (Exp 09) |
+| `checkpoints/sft_track_b_plain_12l_256d.pt` | Matched Track-B `Plain` specialist SFT baseline (`1,600` steps, Exp 09) |
+| `checkpoints/sft_track_b_plain_stepmatched.pt` | **Step-matched Track-B `Plain` SFT control (`3,920` steps, Exp 13b)** — `21/30` Lean `Init` 30 (`0` axioms), `95.8%` Track-B ID, `50.0%` Track-B OOD; reuse as baseline on Phase 6.3 `100+` Lean benchmark |
 | `checkpoints/grpo_v3_ood_curriculum.pt` | Track-A Stage-2 GRPO reference (`MUDD+XSA`, Exp 04/07) |
 | `checkpoints/grpo_track_b_plain_12l_256d.pt` | Track-B Stage-2 GRPO `Plain` specialist (Exp 10) |
 | `checkpoints/exp05..exp11*.json` | Cached per-problem boolean outcomes, Wilson CIs, & paired McNemar stats for direct apples-to-apples reuse |
@@ -84,7 +85,7 @@
 
 ---
 
-### Phase 6.2 — Test-Time Compute Scaling & Verifier-Guided Search (`Experiment 13`)
+### Phase 6.2 — Test-Time Compute Scaling & Verifier-Guided Search (`Experiment 13`) *(Complete — `0df6ef5`)*
 **Goal:** Quantify how far **test-time compute + formal verifier search** pushes our ~9.71M flagship model on the hardest unsaturated OOD benchmarks—and directly test whether **cross-branch `BAN` tombstone sharing** outperforms independent parallel Best-of-N at matched compute budgets.
 
 1. **Build `python/tracett_lm/search.py` (with fast CPU unit tests in `tests/lm/test_search.py`):**
@@ -102,7 +103,7 @@
 
 ---
 
-### Phase 6.2b — Reviewer Control Experiments (`Experiment 13b`, per `docs/REVIEW_CRITIQUES.md` #1 & #2)
+### Phase 6.2b — Reviewer Control Experiments (`Experiment 13b`, per `docs/REVIEW_CRITIQUES.md` #1 & #2) *(Complete — `c306a27`)*
 **Goal:** Close the two sharpest methodological objections before scaling to Phase 6.3–6.4 (does **not** invalidate Phase 6.2 search results; runs cleanly right after `exp13_test_time_search.json`).
 
 1. **Unmasked-Decoding Sanity Check (~3–5 min eval-only, Critique #2):**
@@ -114,7 +115,7 @@
    - Evaluate head-to-head on **Real Lean 4 `Init` 30**, **Track-B Frozen ID `500`**, and **Track-B Frozen OOD `180`** with 95% Wilson CIs and exact paired McNemar's tests against both `sft_track_b_plain` (`14/30`) and `sft_joint_ab` (`25/30`).
    - **Verdict rule:** Staying near `~47%–55%` on Lean `Init` 30 causally confirms cross-domain symbolic transfer; jumping near `~80%` isolates under-training/regularization as the driver and calibrates Phase 6.4's step budget.
 
-**Exit Gate 6.2b:** Published Masked vs. Unmasked table + causal verdict on the `+36.6%` Track A → Lean `Init` 30 jump in `docs/experiments/13b_reviewer_controls.md` (or merged into `docs/REPORT.md`).
+**Exit Gate 6.2b:** Published Masked vs. Unmasked table + causal verdict on the `+36.6%` Track A → Lean `Init` 30 jump in [`docs/experiments/13b_reviewer_controls.md`](experiments/13b_reviewer_controls.md) *(Completed: `0/1,149` unmasked discordant pairs on Spec+ID+Rung-1, `22/30` vs `24/30` on Lean `Init` 30; step-matched `3,920`-step Track-B hit `21/30` vs `14/30` at `1,600` steps `p=0.0391`, leaving a directional `4–0` `+13.3%` Joint A+B advantage `25/30` vs `21/30`, `p=0.125` at `n=30` to test at higher power in Phase 6.3)*.
 
 ---
 
@@ -134,11 +135,14 @@
      * **Chained / nested `EVAL` idioms:** Seed a small fraction of 2-step chained or nested `EVAL` computations on ID expressions so the model isn't locked to single binary `EVAL (op c1 c2)` folds when confronting unseen multi-constant OOD / LLVM-Souper expressions.
 4. **Expanded Unmodified External Benchmarks (Strictly Disjoint from Training, Critique #3.3):**
    - **Track B (`python/tracett_lm/lean_bench_transfer.py` → `100+` theorems):** Expand from `30` → **`100+` real theorems** across `Init.Core.Prop` (incl. `Iff`, `And`/`Or` assoc/comm/distrib), `Init.Data.Nat` (`add_comm`, `mul_comm`, `left_distrib`, `add_left_cancel`, order lemmas), `Init.Data.List` (`append_assoc`, `length_map`, `map_append`, `reverse_append`, `reverse_reverse`), `Init.Data.Int`, and a curated **`miniF2F` algebra/inequality slice** (verified 100% by `verify_lean_transfer_benchmark()`, with strict zero-axiom audit on all pure-kernel proofs).
+   - **Immediate Powered Step-Matched Transfer Check (Exp 13b Follow-Up, ~2 min GPU eval):** As soon as `lean_bench_transfer.py` (`100+`) is verified (before training `v2`), evaluate existing `checkpoints/sft_track_b_plain_stepmatched.pt` (`3,920` steps) head-to-head against `checkpoints/sft_joint_ab_plain_12l_256d.pt` (`3,920` steps) on the full `100+` Lean benchmark (with 95% Wilson CIs, exact paired McNemar's test, and zero-axiom audit) to settle Experiment 13b's residual `+13.3%` (`4–0`, `p=0.125` at `n=30`) step-matched Joint A+B transfer signal with full statistical power.
    - **Track A (`python/tracett_lm/souper_transfer.py` → `50+` real compiler targets):** Curate `50+` real **LLVM InstCombine / Souper bitvector superoptimization** identities (`BV8`/`BV16`/`BV32`/`BV64`: Hacker's Delight identities, sign/zero-extension merges, shift-mask collapses, overflow-free average `(x & y) + ((x ^ y) >> 1)`, popcount/bit-isolation tricks, saturating clamps) with strict `(Lt (cost @0) Nk)` bounds verified by `tracett_core.Session(backend="track_a")`.
 5. **Train `v2` Joint A+B Checkpoint (`sft_joint_ab_v2_plain_12l_256d.pt` + GRPO) & Evaluate (`Experiment 14`):**
-   - Measure live mid-branch `LEARN` invention rate, live witness-driven `EVAL (L0 <wit>)` recovery rate, `ood_double_unfold_nat` unlock (`0/30 → ?`), `ood_triple_const_fold` zero-shot transfer, `reach_k4` recovery (`61% → >= 85%`), `100+` Lean `Init`/`miniF2F` pass@1/pass@16 (zero-axiom audited), and `50+` LLVM/Souper transfer pass@1/pass@16!
+   - **Step-budget & capacity discipline (from Exp 13b Control 2):** Because Control 2 proved zero-shot Lean transfer continues climbing sharply (`14/30 → 21/30`, `p=0.0391`) well past ID `val_loss` saturation, budget **at least `~4,000–5,000` optimizer steps** (`~10` balanced epochs on the expanded `v2` joint corpus, `warmup_steps = 300–400`) rather than stopping early at `1,600–2,000` steps. Keep the new `v2` additions compact and monitor **Track-B Frozen OOD `180`** (especially `ood_list_len_concat_assoc`, where `9.71M` Joint `v1` dipped `30/30 → 18/30` vs. step-matched Track-B `30/30`) to track shared `9.71M` capacity headroom ahead of Phase 6.4's `28M` scaling sweep.
+   - **Evaluation matrix:** Measure live mid-branch `LEARN` invention rate, live witness-driven `EVAL (L0 <wit>)` recovery rate, `ood_double_unfold_nat` unlock (`0/30 → ?`), `ood_triple_const_fold` zero-shot transfer, Track-B Frozen OOD `180`, `reach_k4` recovery (`61% → >= 85%`), `100+` Lean `Init`/`miniF2F` `pass@1`/`pass@16` (zero-axiom audited, including `sft_track_b_plain_stepmatched.pt` baseline), and `50+` LLVM/Souper transfer `pass@1`/`pass@16`.
+   - **Unmasked (`--no-mask`) external spot-check (~1–2 min, from Exp 13b Control 1):** Run one greedy `use_mask=False` pass of the `v2` flagship on the `100+` Lean and `50+` Souper suites to verify `LEARN` and external BV syntax mastery without `mask.rs`.
 
-**Exit Gate 6.3:** Model autonomously invents and reuses `LEARN L1` helper lemmas in Zone 2 to close `Nat.add_comm`-class theorems, unlocks `ood_double_unfold_nat`, achieves `ff_seeded > 0` on Lean GRPO steps with `reach_k4 >= 85%`, and reports audited transfer metrics on `100+` Lean 4 theorems and `50+` LLVM/Souper targets.
+**Exit Gate 6.3:** Model autonomously invents and reuses `LEARN L1` helper lemmas in Zone 2 to close `Nat.add_comm`-class theorems, unlocks `ood_double_unfold_nat`, achieves `ff_seeded > 0` on Lean GRPO steps with `reach_k4 >= 85%`, and reports audited transfer metrics (including step-matched Track-B baseline + `--no-mask` spot-check) on `100+` Lean 4 theorems and `50+` LLVM/Souper targets.
 
 ---
 
