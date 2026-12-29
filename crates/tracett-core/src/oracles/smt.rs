@@ -1038,14 +1038,30 @@ impl<'a> SmtEncoder<'a> {
     }
 }
 
-/// Solve `target_prop : Prop` via Z3 `O_SMT` (Spec Sections 4.8 & 5.5).
-pub fn solve_smt(
+/// Encoded SMT-LIB2 obligation produced from a Track-A/Track-B `Prop` goal.
+///
+/// Separating formula encoding (`encode_smt_query`) from solver invocation
+/// (`run_z3_check_and_model`) provides a clean seam for Phase 7.4 proof-carrying
+/// export (`bv_decide` / Alethe / LRAT certification).
+#[derive(Debug, Clone)]
+pub struct EncodedSmtQuery {
+    pub script: String,
+    pub query_vars: Vec<String>,
+    pub queried_ctxs: Vec<(usize, FType, Vec<String>)>,
+    pub peeled_pi_types: Vec<FType>,
+    pub peeled_pi_names: Vec<Vec<String>>,
+    pub has_unencoded_ctx: bool,
+    pub used_uf: bool,
+}
+
+/// Encode `target_prop : Prop` into a self-contained SMT-LIB2 script and model query metadata.
+pub fn encode_smt_query(
     target_prop: &CoreTerm,
     lemmas: &BTreeMap<usize, Binding>,
     slots: &BTreeMap<usize, Binding>,
     ctx_types: &[CoreTerm],
     timeout_ms: u32,
-) -> Result<SmtOutcome, ErrCode> {
+) -> Result<EncodedSmtQuery, ErrCode> {
     let mut enc = SmtEncoder::new(lemmas, slots, ctx_types);
 
     // 1. Classify context variables `$0..$(d-1)`
@@ -1189,7 +1205,27 @@ pub fn solve_smt(
     }
     script.push_str("(check-sat)\n");
 
-    let (status, model_text) = run_z3_check_and_model(&script, &query_vars, timeout_ms)?;
+    Ok(EncodedSmtQuery {
+        script,
+        query_vars,
+        queried_ctxs,
+        peeled_pi_types,
+        peeled_pi_names,
+        has_unencoded_ctx,
+        used_uf: enc.used_uf,
+    })
+}
+
+/// Solve `target_prop : Prop` via Z3 `O_SMT` (Spec Sections 4.8 & 5.5).
+pub fn solve_smt(
+    target_prop: &CoreTerm,
+    lemmas: &BTreeMap<usize, Binding>,
+    slots: &BTreeMap<usize, Binding>,
+    ctx_types: &[CoreTerm],
+    timeout_ms: u32,
+) -> Result<SmtOutcome, ErrCode> {
+    let encoded = encode_smt_query(target_prop, lemmas, slots, ctx_types, timeout_ms)?;
+    let (status, model_text) = run_z3_check_and_model(&encoded.script, &encoded.query_vars, timeout_ms)?;
 
     match status.as_str() {
         "unsat" => Ok(SmtOutcome::Unsat),
@@ -1197,7 +1233,7 @@ pub fn solve_smt(
             let vals = parse_get_value(&model_text);
             let mut wit = Vec::new();
 
-            for (j, ft, names) in &queried_ctxs {
+            for (j, ft, names) in &encoded.queried_ctxs {
                 let mut pos = 0;
                 if let Some(v) = reconstruct_smt_fval(ft, names, &vals, &mut pos) {
                     wit.push(WitItem {
@@ -1206,8 +1242,13 @@ pub fn solve_smt(
                     });
                 }
             }
-            let m = peeled_pi_types.len();
-            for (pi_idx, (ft, names)) in peeled_pi_types.iter().zip(peeled_pi_names.iter()).enumerate() {
+            let m = encoded.peeled_pi_types.len();
+            for (pi_idx, (ft, names)) in encoded
+                .peeled_pi_types
+                .iter()
+                .zip(encoded.peeled_pi_names.iter())
+                .enumerate()
+            {
                 let mut pos = 0;
                 if let Some(v) = reconstruct_smt_fval(ft, names, &vals, &mut pos) {
                     wit.push(WitItem {
@@ -1217,10 +1258,16 @@ pub fn solve_smt(
                 }
             }
 
-            if !has_unencoded_ctx && !enc.used_uf {
-                Ok(SmtOutcome::Refuted { wit, peeled_pi_types })
+            if !encoded.has_unencoded_ctx && !encoded.used_uf {
+                Ok(SmtOutcome::Refuted {
+                    wit,
+                    peeled_pi_types: encoded.peeled_pi_types,
+                })
             } else if !wit.is_empty() {
-                Ok(SmtOutcome::Counterexample { wit, peeled_pi_types })
+                Ok(SmtOutcome::Counterexample {
+                    wit,
+                    peeled_pi_types: encoded.peeled_pi_types,
+                })
             } else {
                 Err(ErrCode::Unsup)
             }

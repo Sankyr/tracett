@@ -15,6 +15,12 @@ use crate::vocab::{detokenize, tokenize, Token};
 use num_traits::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::runtime::ban::{
+    append_zone_entry, compact_to_surface, entry_has_wit, filter_wit, select_winning_fail,
+    should_strip_wit, BackAction,
+};
+pub use crate::runtime::ban::WitPolicy;
+
 pub const DEFAULT_NON_MUTATING_CAP: usize = 8;
 pub const DEFAULT_MAX_TURNS: usize = 128;
 pub const DEFAULT_SMT_TIMEOUT_MS: u32 = 5_000;
@@ -130,23 +136,10 @@ pub enum ZoneEntry {
 }
 
 #[derive(Debug, Clone)]
-struct Z3Entry {
-    entry: ZoneEntry,
+pub(crate) struct Z3Entry {
+    pub(crate) entry: ZoneEntry,
     commit: Option<CommitInfo>,
-    fail_diag: Option<FailDiag>,
-}
-
-/// Policy controlling how `WIT [ ... ]` clauses are retained in `snapshot_tokens()`.
-/// - `All` (default): preserve every `WIT` clause verbatim (v11 spec default).
-/// - `Latest(k)`: keep `WIT` only on the latest `k` Zone-2 `BAN` tombstones (plus active Zone-3 turns),
-///   stripping stale `WIT`s from older Zone-2 `BAN`s (Experiment 07 recommendation).
-/// - `None`: strip `WIT` from all `BAN` and `FAIL` turns in the snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WitPolicy {
-    #[default]
-    All,
-    Latest(usize),
-    None,
+    pub(crate) fail_diag: Option<FailDiag>,
 }
 
 #[derive(Debug, Clone)]
@@ -1945,44 +1938,26 @@ impl SearchMachine {
             append_zone_entry(e, false, &mut out);
         }
         out.push(Token::Z2);
-        let entry_has_wit = |e: &ZoneEntry| match e {
-            ZoneEntry::Ban { ban_tokens } => ban_tokens.contains(&Token::Wit),
-            ZoneEntry::Turn { reply_tokens, .. } => reply_tokens.contains(&Token::Wit),
-        };
         let total_wits = self.zone2.iter().filter(|e| entry_has_wit(e)).count()
             + self.zone3.iter().filter(|z| entry_has_wit(&z.entry)).count();
         let mut wit_seen = 0usize;
         for e in &self.zone2 {
-            let strip = match self.config.wit_policy {
-                WitPolicy::All => false,
-                WitPolicy::None => true,
-                WitPolicy::Latest(k) => {
-                    if entry_has_wit(e) {
-                        let idx = wit_seen;
-                        wit_seen += 1;
-                        idx + k < total_wits
-                    } else {
-                        false
-                    }
-                }
-            };
+            let strip = should_strip_wit(
+                self.config.wit_policy,
+                entry_has_wit(e),
+                &mut wit_seen,
+                total_wits,
+            );
             append_zone_entry(e, strip, &mut out);
         }
         out.push(Token::Z3);
         for z in &self.zone3 {
-            let strip = match self.config.wit_policy {
-                WitPolicy::All => false,
-                WitPolicy::None => true,
-                WitPolicy::Latest(k) => {
-                    if entry_has_wit(&z.entry) {
-                        let idx = wit_seen;
-                        wit_seen += 1;
-                        idx + k < total_wits
-                    } else {
-                        false
-                    }
-                }
-            };
+            let strip = should_strip_wit(
+                self.config.wit_policy,
+                entry_has_wit(&z.entry),
+                &mut wit_seen,
+                total_wits,
+            );
             append_zone_entry(&z.entry, strip, &mut out);
         }
         if self.succeeded {
@@ -2012,63 +1987,6 @@ impl SearchMachine {
 
     pub fn defined_lemmas(&self) -> Vec<usize> {
         self.lemmas.keys().copied().collect()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackAction {
-    Slot,
-    TryHole,
-    CutAbort,
-}
-
-fn append_zone_entry(e: &ZoneEntry, strip_wit: bool, out: &mut Vec<Token>) {
-    match e {
-        ZoneEntry::Turn { cmd_tokens, reply_tokens } => {
-            out.extend_from_slice(cmd_tokens);
-            out.push(Token::Newline);
-            if strip_wit {
-                extend_without_wit(reply_tokens, out);
-            } else {
-                out.extend_from_slice(reply_tokens);
-            }
-            out.push(Token::Newline);
-        }
-        ZoneEntry::Ban { ban_tokens } => {
-            if strip_wit {
-                extend_without_wit(ban_tokens, out);
-            } else {
-                out.extend_from_slice(ban_tokens);
-            }
-            out.push(Token::Newline);
-        }
-    }
-}
-
-fn extend_without_wit(tokens: &[Token], out: &mut Vec<Token>) {
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == Token::Wit {
-            i += 1;
-            if i < tokens.len() && tokens[i] == Token::LBrack {
-                let mut depth = 0usize;
-                while i < tokens.len() {
-                    if tokens[i] == Token::LBrack {
-                        depth += 1;
-                    } else if tokens[i] == Token::RBrack {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        out.push(tokens[i]);
-        i += 1;
     }
 }
 
@@ -2123,217 +2041,4 @@ fn build_smt_env_from_lean(
         return Err(ErrCode::Type);
     }
     Ok((lemmas_map, ctx_core, goal_core))
-}
-
-fn select_winning_fail(suffix: &[Z3Entry]) -> Option<FailDiag> {
-    let mut best_p1: Option<FailDiag> = None;
-    let mut best_p2: Option<FailDiag> = None;
-    let mut best_p3: Option<FailDiag> = None;
-    for z in suffix {
-        if let Some(ref f) = z.fail_diag {
-            match f.err {
-                ErrCode::Conf | ErrCode::Test => best_p1 = Some(f.clone()),
-                ErrCode::Term => best_p3 = Some(f.clone()),
-                _ => best_p2 = Some(f.clone()),
-            }
-        }
-    }
-    best_p1.or(best_p2).or(best_p3)
-}
-
-fn filter_wit(
-    wd: &WitDiag,
-    d_target: usize,
-    target_hole: usize,
-    action: BackAction,
-    blame_slot: Option<&(usize, CoreTerm, Option<usize>)>,
-    lemmas: &BTreeMap<usize, Binding>,
-    slots: &BTreeMap<usize, Binding>,
-    ctx: &[CoreTerm],
-) -> Vec<WitItem> {
-    // Check whether LocVar ^k items may be attached (Case (a) or Case (b), Spec Section 4.4)
-    let allow_loc = match action {
-        BackAction::TryHole => wd.src_hole == target_hole,
-        BackAction::CutAbort => {
-            if let Some((_, _, Some(ch))) = blame_slot {
-                wd.src_hole == *ch
-            } else {
-                false
-            }
-        }
-        BackAction::Slot => {
-            if let Some((slot_id, slot_ty, cut_hole)) = blame_slot {
-                if cut_hole.map_or(false, |ch| wd.src_hole == ch) {
-                    true
-                } else if wd.d_wit == d_target {
-                    // Case (b): exact Code / curried function blame on @slot_id
-                    let (mut goal_slots, mut goal_ctxs, mut goal_holes) =
-                        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-                    wd.src_goal.collect_refs(&mut goal_slots, &mut goal_ctxs, &mut goal_holes);
-                    if !goal_slots.contains(slot_id) {
-                        false
-                    } else {
-                        let mut ev = EvalCtx::new(lemmas, slots, ctx, MAX_NBE_STEPS);
-                        if let Ok(ty_w) = ev.whnf(slot_ty) {
-                            match ty_w {
-                                CoreTerm::Code(a, _) => wd.peeled_pi_types == vec![a],
-                                CoreTerm::Pi(_, _) => {
-                                    // Uncurry non-dependent (-> A_1 ... (-> A_m B))
-                                    let mut arg_tys = Vec::new();
-                                    let mut cur = ty_w;
-                                    while let CoreTerm::Pi(dom, cod) = cur {
-                                        if cod.has_free_loc(0) {
-                                            break;
-                                        }
-                                        if let Ok(dom_w) = ev.whnf(&dom) {
-                                            if let Some(ft) = FType::from_core(&dom_w) {
-                                                arg_tys.push(ft);
-                                                cur = cod.unshift(1, 0);
-                                                continue;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    !arg_tys.is_empty() && wd.peeled_pi_types == arg_tys
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        }
-    };
-
-    let mut out = Vec::new();
-    for item in &wd.wit {
-        match item.var {
-            WitVar::Ctx(j) if j < d_target => out.push(item.clone()),
-            WitVar::Loc(_) if allow_loc => out.push(item.clone()),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Compact discarded scratch `@`-slots (inline if used once, wrap in core `let` if >= 2,
-/// replace opaque slots/proofs with `_`) and convert to `SurfaceTerm` (Spec Section 4.4).
-fn compact_to_surface(
-    term: &CoreTerm,
-    surviving_slots: &BTreeMap<usize, Binding>,
-    discarded_slots: &[(usize, Binding)],
-) -> SurfaceTerm {
-    let mut cur = term.clone();
-    let mut opaque_slots = BTreeSet::new();
-
-    // Process discarded slots in reverse chronological order so topological dependencies resolve cleanly
-    for (slot_id, binding) in discarded_slots.iter().rev() {
-        if surviving_slots.contains_key(slot_id) {
-            continue;
-        }
-        let uses = cur.count_slot_uses(*slot_id);
-        if uses == 0 {
-            continue;
-        }
-        match &binding.def {
-            None => {
-                opaque_slots.insert(*slot_id);
-            }
-            Some(def) => {
-                if uses == 1 {
-                    cur = cur.subst_slot(*slot_id, def);
-                } else {
-                    let body = cur.shift(1, 0).subst_slot(*slot_id, &CoreTerm::Loc(0));
-                    cur = CoreTerm::Let(
-                        Box::new(binding.ty.clone()),
-                        Box::new(def.clone()),
-                        Box::new(body),
-                    );
-                }
-            }
-        }
-    }
-    let mut surf = cur.to_surface();
-    if !opaque_slots.is_empty() {
-        replace_opaque_slots_surface(&mut surf, &opaque_slots);
-    }
-    surf
-}
-
-fn replace_opaque_slots_surface(t: &mut SurfaceTerm, opaque: &BTreeSet<usize>) {
-    match t {
-        SurfaceTerm::Slot(s) if opaque.contains(s) => *t = SurfaceTerm::Wildcard,
-        SurfaceTerm::Zext(_, x)
-        | SurfaceTerm::Sext(_, x)
-        | SurfaceTerm::Extract(_, _, x)
-        | SurfaceTerm::Nil(x)
-        | SurfaceTerm::Fst(x)
-        | SurfaceTerm::Snd(x)
-        | SurfaceTerm::Inl(x)
-        | SurfaceTerm::Inr(x)
-        | SurfaceTerm::Dne(x) => replace_opaque_slots_surface(x, opaque),
-        SurfaceTerm::Lam(a, b)
-        | SurfaceTerm::Pi(a, b)
-        | SurfaceTerm::Arrow(a, b)
-        | SurfaceTerm::Sig(a, b)
-        | SurfaceTerm::Ex(a, b)
-        | SurfaceTerm::Pair(a, b)
-        | SurfaceTerm::Absurd(a, b) => {
-            replace_opaque_slots_surface(a, opaque);
-            replace_opaque_slots_surface(b, opaque);
-        }
-        SurfaceTerm::Let(a, b, c)
-        | SurfaceTerm::Ite(a, b, c)
-        | SurfaceTerm::Eq(a, b, c)
-        | SurfaceTerm::Subst(a, b, c) => {
-            replace_opaque_slots_surface(a, opaque);
-            replace_opaque_slots_surface(b, opaque);
-            replace_opaque_slots_surface(c, opaque);
-        }
-        SurfaceTerm::Elim { motive, scrutinee, cases } => {
-            replace_opaque_slots_surface(motive, opaque);
-            replace_opaque_slots_surface(scrutinee, opaque);
-            for c in cases {
-                replace_opaque_slots_surface(c, opaque);
-            }
-        }
-        SurfaceTerm::App(f, args) => {
-            replace_opaque_slots_surface(f, opaque);
-            for a in args {
-                replace_opaque_slots_surface(a, opaque);
-            }
-        }
-        SurfaceTerm::Code(c) => replace_opaque_slots_code(c, opaque),
-        _ => {}
-    }
-}
-
-fn replace_opaque_slots_code(c: &mut SurfaceCode, opaque: &BTreeSet<usize>) {
-    match c {
-        SurfaceCode::Let(a, b) => {
-            replace_opaque_slots_code(a, opaque);
-            replace_opaque_slots_code(b, opaque);
-        }
-        SurfaceCode::Op(tail) => match tail {
-            CodeOpTail::Zext(_, e) | CodeOpTail::Sext(_, e) | CodeOpTail::Extract(_, _, e) => {
-                replace_opaque_slots_code(e, opaque);
-            }
-            CodeOpTail::Op(_, args) => {
-                for a in args {
-                    replace_opaque_slots_code(a, opaque);
-                }
-            }
-        },
-        SurfaceCode::App(f, e) => {
-            replace_opaque_slots_surface(f, opaque);
-            replace_opaque_slots_code(e, opaque);
-        }
-        _ => {}
-    }
 }
