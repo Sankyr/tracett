@@ -71,3 +71,24 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
    - **`cost == 0` Track-A identities (`Lt (cost ^0) N1`):** Seed trivial algebraic-cancellation synthesis specs returning `(c_var N0)` (directly unlocks the `souper_identity_algebra` `0/12` regime).
    - **Pure `Int` arithmetic `O_SMT` goals on Track B:** Seed quantifier-free/linear `Int` arithmetic goals dispatched to `O_SMT` (directly unlocks the `miniF2F.Algebra` `0/8` regime).
    - **Deeper propositional case splits (`4`-variable `prop_logic`) & `ite` + fold compositions:** Expand generator arity/composition depth slightly to cover `ood_prop_four_var_cases` (`0/30`) and `ood_relu_plus_fold` (`0/30`).
+
+---
+
+## 4. Combinatorial Puzzle Benchmarks: Sudoku-Extreme & Maze-Hard ([arXiv:2510.04871](https://arxiv.org/abs/2510.04871) / TRM)
+
+- **Status:** Deferred (post-Milestone 6 domain-expansion benchmark; zero spec/vocab changes required)
+- **Trigger to revisit:** After Milestone 6 Phase 6.4 closes, to test TraceTT's explicit 3-zone symbolic backtracking (`STEP` / `FAIL` / `BACK` / `BAN`) head-to-head against latent-recursive tiny models like TRM (`~7M` params: `87.4%` on Sudoku-Extreme, `85.3%` on Maze-Hard) at matched `~3M–10M` parameter scale.
+- **Motivation:**
+  - Both puzzles fit cleanly inside TraceTT v11's frozen 252-token vocabulary and anti-DoS caps (`MAX_BV_WIDTH = 4096`, `max_seq_len = 4096`):
+    - **Sudoku-Extreme (9×9):** A board packs into a single **324-bit `(BV <144>)`** (81 × 4-bit cells, ~86 tokens) or 81-element `(List Nat)`, with a `LEARN L0` validity checker and `GOAL ?0 : (sig Board (Eq Bool (L0 ^0) true))` verified deterministically by `decide` (with no `O_SMT` cheating).
+    - **Maze-Hard (30×30):** A binary wall grid packs into a single **900-bit `(BV <384>)`** (~230 tokens), paired with a move-sequence `(List Nat)` or packed-`BV` path checked by `decide` against a validity predicate and length bound `(Le (len ^0) <opt_len>)`.
+  - Unlike our current Track-A/B corpora (4–15 turn episodes), hard CSP/pathfinding stress-tests **deep branching backtracking (`10–50+` turns)** where Zone-2 `BAN` tombstones + Zone-3 stack truncation should shine over flat CoT.
+
+### Planned Build & Evaluation Protocol
+1. **Domain Trace Generators (`datagen_puzzles.py`):**
+   - **Sudoku-Extreme:** Generate incremental constraint-propagation + branching-guess search traces (e.g., row-by-row or cell-assignment `STEP @k := ...` + `EVAL` consistency checks + genuine `FAIL` → `BACK` → `BAN` dead-end pruning) on the standard Sudoku-Extreme train split (with standard digit/row/col/band symmetry augmentations, strictly excluding the test split).
+   - **Maze-Hard (30×30):** Generate incremental waypoint/segment `STEP` path-construction traces (keeping individual `STEP` payloads well within `BAN_TOKEN_BUDGET = 64` so dead-end corridors record intact `BAN` tombstones) verified by `decide` against the optimal path-length bound.
+2. **Training & Head-to-Head Eval (`3M` / `9.71M` `Plain` + Test-Time Search):**
+   - Train dedicated (and optionally joint) `Plain` checkpoints with Stage-1 SFT (`rolled_back_weight=0.0`) + Stage-2 Sign-Aware GRPO (`wit_policy="latest_1"`, strictly disallowing `O_SMT` witness shortcuts).
+   - Evaluate exact solve rate (`pass@1`, `pass@k`, and Arm B `BAN` Escalation), dead-end `BACK` recovery rate, duplicate-`BAN` rate, peak prompt tokens, and wall-clock latency on the frozen **Sudoku-Extreme** and **Maze-Hard** test splits, comparing directly against TRM (`7M`) and Flat CoT baselines.
+   - *(Note: **ARC-AGI-1/2** from the same paper is intentionally excluded for v1.0 because Track-B general terms lack a `cost`/MDL judgment to prevent `ite` lookup-table reward hacking on 2–5 training pairs, and multi-grid 30×30 S-expressions exceed v1.0 context/reduction budgets.)*
