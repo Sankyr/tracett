@@ -1,6 +1,6 @@
 # TraceTT Codebase Reorganization & Refactor Plan
 
-**Status:** Proposal (post-Milestone 6 / Phase 6.4, baseline commit `543146a`)  
+**Status:** Implemented on `refactor/repo-structure` (pending review before merge to `main`; baseline commit `543146a`)  
 **Scope:** Structural reorganization only — **zero behavioral, protocol, checkpoint-format, or benchmark changes**. Every existing `checkpoints/*.pt` file, `data/*` shard, and all `140/140` tests (`30` Rust + `110` CPU Python) must remain 100% compatible after every single step.
 
 ---
@@ -318,11 +318,11 @@ Pure Rust module-tree cleanup inside the single `tracett-core` crate.
 
 ## 6. Quick Checklist
 
-- [ ] **Step 0:** Branch `refactor/repo-structure` + baseline `140/140` green
-- [ ] **Step 1:** `tokens.py`, `model/` (w/ `forward_hidden` & ext. `checkpoint.py`), `eval/benchmarks/` + `firewall.py`
-- [ ] **Step 2:** `data/` (w/ domain-agnostic `trace_to_segments`) + `train/` (`datagen.py` & `grpo.py` decomposed)
-- [ ] **Step 3:** `search/` (w/ shared `types.py` & surviving-`LEARN` check), `eval/{metrics,runner}.py`, & `experiments/` runners
-- [ ] **Step 4:** `workbench/` subpackage + `static/{index.html,app.js,styles.css}`
-- [ ] **Step 5:** `lean/TraceTT/` split (`Codec`, `Elaborate`, `Tactics`, `OracleBridge` w/ isolated `smtAxiom`, `Server`) + `lake build`
-- [ ] **Step 6:** `crates/tracett-core/src/` 4-layer submodules + `runtime/ban.rs` + clean `oracles/smt.rs` cert seam + `maturin develop`
-- [ ] **Step 7:** `tests/lm/` mirror, `docs/handoffs/` (incl. `MILESTONE7_HANDOFF.md`), doc & handoff path updates, full `140/140` green & merge to `main`
+- [x] **Step 0:** Branch `refactor/repo-structure` + baseline `140/140` green
+- [x] **Step 1:** `tokens.py`, `model/` (w/ `forward_hidden` & ext. `checkpoint.py`), `eval/benchmarks/` + `firewall.py`
+- [x] **Step 2:** `data/` (w/ domain-agnostic `trace_to_segments`) + `train/` (`datagen.py` & `grpo.py` decomposed)
+- [x] **Step 3:** `search/` (w/ shared `types.py` & surviving-`LEARN` check), `eval/{metrics,runner}.py`, & `experiments/` runners
+- [x] **Step 4:** `workbench/` subpackage + `static/{index.html,app.js,styles.css}`
+- [x] **Step 5:** `lean/TraceTT/` split (`Codec`, `Elaborate`, `Tactics`, `OracleBridge` w/ isolated `smtAxiom`, `Server`) + `lake build`
+- [x] **Step 6:** `crates/tracett-core/src/` 4-layer submodules + `runtime/ban.rs` + clean `oracles/smt.rs` cert seam + `maturin develop`
+- [x] **Step 7:** `tests/lm/` mirror, `docs/handoffs/` (incl. `MILESTONE7_HANDOFF.md`), doc & handoff path updates, full `142/142` green (ready for review before merge to `main`)

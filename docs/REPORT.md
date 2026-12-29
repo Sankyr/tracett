@@ -29,9 +29,9 @@ TraceTT replaces free-form English Chain-of-Thought with a **closed 252-token 1-
 - **Zone 2 (`<Z2>`):** Append-only persistent memory holding verified mid-branch `LEARN` lemmas and bounded (`<= 64` token) root `BAN` tombstones + `WitPolicy::Latest(1)` counterexamples.
 - **Zone 3 (`<Z3>`):** Active proof/synthesis branch stack. Calling `BACK @k` or `BACK ?h` atomically truncates dead attempts from Zone 3, restores pre-attempt kernel state, and writes a single diagnostic `BAN` tombstone into Zone 2.
 
-Two independent deterministic backends share the exact same 3-zone Rust `SearchMachine` (`crates/tracett-core`) and 256-token LL(2) + scope/arity logit mask (`mask.rs`):
-- **Track A (`backend="track_a"`):** Rust bidirectional elaborator, fuel-bounded NbE evaluator (`EVAL`/`decide`), counterexample fuzzer (`O_FUZZ`), and in-process `libz3.so` SMT-LIB2 encoder (`O_SMT`). **Pre-RL Gate (Milestone 2):** `100,000 / 100,000` ground `EVAL == Z3` tests + `20,000 / 20,000` bounded-domain quantified `BruteForce == Z3` tests with **0 discrepancies** and **0 hangs**, catching 3 real encoder/rlimit bugs before RL ever ran.
-- **Track B (`backend="lean"`):** Pure Lean 4 `v4.37.1` `MetaM` persistent stdio RPC server (`lean/TraceTT/Server.lean`, zero Mathlib) behind a sharded 4-worker Rust pool (**`13,080` tactic steps/sec** in `1.24 GB` total RSS), supporting `INTRO`, `IND` (`Nat`/`List`/`Bool`/`Or`/`And`/`ex`/`Eq`), `RW`, `UNFOLD`, `elim`, `subst`, zero-axiom `Prop`-theorem `LEARN`, and hybrid Z3 `O_SMT` routing for reachability invariants (`StateSpace.Inv`) and integer algebra (`miniF2F.Algebra`).
+Two independent deterministic backends share the exact same 3-zone Rust `SearchMachine` (`crates/tracett-core/src/runtime/machine.rs`) and 256-token LL(2) + scope/arity logit mask (`crates/tracett-core/src/syntax/mask.rs`):
+- **Track A (`backend="track_a"`):** Rust bidirectional elaborator (`track_a/`), fuel-bounded NbE evaluator (`EVAL`/`decide`), counterexample fuzzer (`oracles/fuzz.rs`), and in-process `libz3.so` SMT-LIB2 encoder (`oracles/smt.rs`). **Pre-RL Gate (Milestone 2):** `100,000 / 100,000` ground `EVAL == Z3` tests + `20,000 / 20,000` bounded-domain quantified `BruteForce == Z3` tests with **0 discrepancies** and **0 hangs**, catching 3 real encoder/rlimit bugs before RL ever ran.
+- **Track B (`backend="lean"`):** Pure Lean 4 `v4.37.1` `MetaM` persistent stdio RPC server (`lean/TraceTT/{Codec,Elaborate,Tactics,OracleBridge,Server}.lean`, zero Mathlib) behind a sharded 4-worker Rust pool (**`13,080` tactic steps/sec** in `1.24 GB` total RSS), supporting `INTRO`, `IND` (`Nat`/`List`/`Bool`/`Or`/`And`/`ex`/`Eq`), `RW`, `UNFOLD`, `elim`, `subst`, zero-axiom `Prop`-theorem `LEARN`, and hybrid Z3 `O_SMT` routing for reachability invariants (`StateSpace.Inv`) and integer algebra (`miniF2F.Algebra`).
 
 ---
 
@@ -127,13 +127,13 @@ Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into
 ### Quick Reproduction
 
 ```bash
-# Build Lean 4 server + verify all Rust (30) & CPU Python (110) unit/integration tests
+# Build Lean 4 server + verify all Rust (30) & CPU Python (112) unit/integration tests
 (cd lean && lake build)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # Regenerate all 6 publication SVG figures directly from checkpoints/exp05..exp15*.json
-.venv/bin/python scripts/make_figures.py
+.venv/bin/python experiments/make_figures.py
 
 # Launch interactive Track-A + Lean 4 Language Workbench (http://127.0.0.1:8765)
 .venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765

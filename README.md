@@ -63,7 +63,7 @@
 (cd lean && lake build)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 2. Run the full verification suites (30 Rust kernel/soundness/Lean tests + 110 CPU Python tests)
+# 2. Run the full verification suites (30 Rust kernel/soundness/Lean tests + 112 CPU Python tests)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
@@ -74,22 +74,22 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 .venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765
 
 # 5. Regenerate all 6 publication SVG figures from checkpoints/exp05..exp15*.json
-.venv/bin/python scripts/make_figures.py
+.venv/bin/python experiments/make_figures.py
 ```
 
 ### Training & Evaluation Entrypoints
 
 ```bash
 # Stage-1 Joint Track A+B SFT (presets: 8l_160d [3M], 12l_256d [9.71M], 16l_384d [28.4M])
-.venv/bin/python -m tracett_lm.sft --data-dir data/joint_ab_v2 --out checkpoints/sft_joint_ab_v2_plain_12l_256d.pt \
+.venv/bin/python -m tracett_lm.train.sft --data-dir data/joint_ab_v2 --out checkpoints/sft_joint_ab_v2_plain_12l_256d.pt \
   --arch 12l_256d --no-mudd --no-xsa --epochs 8 --batch-size 8 --grad-accum 2 --block-size 2048 --warmup-steps 350 --compile --device cuda
 
 # Stage-2 Joint Sign-Aware Rollback GRPO with Multi-BAN (1..4) Forced-Failure Seeding
-.venv/bin/python -m tracett_lm.grpo --sft-checkpoint checkpoints/sft_joint_ab_v2_plain_16l_384d.pt \
+.venv/bin/python -m tracett_lm.train.grpo --sft-checkpoint checkpoints/sft_joint_ab_v2_plain_16l_384d.pt \
   --out checkpoints/grpo_joint_ab_v2_plain_16l_384d.pt --rollback-mode sign_aware --curriculum joint_ab_ood \
   --backend joint_ab --wit-policy latest_1 --forced-fail-prob 0.20 --max-forced-bans 4 --steps 60 --device cuda
 
 # Compute-Matched Test-Time Search (Best-of-N vs. BAN Escalation vs. BFS-Tree) & Scaling Matrix
-.venv/bin/python -m tracett_lm.eval_phase64 eval_scaling --device cuda
-.venv/bin/python -m tracett_lm.eval_phase64 eval_search_28m --checkpoint checkpoints/grpo_joint_ab_v2_plain_16l_384d.pt --device cuda
+.venv/bin/python experiments/exp15_scaling_sweep.py eval_scaling --device cuda
+.venv/bin/python experiments/exp15_scaling_sweep.py eval_search_28m --checkpoint checkpoints/grpo_joint_ab_v2_plain_16l_384d.pt --device cuda
 ```
