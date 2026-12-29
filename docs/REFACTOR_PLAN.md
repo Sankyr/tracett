@@ -44,7 +44,7 @@ TraceTT/
 │   │   ├── oracles/                     # Layer 3: Shared classical oracles
 │   │   │   ├── mod.rs
 │   │   │   ├── fuzz.rs                  # O_FUZZ counterexample fuzzer
-│   │   │   └── smt.rs                   # O_SMT encoder + libz3.so FFI
+│   │   │   └── smt.rs                   # O_SMT encoder + libz3.so FFI (encoding separated from solver/cert seam for Phase 7.4)
 │   │   ├── runtime/                     # Layer 4: 3-zone machine & backends
 │   │   │   ├── mod.rs
 │   │   │   ├── backend.rs               # KernelBackend trait + LeanWorkerPool
@@ -58,7 +58,7 @@ TraceTT/
 │   ├── Codec.lean                       # S-expr tokenizer, parser, canonical printer
 │   ├── Elaborate.lean                   # SurfaceTerm -> Lean Expr elaborator
 │   ├── Tactics.lean                     # INTRO / IND / RW / UNFOLD / TRY / LEARN / QED cert
-│   ├── OracleBridge.lean                # QUERY_GOAL / ACCEPT_ORACLE* hybrid Z3 bridge
+│   ├── OracleBridge.lean                # QUERY_GOAL / ACCEPT_ORACLE* (isolates smtAxiom for Phase 7.4 omega/bv_decide)
 │   └── Server.lean                      # Thin per-session MetaM table + stdio RPC loop
 │
 ├── python/tracett_lm/                   # Clean reusable library (no phase-specific scripts)
@@ -66,15 +66,17 @@ TraceTT/
 │   ├── tokens.py                        # Canonical token-ID constants (PAD/BOS/EOS/BAN/EVAL/LEARN/...)
 │   ├── model/
 │   │   ├── __init__.py
-│   │   ├── transformer.py               # TraceTTLM + ModelConfig presets
+│   │   ├── transformer.py               # TraceTTLM + presets (expose forward_hidden / optional n_loops seam for Phase 7.2)
 │   │   ├── optim.py                     # FastMuon + AdamW split + WSD schedule
-│   │   └── checkpoint.py                # load_checkpoint / save_checkpoint (decoupled from sft.py)
+│   │   └── checkpoint.py                # load_checkpoint / save_checkpoint (extensible for Phase 7.2 value_head)
+│   │   # [Reserved Phase 7.2]: value_head.py (shared-backbone Process Value Head V(snapshot))
 │   ├── data/
 │   │   ├── __init__.py
-│   │   ├── segmenter.py                 # Shared prefix-dedup segmenter + .pt shard I/O
+│   │   ├── segmenter.py                 # Domain-agnostic trace_to_segments(...) + prefix-dedup .pt shard I/O
 │   │   ├── track_a.py                   # Track-A procedural generators & trace synthesis
 │   │   ├── track_b.py                   # Track-B Lean 4 procedural generators & OOD templates
 │   │   └── joint.py                     # Balanced Track A+B shard merger
+│   │   # [Reserved Phase 7.3/7.5]: harvest.py (v3 Expert Iteration), lemma_bank.py, puzzles.py
 │   ├── train/
 │   │   ├── __init__.py
 │   │   ├── sft.py                       # PackedSegmentDataset + Stage-1 SFT trainer
@@ -83,16 +85,21 @@ TraceTT/
 │   │   └── grpo.py                      # Sign-Aware Rollback GRPO update + CLI
 │   ├── search/
 │   │   ├── __init__.py
+│   │   ├── types.py                     # Shared SearchReport / at_budget / surviving-LEARN schema (Arms A-D + baselines)
 │   │   ├── decode.py                    # Shared batched masked single-turn decoder
 │   │   ├── best_of_n.py                 # Arm A
 │   │   ├── ban_escalation.py            # Arm B
 │   │   └── bfs_tree.py                  # Arm C
+│   │   # [Reserved Phase 7.2]: ban_mcts.py (Arm D: Value-Guided BAN-Sharing PUCT/MCTS)
+│   ├── baselines/                       # [Reserved Phase 7.1]: classical.py & llm_harness.py (emitting SearchReport)
+│   ├── bridges/                         # [Reserved Phase 7.4]: llvm_souper.py (Souper .opt/Alive2) & lean_io.py (.lean)
 │   ├── eval/
 │   │   ├── __init__.py
 │   │   ├── metrics.py                   # Wilson CI, exact McNemar, paired comparison, JSON I/O
 │   │   ├── runner.py                    # Unified greedy, pass@k, forced-recovery, 0-axiom, EVAL/LEARN audits
 │   │   └── benchmarks/
 │   │       ├── __init__.py
+│   │       ├── firewall.py              # Single canonical load_all_eval_exclusion_keys() zero-contamination firewall
 │   │       ├── spec.py                  # 9 Spec Worked Examples (moved out of workbench.py)
 │   │       ├── lean_transfer.py         # 30 core + 105 extended Lean 4 theorems
 │   │       └── souper.py                # 52 LLVM InstCombine / Souper BV targets
@@ -129,7 +136,7 @@ TraceTT/
     ├── REVIEW_CRITIQUES.md
     ├── figures/
     ├── experiments/
-    ├── handoffs/                        # Move PROJECT_HANDOFF.md & MILESTONE*_HANDOFF.md here
+    ├── handoffs/                        # Move PROJECT_HANDOFF.md & MILESTONE5/6/7_HANDOFF.md here
     └── archive/
 ```
 
@@ -140,10 +147,10 @@ TraceTT/
 Every subpackage must only import **downward**:
 
 ```text
-experiments/  &  tracett_lm.workbench
+experiments/  &  tracett_lm.workbench  &  tracett_lm.bridges
             │
             ▼
-      tracett_lm.eval   ◄────  tracett_lm.search
+      tracett_lm.eval   ◄────  tracett_lm.search  &  tracett_lm.baselines
             │                        │
             ▼                        ▼
             └──► tracett_lm.train ◄──┘
@@ -158,7 +165,7 @@ experiments/  &  tracett_lm.workbench
                  tracett_core  (Rust / Lean 4)
 ```
 
-Key invariant: **`model/`, `data/`, `train/`, and `eval/benchmarks/` must NEVER import from `workbench/` or `experiments/`.**
+Key invariant: **`model/`, `data/`, `train/`, and `eval/benchmarks/` must NEVER import from `workbench/`, `bridges/`, `baselines/`, or `experiments/`.**
 
 ---
 
@@ -192,13 +199,14 @@ Breaks the worst inverted dependencies first (`SPEC_WORKED_EXAMPLES` out of `wor
 
 1. Create `python/tracett_lm/tokens.py` holding `PAD_ID`, `BOS_ID`, `EOS_ID`, `Z1_ID`, `Z2_ID`, `Z3_ID`, `BAN_ID`, `BACK_ID`, `FAIL_ID`, `FOCUS_ID`, `EVAL_ID`, `LEARN_ID`, `NEWLINE_ID`, etc.
 2. Create `python/tracett_lm/model/` (`transformer.py`, `optim.py`, `checkpoint.py`):
-   - Move `ModelConfig`, `TraceTTLM`, `MUDDConnection`, `build_doc_positions_and_mask` from `model.py` → `model/transformer.py`.
+   - Move `ModelConfig`, `TraceTTLM`, `MUDDConnection`, `build_doc_positions_and_mask` from `model.py` → `model/transformer.py`. Keep `forward_hidden(...)` (or `return_hidden: bool = False`) cleanly separable from `lm_head` so Phase 7.2's `V(snapshot)` value head and `looped_1p_4r_1c_384d` (`n_loops` override) drop in with zero churn.
    - Move `optim.py` → `model/optim.py`.
-   - Move `load_checkpoint` (and a thin `save_checkpoint` helper) from `sft.py` → `model/checkpoint.py`.
+   - Move `load_checkpoint` (and a thin `save_checkpoint` helper) from `sft.py` → `model/checkpoint.py`, allowing optional auxiliary state dicts (e.g., future `value_head_state_dict`) while preserving 100% compatibility with existing `.pt` checkpoints.
 3. Create `python/tracett_lm/eval/benchmarks/`:
    - Move `SPEC_WORKED_EXAMPLES` from `workbench.py` → `eval/benchmarks/spec.py`.
    - Move `lean_bench_transfer.py` → `eval/benchmarks/lean_transfer.py`.
    - Move `souper_transfer.py` → `eval/benchmarks/souper.py`.
+   - Add `eval/benchmarks/firewall.py` exposing a single canonical `load_all_eval_exclusion_keys()` covering all 4 frozen JSONL eval sets (`sft_v1`, `sft_v2` OOD, `track_b_v1` ID & OOD), all 9 Spec Worked Examples, all 105 Lean extended theorems, and all 52 Souper targets — wired into all generators, curricula, and future Milestone 7 Expert Iteration / lemma-bank harvesters.
 4. Leave temporary 3-line compatibility re-exports at old module paths (or update imports across `tracett_lm/` and `tests/` immediately).
 5. **Gate:** `CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v` (`110/110` passing) + smoke-load one existing checkpoint (`checkpoints/grpo_joint_ab_v2_plain_12l_256d.pt`).
 
@@ -208,8 +216,8 @@ Breaks the worst inverted dependencies first (`SPEC_WORKED_EXAMPLES` out of `wor
 Decomposes the two largest Python monoliths (`datagen.py` `2,721` LOC and `grpo.py` `2,557` LOC).
 
 1. Create `python/tracett_lm/data/`:
-   - Extract shared segmenter / loss-masking / `.pt` shard writer (`extract_sft_segments`, `write_shard`, `strip_wit_from_tokens`) into `data/segmenter.py`.
-   - Move Track-A generators (`datagen.py`) → `data/track_a.py`, Track-B generators (`datagen_track_b.py`) → `data/track_b.py`, and shard merger (`joint_ab.py`) → `data/joint.py`.
+   - Extract shared domain-agnostic segmenter / loss-masking / `.pt` shard writer (`trace_to_segments`, `extract_sft_segments`, `write_shard`, `strip_wit_from_tokens`) into `data/segmenter.py` so Phase 7.3 (`harvest.py` Expert Iteration / frontier distillation, `lemma_bank.py`) and optional Phase 7.5 (`puzzles.py`) plug directly into the exact same verified masking pipeline.
+   - Move Track-A generators (`datagen.py`) → `data/track_a.py`, Track-B generators (`datagen_track_b.py`) → `data/track_b.py`, and shard merger (`joint_ab.py`) → `data/joint.py`, all calling `eval/benchmarks/firewall.py`.
 2. Create `python/tracett_lm/train/`:
    - Move `sft.py` → `train/sft.py` (add `train/sft.py` CLI entrypoint or keep `python -m tracett_lm.train.sft`).
    - Split `grpo.py` cleanly into:
@@ -224,7 +232,10 @@ Decomposes the two largest Python monoliths (`datagen.py` `2,721` LOC and `grpo.
 Eliminates cross-phase import chains and duplicated stats/audit code.
 
 1. Create `python/tracett_lm/search/`:
-   - Split `search.py` (`1,252` LOC) into `decode.py` (`_batched_decode_one_turn`, `_summarize_budget_outcomes`, `_is_pure_lean_problem`), `best_of_n.py`, `ban_escalation.py`, and `bfs_tree.py`.
+   - Split `search.py` (`1,252` LOC) into:
+     * `types.py`: shared `SearchReport` / `at_budget` / `summarize_budget_outcomes` schema (reusable by Phase 7.1 `baselines/{classical,llm_harness}.py` and Phase 7.2 `Arm D` `ban_mcts.py`), fixing rolled-back `LEARN` accounting so only *surviving* Zone-2 `LEARN` commands count as active lemma solves (Milestone 7 Watchout #3).
+     * `decode.py`: `_batched_decode_one_turn` and `_is_pure_lean_problem`.
+     * `best_of_n.py` (Arm A), `ban_escalation.py` (Arm B), `bfs_tree.py` (Arm C).
 2. Create `python/tracett_lm/eval/`:
    - `eval/metrics.py`: centralize `wilson_ci`, `mcnemar_exact`, `compare_outcomes_paired`, `_add_wilson_fields`, `_outcomes_at_budget`, JSON save/load.
    - `eval/runner.py`: centralize `load_eval_problems`, `evaluate_policy_batched`, `build_forced_recovery_problems`, `evaluate_forced_recovery_condition`, `build_disjoint_rung1_eval`, `eval_lean_k1_with_audit`, `audit_track_a_wit_eval`, and `measure_rollout_latency_and_vram`.
@@ -261,7 +272,7 @@ Breaks the `2,491`-line Lean monolith without altering `tracett-lean`'s RPC wire
    - `lean/TraceTT/Codec.lean`: `SExpr`, parser, canonical printer, token/hex formatting.
    - `lean/TraceTT/Elaborate.lean`: `SurfaceTerm` → Lean `Expr`, binder resolution, stdlib name tables, `betaIotaNorm`.
    - `lean/TraceTT/Tactics.lean`: `INTRO`, `IND` (incl. `Eq` discrimination/injectivity), `TRY`, `RW`, `UNFOLD`, `LEARN` (`thmDecl`), and `QED` kernel check.
-   - `lean/TraceTT/OracleBridge.lean`: `QUERY_GOAL`, `ACCEPT_ORACLE`, `ACCEPT_ORACLE_AXIOM`.
+   - `lean/TraceTT/OracleBridge.lean`: `QUERY_GOAL`, `ACCEPT_ORACLE`, `ACCEPT_ORACLE_AXIOM` — isolate the `smtAxiom` emission in one dedicated helper so Phase 7.4 can cleanly swap in proof-producing Lean `omega`/`bv_decide` with zero changes to `Tactics.lean` or `Server.lean`.
    - `lean/TraceTT/Server.lean`: `SessionState`, `SAVE`/`RESTORE`, `main` stdio RPC loop (keeps `root = "TraceTT.Server"` in `lean/lakefile.toml` unchanged!).
 2. Update `lean/TraceTT.lean` to import all 6 modules (`Prelude`, `Codec`, `Elaborate`, `Tactics`, `OracleBridge`, `Server`).
 3. **Gate:**
@@ -276,7 +287,7 @@ Breaks the `2,491`-line Lean monolith without altering `tracett-lean`'s RPC wire
 ### Step 6 — Group `crates/tracett-core/src/` into 4 Internal Submodules
 Pure Rust module-tree cleanup inside the single `tracett-core` crate.
 
-1. Move files via `git mv` into `syntax/`, `track_a/`, `oracles/`, and `runtime/`, adding `mod.rs` per folder.
+1. Move files via `git mv` into `syntax/`, `track_a/`, `oracles/`, and `runtime/`, adding `mod.rs` per folder. Within `oracles/smt.rs`, keep SMT-LIB2 formula encoding cleanly separated from solver execution/response parsing so Phase 7.4 can add proof-carrying export (`bv_decide`) or Alethe/LRAT checking cleanly alongside it.
 2. Extract `BACK` compaction, `compact_to_surface`, `filter_wit`, and `WitPolicy` pruning from `machine.rs` (`2,339` LOC) into `runtime/ban.rs`.
 3. Keep `crates/tracett-core/src/lib.rs` re-exporting public types cleanly so `crates/tracett-py/src/lib.rs`, `tests/*.rs`, and `bin/diff_fuzz.rs` need minimal or zero import churn.
 4. **Gate:**
@@ -291,8 +302,8 @@ Pure Rust module-tree cleanup inside the single `tracett-core` crate.
 
 ### Step 7 — Mirror `tests/lm/`, Organize `docs/handoffs/`, & Update Docs
 1. Mirror `python/tracett_lm/` subpackages under `tests/lm/` (e.g., `tests/lm/model/`, `tests/lm/data/`, `tests/lm/train/`, `tests/lm/search/`, `tests/lm/eval/`, `tests/lm/workbench/`).
-2. Move `PROJECT_HANDOFF.md`, `docs/MILESTONE5_HANDOFF.md`, and `docs/MILESTONE6_HANDOFF.md` into `docs/handoffs/` (updating inbound links in `README.md`, `docs/ARCHITECTURE.md`, and `docs/REPORT.md`).
-3. Update file paths and CLI commands in `README.md` and `docs/ARCHITECTURE.md`.
+2. Move `PROJECT_HANDOFF.md`, `docs/MILESTONE5_HANDOFF.md`, `docs/MILESTONE6_HANDOFF.md`, and `docs/MILESTONE7_HANDOFF.md` into `docs/handoffs/` (updating inbound links in `README.md`, `docs/ARCHITECTURE.md`, and `docs/REPORT.md`).
+3. Update file paths and CLI commands in `README.md`, `docs/ARCHITECTURE.md`, and `docs/handoffs/MILESTONE7_HANDOFF.md` (Section 2 infrastructure map & Section 5 kickoff prompts) so Milestone 7 agents immediately target the refactored package layout.
 4. **Final Verification Gate:**
    ```bash
    (cd lean && lake build)
@@ -308,10 +319,10 @@ Pure Rust module-tree cleanup inside the single `tracett-core` crate.
 ## 6. Quick Checklist
 
 - [ ] **Step 0:** Branch `refactor/repo-structure` + baseline `140/140` green
-- [ ] **Step 1:** `tokens.py`, `model/`, `eval/benchmarks/` (`SPEC_WORKED_EXAMPLES` & `load_checkpoint` decoupled)
-- [ ] **Step 2:** `data/` + `train/` (`datagen.py` & `grpo.py` decomposed)
-- [ ] **Step 3:** `search/`, `eval/{metrics,runner}.py`, & `experiments/` runners consolidated
+- [ ] **Step 1:** `tokens.py`, `model/` (w/ `forward_hidden` & ext. `checkpoint.py`), `eval/benchmarks/` + `firewall.py`
+- [ ] **Step 2:** `data/` (w/ domain-agnostic `trace_to_segments`) + `train/` (`datagen.py` & `grpo.py` decomposed)
+- [ ] **Step 3:** `search/` (w/ shared `types.py` & surviving-`LEARN` check), `eval/{metrics,runner}.py`, & `experiments/` runners
 - [ ] **Step 4:** `workbench/` subpackage + `static/{index.html,app.js,styles.css}`
-- [ ] **Step 5:** `lean/TraceTT/` split (`Codec`, `Elaborate`, `Tactics`, `OracleBridge`, `Server`) + `lake build`
-- [ ] **Step 6:** `crates/tracett-core/src/` 4-layer submodules + `runtime/ban.rs` + `maturin develop`
-- [ ] **Step 7:** `tests/lm/` mirror, `docs/handoffs/`, doc link updates, full `140/140` green & merge to `main`
+- [ ] **Step 5:** `lean/TraceTT/` split (`Codec`, `Elaborate`, `Tactics`, `OracleBridge` w/ isolated `smtAxiom`, `Server`) + `lake build`
+- [ ] **Step 6:** `crates/tracett-core/src/` 4-layer submodules + `runtime/ban.rs` + clean `oracles/smt.rs` cert seam + `maturin develop`
+- [ ] **Step 7:** `tests/lm/` mirror, `docs/handoffs/` (incl. `MILESTONE7_HANDOFF.md`), doc & handoff path updates, full `140/140` green & merge to `main`
