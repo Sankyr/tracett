@@ -157,9 +157,14 @@ def test_http_api_and_cpu_model_suggestion_smoke(tmp_path: Path) -> None:
             return json.loads(r.read().decode("utf-8"))
 
     try:
-        # 1. HTML served cleanly
+        # 1. HTML, CSS, and JS static assets served cleanly
         html = _get("/").decode("utf-8")
         assert "TraceTT v11" in html and "Logit-Mask Composer" in html
+        assert "/static/styles.css" in html and "/static/app.js" in html
+        css = _get("/static/styles.css").decode("utf-8")
+        assert "--background:" in css and len(css) > 1000
+        js = _get("/static/app.js").decode("utf-8")
+        assert "refreshMaskFromText" in js and len(js) > 5000
 
         # 2. Catalog & initial state
         cat = json.loads(_get("/api/catalog"))
@@ -522,7 +527,7 @@ def test_workbench_search_strategies_api_and_winning_replay(tmp_path: Path, monk
             assert isinstance(res["state"]["snapshot"]["total_tokens"], int)
 
         # Verify winning-trace replay resets the live session and replays every turn to QED
-        import tracett_lm.workbench as wb_mod
+        import tracett_lm.workbench.server as wb_server_mod
 
         gold_cmds = [
             "STEP @0 : (Code BV8 BV8) := (c_var N0)",
@@ -553,7 +558,7 @@ def test_workbench_search_strategies_api_and_winning_replay(tmp_path: Path, monk
                 ],
             }
 
-        monkeypatch.setattr(wb_mod, "run_arm_c_bfs_tree", _fake_bfs)
+        monkeypatch.setattr(wb_server_mod, "run_arm_c_bfs_tree", _fake_bfs)
         res_win = _post(
             "/api/model/search",
             {

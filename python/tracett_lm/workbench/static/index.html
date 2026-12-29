@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraceTT v11 — Interactive Language Workbench</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+
+    <!-- Error Toast -->
+    <div id="err-toast" class="err-toast"></div>
+
+    <!-- TOP HEADER: Title, Problem Picker, View Modes, & Session Status -->
+    <header class="card">
+      <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="row between">
+          <div class="row">
+            <span class="badge badge-primary mono">TraceTT v11</span>
+            <span id="hdr-backend-badge" class="badge badge-rust mono" title="Active verification kernel">Rust Track-A</span>
+            <span class="fw-700" style="font-size:15px;">Interactive Language Workbench</span>
+            <span id="hdr-problem-title" class="muted text-xs">Loading…</span>
+          </div>
+          <div class="row">
+            <div class="seg-group" role="group" aria-label="View mode">
+              <button id="mode-both" class="seg-btn active">Split</button>
+              <button id="mode-raw" class="seg-btn">Raw v11</button>
+              <button id="mode-bytes" class="seg-btn">Wire u8</button>
+            </div>
+            <button id="btn-theme" class="btn-sm" title="Toggle dark/light theme">☀ / ☾</button>
+          </div>
+        </div>
+
+        <!-- Problem Picker Row -->
+        <div class="row between" style="padding-top:9px; border-top:1px solid var(--card-border);">
+          <div class="row">
+            <label class="text-xs muted fw-600">Problem:</label>
+            <select id="sel-source" style="min-width:165px;">
+              <option value="spec">Spec Worked Examples (9)</option>
+              <option value="sft_v1">Track A: Frozen ID Eval (sft_v1)</option>
+              <option value="sft_v2_ood">Track A: Frozen OOD Eval (sft_v2)</option>
+              <option value="track_b_id">Track B (Lean 4): Frozen ID Eval (500)</option>
+              <option value="track_b_ood">Track B (Lean 4): Frozen OOD Eval (180)</option>
+              <option value="lean_init_30">Track B (Lean 4): Init.Core / Init.Data (30)</option>
+            </select>
+            <select id="sel-family" style="display:none; min-width:160px;"></select>
+            <select id="sel-problem" style="min-width:250px; max-width:360px;"></select>
+            <select id="sel-backend" title="Active kernel backend (auto-selected by preset; overrideable)">
+              <option value="track_a">Track A (Rust)</option>
+              <option value="lean">Track B (Lean 4)</option>
+            </select>
+            <button id="btn-random" title="Pick a random problem matching active source/family">🎲 Random</button>
+            <button id="btn-custom">✎ Custom Setup</button>
+            <button id="btn-reset">↺ Reset</button>
+          </div>
+
+          <div class="row mono text-xs muted">
+            <span>Turns: <strong id="turn-num" style="color:var(--foreground);">0</strong></span>
+            <span>Snapshot: <strong id="snap-toks" style="color:var(--foreground);">0</strong> tok</span>
+            <span>Axioms: <strong id="axiom-cnt" style="color:var(--foreground);">0</strong></span>
+            <span id="status-badge" class="pill">OPEN</span>
+          </div>
+        </div>
+
+        <!-- Walkthrough / Narration Strip -->
+        <div id="narration-bar" class="banner text-xs">
+          <div id="narration-left" style="flex:1; min-width:200px;"></div>
+          <div id="hint-actions" class="row" style="display:none;">
+            <button id="btn-fill-hint" class="btn-sm">Fill Next Hint</button>
+            <button id="btn-run-hint" class="btn-sm btn-primary">Run Next Hint →</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- MODEL ASSISTANT CONTROL BAR -->
+    <section class="card">
+      <div class="card-hdr">
+        <div class="row">
+          <span class="fw-600 text-xs">🤖 Model Assistant</span>
+          <span id="model-tags" class="row"></span>
+        </div>
+        <span id="model-status" class="mono text-2xs muted">No checkpoint loaded</span>
+      </div>
+      <div class="card-body">
+        <div class="row between">
+          <div class="row">
+            <select id="sel-ckpt" style="min-width:265px;"></select>
+            <select id="sel-device" title="Inference device">
+              <option value="cpu" selected>CPU</option>
+              <option value="cuda" id="opt-cuda">GPU (CUDA)</option>
+            </select>
+            <label class="check-lbl" title="Strip WIT [...] clauses from prompt">
+              <input type="checkbox" id="chk-strip-wit" /> strip_wit
+            </label>
+            <label class="check-lbl" title="Use flat chronological CoT prompt">
+              <input type="checkbox" id="chk-flat-cot" /> flat_cot
+            </label>
+            <label class="row text-xs muted" style="gap:5px;">
+              <span>T=<strong id="temp-val" class="mono" style="color:var(--foreground);">0.00</strong></span>
+              <input type="range" id="rng-temp" min="0" max="1.4" step="0.05" value="0" style="width:92px;" />
+            </label>
+          </div>
+
+          <div class="row">
+            <button id="btn-suggest">✨ Suggest Next Step</button>
+            <button id="btn-model-step" class="btn-primary">▶ Step with Model</button>
+            <button id="btn-autosolve" class="btn-success">⚡ Auto-Solve</button>
+            <button id="btn-stop-auto" class="btn-danger" style="display:none;">■ Stop</button>
+            <button id="btn-unload" class="btn-sm muted" title="Unload checkpoint and free VRAM">Unload</button>
+          </div>
+        </div>
+        <div class="row between" style="margin-top:9px; padding-top:9px; border-top:1px solid var(--card-border);">
+          <div class="row">
+            <span class="text-xs muted fw-600">Search:</span>
+            <select id="sel-search-strategy" style="min-width:230px;" title="Test-time compute search strategy (Phase 6.2)">
+              <option value="bfs_tree" selected>Arm C: BFS-Tree (Verifier-Pruned)</option>
+              <option value="best_of_n">Arm A: Best-of-N (Parallel)</option>
+              <option value="ban_escalation">Arm B: BAN Escalation</option>
+            </select>
+            <select id="sel-search-budget" title="Maximum verifier kernel steps">
+              <option value="16">Budget: 16 steps</option>
+              <option value="64" selected>Budget: 64 steps</option>
+              <option value="256">Budget: 256 steps</option>
+            </select>
+            <select id="sel-search-wit" title="WIT witness retention policy during search">
+              <option value="latest_1" selected>WIT: latest_1</option>
+              <option value="all">WIT: all</option>
+              <option value="none">WIT: none</option>
+            </select>
+            <button id="btn-run-search" class="btn-primary" title="Run multi-step search and replay winning proof into the live session">🔍 Run Search</button>
+          </div>
+          <div id="search-result-bar" class="row mono text-2xs muted" style="display:none;"></div>
+        </div>
+        <div id="model-backend-warn" class="warn-banner">
+          ⚠ Active session uses <strong>Track B (Lean 4 MetaM)</strong>, but the selected checkpoint was trained on <strong>Track A (Rust BV synthesis)</strong>. Logit masking still enforces Track-B grammar, though predictions will reflect Track-A priors.
+        </div>
+      </div>
+    </section>
+
+    <!-- MAIN 2-COLUMN WORKBENCH GRID -->
+    <div class="grid-main">
+
+      <!-- LEFT COLUMN (7 cols): 3-Zone Transactional Memory -->
+      <section class="col-stack">
+        <!-- ZONE 1 -->
+        <div class="card">
+          <div class="card-hdr">
+            <div class="row">
+              <span class="badge badge-sec mono">ZONE 1</span>
+              <span class="fw-600 text-xs">Problem Spec</span>
+              <span class="muted text-2xs">(Pinned · Immutable)</span>
+            </div>
+            <span class="mono text-2xs muted">&lt;BOS&gt; …</span>
+          </div>
+          <div id="zone1-body" class="card-body"></div>
+        </div>
+
+        <!-- ZONE 2 -->
+        <div id="zone2-card" class="card">
+          <div class="card-hdr">
+            <div class="row">
+              <span class="badge badge-err mono">ZONE 2</span>
+              <span class="fw-600 text-xs">BAN Graveyard &amp; Proved Lemmas</span>
+              <span class="muted text-2xs">(Append-only across BACK)</span>
+            </div>
+            <span class="mono text-2xs muted">&lt;Z2&gt;</span>
+          </div>
+          <div id="zone2-body" class="card-body"></div>
+        </div>
+
+        <!-- ZONE 3 -->
+        <div id="zone3-card" class="card">
+          <div class="card-hdr">
+            <div class="row">
+              <span class="badge badge-pri-out mono">ZONE 3</span>
+              <span class="fw-600 text-xs">Active Branch Stack</span>
+              <span class="muted text-2xs">(Truncated on BACK!)</span>
+            </div>
+            <span class="mono text-2xs muted">&lt;Z3&gt;</span>
+          </div>
+          <div id="zone3-body" class="card-body"></div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN (5 cols): Proof Tree + Scope Decoder + Oracle Inspector -->
+      <aside class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="fw-600 text-xs">Proof Tree &amp; Active Focus</span>
+            <span class="mono text-2xs muted">DFS pre-order</span>
+          </div>
+          <div id="proof-tree" class="card-body"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="fw-600 text-xs">Live Scope &amp; Sigil Decoder</span>
+            <span class="mono text-2xs muted">L / @ / ? / ^ / $</span>
+          </div>
+          <div id="scope-table" class="card-body"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="fw-600 text-xs">Kernel &amp; Oracle Inspector</span>
+            <span id="oracle-hdr-sub" class="mono text-2xs muted">EVAL · O_FUZZ · O_SMT</span>
+          </div>
+          <div id="oracle-panel" class="card-body"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- BOTTOM PANEL: Free-Text Command Composer + Live 252-Token LL(2) Logit-Mask Palette -->
+    <section class="card">
+      <div class="card-hdr">
+        <div class="row">
+          <span class="fw-600 text-xs">LL(2) + Scope Logit-Mask Composer</span>
+          <span class="muted text-2xs">Type TraceTT v11 directly or click glowing legal tokens driven live by <code class="mono">session.logit_mask()</code></span>
+        </div>
+        <div class="row">
+          <label class="check-lbl text-xs muted">
+            <input type="checkbox" id="chk-legal-only" /> Legal tokens only
+          </label>
+          <button id="comp-undo" class="btn-sm">⌫ Undo Token</button>
+          <button id="comp-clear" class="btn-sm muted">Clear</button>
+          <button id="comp-exec" class="btn-sm btn-primary">↵ Execute Command</button>
+        </div>
+      </div>
+      <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="row" style="align-items:stretch;">
+          <input id="comp-input" type="text" class="mono" style="flex:1; min-width:260px;"
+                 placeholder="Type a TraceTT command (e.g. STEP @0 : ... , TRY ?0 := ... , CALL ?1 := O_SMT, BACK @0, QED) or click tokens below…" />
+          <span id="comp-mask-count" class="pill mono" style="display:inline-flex; align-items:center;">0 legal / 252</span>
+        </div>
+        <div id="comp-preview" class="human-line" style="display:none; margin-top:0;"></div>
+        <div id="comp-palette" class="palette-grid"></div>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- Custom Problem Modal -->
+  <div id="custom-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-hdr">
+        <span class="fw-600 text-xs">Custom Problem Setup (LEARN / GOAL commands, one per line)</span>
+        <button id="btn-custom-close" class="btn-sm">✕</button>
+      </div>
+      <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="row between">
+          <div class="row">
+            <label class="text-xs muted fw-600">Backend:</label>
+            <select id="custom-backend">
+              <option value="track_a">Track A (Rust Kernel)</option>
+              <option value="lean">Track B (Lean 4 MetaM)</option>
+            </select>
+          </div>
+          <div class="row">
+            <button id="btn-tpl-track-a" class="btn-sm">Track-A BV8 Template</button>
+            <button id="btn-tpl-track-b" class="btn-sm">Track-B Lean 4 Template</button>
+          </div>
+        </div>
+        <textarea id="custom-textarea" rows="5" class="mono" style="width:100%; resize:vertical;">LEARN L0 : (-> BV8 BV8) := (lam BV8 (add (add ^0 (bv BV8 N5)) (bv BV8 N3)))
+GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</textarea>
+        <div class="row between">
+          <span id="custom-hint" class="text-2xs muted">Commands are verified immediately by the selected kernel backend.</span>
+          <div class="row">
+            <button id="btn-custom-cancel">Cancel</button>
+            <button id="btn-custom-load" class="btn-primary">Load into Kernel</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
