@@ -119,7 +119,7 @@
 
 ---
 
-### Phase 6.3 — Mid-Branch `LEARN` Lemma Invention, Track-B Forced-Failure Fix, & Expanded Real-World Benchmarks (`Experiment 14`)
+### Phase 6.3 — Mid-Branch `LEARN` Lemma Invention, Track-B Forced-Failure Fix, & Expanded Real-World Benchmarks (`Experiment 14`) *(Complete — `25fb760`)*
 **Goal:** Unlock the final untested capability of TraceTT v11 — **autonomous mid-branch `LEARN` helper-lemma invention in Zone 2** — fix Track-B forced-failure seeding (`ff_seeded > 0` on Lean GRPO steps), and scale unmodified external evaluation to `100+` Lean 4 theorems and `50+` LLVM/Souper bitvector superoptimization targets.
 
 1. **Fix Track-B Forced-Failure Seeding (`python/tracett_lm/grpo.py`, Critique #3.2):**
@@ -146,20 +146,23 @@
 
 ---
 
-### Phase 6.4 — Parameter Scaling Law (`3M → 10M → 25M`) & Publication / Release Package (`Experiment 15`)
-**Goal:** Map the exact parameter-efficiency scaling curve for pure-reasoning 1-byte transformers and synthesize Experiments 01–15 into a publication-ready technical report and visual figure suite.
+### Phase 6.4 — Parameter Scaling Law (`3M → 10M → 28M` on `joint_ab_v2`) & Publication / Release Package (`Experiment 15`)
+**Goal:** Map the exact parameter-efficiency scaling curve for pure-reasoning 1-byte transformers on the unsaturated `v2` joint corpus (directly testing whether Experiment 14's remaining autonomous `LEARN`, Lean `105`, and Souper `52` gaps are capacity-bound) and synthesize Experiments 01–15 into a publication-ready technical report and visual figure suite.
 
-1. **Matched `Plain` Parameter Scaling Sweep on `data/joint_ab_v1/`:**
-   - Add `8l_160d` (**~3.0M params**) and `16l_384d` (**~28M params**, check `batch_size=4, grad_accum=4` to stay safely `< 6 GB` VRAM on RTX 2070 SUPER!) presets to `python/tracett_lm/model.py`.
-   - Train both on the exact same `data/joint_ab_v1/` shards (`8` epochs, `block_size=2048`, `seed=42`) and compare **3M vs. 9.7M vs. ~28M** on Track-A ID/R1/OOD, Track-B ID/OOD/Lean-Init, and per-token latency/VRAM — directly answering whether remaining OOD gaps are capacity-bound or data/search-bound.
+1. **Matched `Plain` Parameter Scaling Sweep on `data/joint_ab_v2/` (`4,608` Steps / `8` Epochs, `seed = 42`):**
+   - Add `8l_160d` (**~3.0M params**) and `16l_384d` (**~28M params**, use `--batch-size 4 --grad-accum 4` to preserve effective batch `16` while staying safely `< 6 GB` VRAM on the 8 GB RTX 2070 SUPER!) presets to `python/tracett_lm/model.py` (with a fast CPU forward/backward/KV-cache parity unit test).
+   - **Reuse existing `9.71M` anchor:** `checkpoints/sft_joint_ab_v2_plain_12l_256d.pt` (`12l_256d`, `4,608` steps, `warmup_steps=350`, `best_val_loss=0.0190`, cached in `checkpoints/exp14_phase63_results.json`) — zero wasted retraining!
+   - Train `checkpoints/sft_joint_ab_v2_plain_8l_160d.pt` (~3M) and `checkpoints/sft_joint_ab_v2_plain_16l_384d.pt` (~28M) on `data/joint_ab_v2/` with identical `--no-mudd --no-xsa --epochs 8 --block-size 2048 --warmup-steps 350 --eval-interval 250 --compile --device cuda --seed 42`.
+   - Evaluate **3M vs. 9.71M vs. ~28M** head-to-head (`wit_policy="latest_1"`, greedy `k=1` + paired McNemar's tests & 95% Wilson CIs) across **Spec 9**, **Track-A ID `500` / Rung-1 `140` / Frozen OOD `180` / Souper `52`**, **Track-B ID `500` / Frozen OOD `180` / `reach_k4` `100` / Lean `105`** (with zero-axiom audit, live mid-branch `LEARN` invention rate on `Nat.add_comm`-class theorems, and live witness-driven `EVAL` rate), plus **per-token rollout latency and peak train/eval VRAM**.
+   - *(Optional, if `28M` SFT shows a clear jump on Lean `105` / `LEARN` / OOD `180`:)* run a 60-step Stage-2 Joint GRPO pass on `28M` (`grpo_joint_ab_v2_plain_16l_384d.pt`) to see the full RLVR + capacity ceiling!
 2. **Reproducible Figure Generator & Unified Technical Report (`scripts/make_figures.py` → `docs/figures/`, `docs/REPORT.md`):**
-   - Generate crisp SVG/PNG plots directly from `checkpoints/exp05..exp15*.json`:
+   - Generate crisp SVG/PNG plots directly from `checkpoints/exp05..exp15*.json` (plus `exp13b_reviewer_controls.json` and `exp14_*.json`):
      1. 3-Zone vs. Flat CoT multi-failure depth scaling (`k_fail = 0..6`: accuracy, peak tokens, VRAM, throughput).
      2. Recency-Bounded `WIT` (`all` vs. `latest_1` vs. `none`) Pareto frontier across Track A & Track B.
      3. 2×2 `MUDD × XSA` factorial interaction (OOD generalization vs. extreme-depth recovery).
-     4. Joint Track A + Track B bidirectional cross-domain transfer (9.7M Joint vs. 2×9.7M Specialists).
-     5. Test-time compute scaling curves (`Best-of-N` vs. `BAN`-sharing search) and `3M → 10M → 28M` parameter scaling curve.
-   - **Repository & Documentation Polish (Critique #4):** Move the detailed codebase walkthrough from [`README.md`](../README.md) (~71 KB) to `docs/ARCHITECTURE.md`, and turn the root [`README.md`](../README.md) into a crisp 1–2 page executive overview (1-paragraph thesis + 252-token 3-zone diagram, flagship 9.71M Joint A+B results table + 2–3 key plots, quickstart commands, and links to [`docs/REPORT.md`](REPORT.md), `docs/ARCHITECTURE.md`, and [`docs/tracett_v11_spec.md`](tracett_v11_spec.md)). Write [`docs/REPORT.md`](REPORT.md) as a unified paper-style summary linking every experiment (01–15 + 13b reviewer controls), JSON artifact, and reproduction command.
+     4. Joint Track A + Track B cross-domain transfer + step-matched control decomposition (`Exp 11` / `13b` / `14`) & unmasked vs. masked mastery (`0/1,149` ID+R1+Spec discordant pairs).
+     5. Test-time compute scaling curves (`Best-of-N` vs. `BAN`-sharing search vs. `BFS-Tree`, `v1` & `v2`) and `3M → 9.7M → 28M` parameter scaling curve (including autonomous `LEARN` & witness-driven `EVAL` emergence).
+   - **Repository & Documentation Polish (Critique #4):** Move the detailed codebase walkthrough from [`README.md`](../README.md) (~71 KB) to `docs/ARCHITECTURE.md`, and turn the root [`README.md`](../README.md) into a crisp 1–2 page executive overview (1-paragraph thesis + 252-token 3-zone diagram, flagship Joint A+B results table + 2–3 key plots, quickstart commands, and links to [`docs/REPORT.md`](REPORT.md), `docs/ARCHITECTURE.md`, and [`docs/tracett_v11_spec.md`](tracett_v11_spec.md)). Write [`docs/REPORT.md`](REPORT.md) as a unified paper-style summary linking every experiment (`01`–`15` + `13b`), JSON artifact, and reproduction command.
 
 ---
 
