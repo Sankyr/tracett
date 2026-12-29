@@ -593,3 +593,62 @@ fn mid_branch_learn_zone2_and_back_persistence() {
     assert!(m.succeeded);
     assert_eq!(m.tracked_axiom_count(), 0);
 }
+
+#[test]
+fn lean_mask_gates_track_a_code_tokens_and_active_back_marks() {
+    let mut m = new_lean();
+    assert_masked_step(&mut m, "GOAL ?0 : (pi Nat (Eq _ ^0 ^0))", "OK");
+
+    // 1. At pos 0 on Lean: STEP and BACK (empty Zone 3) must be masked OFF; IND/RW/UNFOLD/INTRO ON.
+    let m0 = compute_logit_mask(&m, &[]);
+    assert!(!m0[Token::Step as usize], "STEP must be disabled on Lean");
+    assert!(!m0[Token::Back as usize], "BACK must be disabled before any commit");
+    assert!(m0[Token::Intro as usize] && m0[Token::Ind as usize] && m0[Token::Rw as usize] && m0[Token::Unfold as usize]);
+
+    // CALL on Lean must not allow @-slots
+    let m_call = compute_logit_mask(&m, &[Token::Call]);
+    for s in 0..16 {
+        assert!(!m_call[Token::Slot0 as usize + s]);
+    }
+    assert!(!m_call[Token::SlotPlus as usize]);
+
+    // 2. INTRO creates commit on ?0 -> BACK enabled with ONLY ?0 (no ?1..15, no @0..15).
+    assert_masked_step(&mut m, "INTRO", "OK [ [ $0 : Nat ; ] ?1 : (Eq _ $0 $0) ; ]");
+    let m_pos0 = compute_logit_mask(&m, &[]);
+    assert!(m_pos0[Token::Back as usize]);
+    assert!(!m_pos0[Token::Step as usize]);
+    let m_back = compute_logit_mask(&m, &[Token::Back]);
+    assert!(m_back[Token::Hole0 as usize]);
+    for id in 1..16 {
+        assert!(!m_back[Token::Hole0 as usize + id]);
+    }
+    for id in 0..16 {
+        assert!(!m_back[Token::Slot0 as usize + id]);
+    }
+    assert!(!m_back[Token::HolePlus as usize] && !m_back[Token::SlotPlus as usize]);
+
+    // 3. Track-A Code tokens must be gated OFF in term positions on Lean!
+    let try_head = tokenize("TRY ?1 := (").unwrap();
+    let m_try_lparen = compute_logit_mask(&m, &try_head);
+    for forbidden in [
+        Token::CVar,
+        Token::CConst,
+        Token::CLet,
+        Token::COp,
+        Token::CApp,
+        Token::Code,
+        Token::Run,
+        Token::Cost,
+    ] {
+        assert!(
+            !m_try_lparen[forbidden as usize],
+            "Track-A token {:?} must be masked OFF on Lean backend",
+            forbidden
+        );
+    }
+    let try_root = tokenize("TRY ?1 :=").unwrap();
+    let m_try_root = compute_logit_mask(&m, &try_root);
+    for forbidden in [Token::Code, Token::Run, Token::Cost] {
+        assert!(!m_try_root[forbidden as usize]);
+    }
+}

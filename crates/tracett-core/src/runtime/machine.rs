@@ -1988,6 +1988,43 @@ impl SearchMachine {
     pub fn defined_lemmas(&self) -> Vec<usize> {
         self.lemmas.keys().copied().collect()
     }
+
+    /// Return `(rollback_holes, rollback_slots)`: the exact sets of hole and slot IDs
+    /// that currently have an active rollback mark in `zone3` (matching `exec_back`).
+    pub fn rollback_targets(&self) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let mut holes = BTreeSet::new();
+        let mut slots = BTreeSet::new();
+        for e in &self.zone3 {
+            if let Some(commit) = &e.commit {
+                match &commit.kind {
+                    CommitKind::SlotStep {
+                        owner_hole,
+                        slot,
+                        is_cut,
+                        cut_hole,
+                        ..
+                    } => {
+                        slots.insert(*slot);
+                        holes.insert(*owner_hole);
+                        if *is_cut {
+                            if let Some(ch) = cut_hole {
+                                holes.insert(*ch);
+                            }
+                        }
+                    }
+                    CommitKind::TryRefinement { hole, .. } => {
+                        holes.insert(*hole);
+                    }
+                }
+            }
+        }
+        (holes, slots)
+    }
+
+    /// Whether at least one active rollback target exists in `zone3`.
+    pub fn has_rollback_targets(&self) -> bool {
+        self.zone3.iter().any(|e| e.commit.is_some())
+    }
 }
 
 fn parse_surface_term_str(s: &str) -> Result<SurfaceTerm, ErrCode> {

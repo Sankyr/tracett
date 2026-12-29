@@ -393,3 +393,88 @@ fn test_solved_cut_back_emits_def_and_focus_guard() {
     assert_eq!(m.step_str("TRY ?1 := decide"), Reply::Ok(vec![]));
     assert_eq!(m.step_str("QED"), Reply::Ok(vec![]));
 }
+
+#[test]
+fn test_mask_active_back_gating_and_width_bounded_bv_hex() {
+    let mut m = SearchMachine::default();
+    assert_eq!(
+        m.step_str("LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N1)))"),
+        Reply::Ok(vec![])
+    );
+    assert_eq!(
+        m.step_str("GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))"),
+        Reply::Ok(vec![])
+    );
+
+    // 1. Empty Zone 3: BACK must be masked OFF at position 0.
+    let m0 = compute_logit_mask(&m, &[]);
+    assert!(!m0[Token::Back as usize], "BACK must be disabled when Zone 3 is empty");
+
+    // 2. Non-committing turns (EVAL / FAIL) in Zone 3: BACK must STILL be disabled!
+    assert!(reply_to_string(&m.step_str("EVAL (L0 (bv BV8 N0))")).starts_with("RES "));
+    assert_eq!(m.step_str("TRY ?0 := decide"), Reply::Fail { err: ErrCode::Type, wit: vec![] });
+    let m_after_eval = compute_logit_mask(&m, &[]);
+    assert!(
+        !m_after_eval[Token::Back as usize],
+        "BACK must stay disabled when Zone 3 only contains EVAL/FAIL turns"
+    );
+
+    // 3. After STEP @0, BACK is enabled and ONLY @0 / ?0 are allowed after BACK.
+    assert_eq!(m.step_str("STEP @0 : (Code BV8 BV8) := (c_var N0)"), Reply::Ok(vec![]));
+    let m_after_step = compute_logit_mask(&m, &[]);
+    assert!(m_after_step[Token::Back as usize], "BACK must be enabled after STEP @0");
+    let m_back_arg = compute_logit_mask(&m, &[Token::Back]);
+    assert!(m_back_arg[Token::Slot0 as usize]);
+    assert!(m_back_arg[Token::Hole0 as usize]);
+    for id in 1..16 {
+        assert!(!m_back_arg[Token::Slot0 as usize + id], "@{} should not be legal", id);
+        assert!(!m_back_arg[Token::Hole0 as usize + id], "?{} should not be legal", id);
+    }
+    assert!(!m_back_arg[Token::SlotPlus as usize]);
+    assert!(!m_back_arg[Token::HolePlus as usize]);
+
+    // 4. Root BACK @0 empties Zone 3 -> BACK disabled again.
+    assert!(reply_to_string(&m.step_str("BACK @0")).starts_with("BAN @0"));
+    assert!(!compute_logit_mask(&m, &[])[Token::Back as usize]);
+
+    // 5. Width-bounded BV hex literals: BV8 <= 2, BV16 <= 4, BV32 <= 8, BV64 <= 16, nonstd <14> (20b) <= 5.
+    let cases: &[(&str, &str)] = &[
+        ("STEP @0 : (Code BV8 BV8) := (c_const (bv BV8 <2", "2"),
+        ("STEP @0 : (Code BV16 BV16) := (c_const (bv BV16 <FFF", "F"),
+        ("STEP @0 : (Code BV32 BV32) := (c_const (bv BV32 <8000000", "0"),
+        ("STEP @0 : (Code BV64 BV64) := (c_const (bv BV64 <123456789ABCDEF", "0"),
+        ("EVAL (bv <14> <1234", "5"),
+    ];
+    for &(before_cap, last_digit) in cases {
+        let mut toks = tokenize(&format!("{}>", before_cap)).unwrap();
+        toks.pop(); // drop trailing `>` to inspect open angle right before cap
+        let m_under = compute_logit_mask(&m, &toks);
+        assert!(
+            (0..16).all(|d| m_under[Token::Hex0 as usize + d]),
+            "hex digits should be allowed before cap for {}",
+            before_cap
+        );
+        // Append the final allowed digit -> now at cap: ALL hex digits must be blocked, `>` MUST be allowed!
+        let mut toks_at_cap = tokenize(&format!("{}{}>", before_cap, last_digit)).unwrap();
+        toks_at_cap.pop();
+        let m_cap = compute_logit_mask(&m, &toks_at_cap);
+        for d in 0..16 {
+            assert!(
+                !m_cap[Token::Hex0 as usize + d],
+                "hex digit {:X} must be blocked at width cap for {}{}",
+                d,
+                before_cap,
+                last_digit
+            );
+        }
+        assert!(m_cap[Token::RAngle as usize], "`>` must be legal at width cap");
+    }
+
+    // 6. Unbounded Nat / Int hex literals still allow > 16 hex digits.
+    let mut nat_toks = tokenize("EVAL <123456789ABCDEF01>").unwrap();
+    nat_toks.pop();
+    assert!(compute_logit_mask(&m, &nat_toks)[Token::Hex0 as usize]);
+    let mut int_toks = tokenize("EVAL (int <-123456789ABCDEF01>)").unwrap();
+    int_toks.truncate(int_toks.len() - 2); // drop `>` and `)`
+    assert!(compute_logit_mask(&m, &int_toks)[Token::Hex0 as usize]);
+}

@@ -123,11 +123,12 @@ Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into
 | **14** | [`14_phase63_learn_eval_and_external_transfer.md`](experiments/14_phase63_learn_eval_and_external_transfer.md) | `exp14_phase63_results.json` | Witness `EVAL` doubles Track-A OOD (`17.8% → 43.3%`, `p=3.54e-9`); `52/105` Lean (`p=0.0213`) |
 | **14b** | [`14b_v2_search_and_k4.md`](experiments/14b_v2_search_and_k4.md) | `exp14b_v2_search_and_k4.json` | `v2` Arm B breaks `50%` Track-A OOD (`91/180`, `p=0.0391` vs. Best-of-N) & `57/105` Lean |
 | **15** | [`15_scaling_sweep.md`](experiments/15_scaling_sweep.md) | `exp15_scaling_and_search.json` | `3M→9.71M→28.4M` scaling, `28.4M` GRPO `98.6%/96.2%/99.0%` records, `58/105` Lean + `miniF2F` |
+| **15b** | [`15b_failure_audit_and_mask_hardening.md`](experiments/15b_failure_audit_and_mask_hardening.md) | `exp15b_mask_hardening.json` | 6-mode failure audit & `mask.rs` hardening: `28.4M` greedy Lean `105` `34→47/105` (`p=0.00235`), `0.00%` Souper `E_TERM` |
 
 ### Quick Reproduction
 
 ```bash
-# Build Lean 4 server + verify all Rust (30) & CPU Python (112) unit/integration tests
+# Build Lean 4 server + verify all Rust (32) & CPU Python (116) unit/integration tests
 (cd lean && lake build)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v

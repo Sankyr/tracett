@@ -1,7 +1,7 @@
 //! Lightweight LL(2) + scope/arity 256-token logit mask for inference & RL rollouts
 //! (Spec Section 7). Eliminates syntax/canonical/`E_TERM` waste before sampling.
 
-use crate::ast::MAX_HEX_DIGITS;
+use crate::ast::{MAX_BV_WIDTH, MAX_HEX_DIGITS};
 use crate::backend::BackendKind;
 use crate::machine::{HoleStatus, SearchMachine};
 use crate::parser::token_to_code_op;
@@ -21,7 +21,8 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
         let inside = &prefix[angle_idx + 1..];
         let is_signed = prev_before_angle == Some(Token::IntLit);
         let is_loc_ge8 = prev_before_angle == Some(Token::LocPlus);
-        mask_inside_angle(inside, is_signed, is_loc_ge8, &mut mask);
+        let max_hex_digits = angle_max_hex_digits(prefix, angle_idx);
+        mask_inside_angle(inside, is_signed, is_loc_ge8, max_hex_digits, &mut mask);
         return mask;
     }
 
@@ -44,26 +45,31 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
             mask[Token::Call as usize] = true;
         } else if machine.state.focus.is_none() {
             mask[Token::Qed as usize] = true;
-            mask[Token::Back as usize] = true;
+            if machine.has_rollback_targets() {
+                mask[Token::Back as usize] = true;
+            }
             mask[Token::Learn as usize] = true;
             mask[Token::Call as usize] = true;
         } else {
             for op in [
                 Token::Focus,
                 Token::Intro,
-                Token::Step,
                 Token::Try,
                 Token::Eval,
                 Token::Call,
                 Token::Learn,
-                Token::Back,
             ] {
                 mask[op as usize] = true;
+            }
+            if machine.has_rollback_targets() {
+                mask[Token::Back as usize] = true;
             }
             if machine.backend_kind == BackendKind::Lean {
                 mask[Token::Ind as usize] = true;
                 mask[Token::Rw as usize] = true;
                 mask[Token::Unfold as usize] = true;
+            } else {
+                mask[Token::Step as usize] = true;
             }
         }
         return mask;
@@ -174,13 +180,13 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
         }
         Token::Back => {
             if rest.is_empty() {
-                // Allow any hole/slot token (could tighten to active marks; 0..15 + escapes)
-                for id in 0..16 {
-                    mask[Token::Hole0 as usize + id] = true;
-                    mask[Token::Slot0 as usize + id] = true;
+                let (holes, slots) = machine.rollback_targets();
+                for h in holes {
+                    allow_hole_id(h, &mut mask);
                 }
-                mask[Token::HolePlus as usize] = true;
-                mask[Token::SlotPlus as usize] = true;
+                for s in slots {
+                    allow_slot_id(s, &mut mask);
+                }
             } else if is_complete_addr(rest) {
                 mask[Token::Newline as usize] = true;
             }
@@ -200,7 +206,7 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
                 }
             }
         }
-        Token::Step => {
+        Token::Step if machine.backend_kind != BackendKind::Lean => {
             // STEP @fresh : Type := Term
             if rest.is_empty() {
                 let live = machine.live_slots();
@@ -286,13 +292,15 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
                         allow_hole_id(cur, &mut mask);
                     }
                     mask[Token::Underscore as usize] = true;
-                    let live = machine.live_slots();
-                    for id in 0..16 {
-                        if !live.contains(&id) {
-                            mask[Token::Slot0 as usize + id] = true;
+                    if machine.backend_kind != BackendKind::Lean {
+                        let live = machine.live_slots();
+                        for id in 0..16 {
+                            if !live.contains(&id) {
+                                mask[Token::Slot0 as usize + id] = true;
+                            }
                         }
+                        mask[Token::SlotPlus as usize] = true;
                     }
-                    mask[Token::SlotPlus as usize] = true;
                     let defs = machine.defined_lemmas();
                     for id in 0..16 {
                         if !defs.contains(&id) {
@@ -515,19 +523,24 @@ fn mask_term_position(
             allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, slice.is_empty(), mask);
         }
         Some(FrameKind::Empty) => {
-            // Head after `(`: special forms, CodeExpr heads, or term start
+            // Head after `(`: special forms, CodeExpr heads (Track A only), or term start
             for tok in [
                 Token::Type, Token::BV, Token::Bv, Token::Zext, Token::Sext, Token::Extract,
                 Token::IntLit, Token::Lam, Token::Pi, Token::Arrow, Token::Let, Token::Sig,
                 Token::Ex, Token::Pair, Token::Fst, Token::Snd, Token::Inl, Token::Inr,
                 Token::Ite, Token::Eq, Token::Subst, Token::Absurd, Token::Dne,
-                Token::CVar, Token::CConst, Token::CLet, Token::COp, Token::CApp,
             ] {
                 mask[tok as usize] = true;
             }
             if machine.backend_kind == BackendKind::Lean {
                 mask[Token::Nil as usize] = true;
                 mask[Token::Elim as usize] = true;
+            } else {
+                for tok in [
+                    Token::CVar, Token::CConst, Token::CLet, Token::COp, Token::CApp,
+                ] {
+                    mask[tok as usize] = true;
+                }
             }
             allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, false, mask);
             // Underscore/Decide/Refl cannot be function head
@@ -719,7 +732,7 @@ fn allow_general_term_start(
         Token::Add, Token::Sub, Token::Mul, Token::Div, Token::Mod,
         Token::Lt, Token::Le, Token::SLt, Token::SLe, Token::Ltb, Token::Leb, Token::SLtb, Token::SLeb,
         Token::Band, Token::Bor, Token::Bxor, Token::Bnot, Token::Shl, Token::Lshr, Token::Ashr, Token::Concat,
-        Token::Code, Token::Run, Token::Cost, Token::Eqv,
+        Token::Eqv,
     ] {
         mask[tok as usize] = true;
     }
@@ -729,6 +742,10 @@ fn allow_general_term_start(
             Token::Map, Token::Fold, Token::Zip, Token::Slice,
             Token::StepRel, Token::Reach, Token::Inv,
         ] {
+            mask[tok as usize] = true;
+        }
+    } else {
+        for tok in [Token::Code, Token::Run, Token::Cost] {
             mask[tok as usize] = true;
         }
     }
@@ -789,6 +806,14 @@ fn allow_hole_id(h: usize, mask: &mut [bool; VOCAB_SIZE]) {
     }
 }
 
+fn allow_slot_id(s: usize, mask: &mut [bool; VOCAB_SIZE]) {
+    if s < 16 {
+        mask[Token::Slot0 as usize + s] = true;
+    } else {
+        mask[Token::SlotPlus as usize] = true;
+    }
+}
+
 fn allow_nat_lit_start(mask: &mut [bool; VOCAB_SIZE]) {
     for n in 0..=15 {
         mask[Token::N0 as usize + n] = true;
@@ -825,7 +850,59 @@ fn find_unclosed_angle(tokens: &[Token]) -> Option<usize> {
     open
 }
 
-fn mask_inside_angle(inside: &[Token], is_signed: bool, is_loc_ge8: bool, mask: &mut [bool; VOCAB_SIZE]) {
+/// Determine the maximum legal hex digit count for an open `< ... >` at `prefix[angle_idx]`.
+/// Inside `(bv W <...>)`, caps strictly to `ceil(width / 4)` (`BV8 <= 2`, `BV16 <= 4`,
+/// `BV32 <= 8`, `BV64 <= 16`, or `ceil(w / 4)` for non-standard widths).
+/// Inside `(BV <...>)` or the width position of `(bv <...> ...)`, caps to `4` (`MAX_BV_WIDTH = 0x1000`).
+fn angle_max_hex_digits(prefix: &[Token], angle_idx: usize) -> usize {
+    if angle_idx >= 1 {
+        match prefix[angle_idx - 1] {
+            Token::BV | Token::Bv => return 4,
+            _ => {}
+        }
+    }
+    if angle_idx >= 2 && prefix[angle_idx - 2] == Token::Bv {
+        let width_opt: Option<usize> = match prefix[angle_idx - 1] {
+            Token::BV8 => Some(8),
+            Token::BV16 => Some(16),
+            Token::BV32 => Some(32),
+            Token::BV64 => Some(64),
+            t => t.small_nat().map(|w| w as usize).filter(|&w| w >= 1),
+        };
+        if let Some(w) = width_opt {
+            return ((w + 3) / 4).clamp(2, MAX_HEX_DIGITS);
+        }
+    }
+    if angle_idx >= 4 && prefix[angle_idx - 1] == Token::RAngle {
+        if let Some(open_rel) = prefix[..angle_idx - 1].iter().rposition(|&t| t == Token::LAngle) {
+            if open_rel >= 1 && prefix[open_rel - 1] == Token::Bv {
+                let mut w: usize = 0;
+                let mut valid = true;
+                for &d in &prefix[open_rel + 1..angle_idx - 1] {
+                    if let Some(v) = d.hex_digit() {
+                        w = w.saturating_mul(16).saturating_add(v as usize);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && w >= 1 {
+                    let capped_w = w.min(MAX_BV_WIDTH as usize);
+                    return ((capped_w + 3) / 4).clamp(2, MAX_HEX_DIGITS);
+                }
+            }
+        }
+    }
+    MAX_HEX_DIGITS
+}
+
+fn mask_inside_angle(
+    inside: &[Token],
+    is_signed: bool,
+    is_loc_ge8: bool,
+    max_hex_digits: usize,
+    mask: &mut [bool; VOCAB_SIZE],
+) {
     let has_minus = inside.first() == Some(&Token::Minus);
     let digits = if has_minus { &inside[1..] } else { inside };
 
@@ -845,7 +922,7 @@ fn mask_inside_angle(inside: &[Token], is_signed: bool, is_loc_ge8: bool, mask: 
         }
         return;
     }
-    if digits.len() < MAX_HEX_DIGITS {
+    if digits.len() < max_hex_digits {
         for d in 0..=15 {
             mask[Token::Hex0 as usize + d] = true;
         }

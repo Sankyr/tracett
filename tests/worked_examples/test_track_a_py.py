@@ -124,3 +124,45 @@ def test_example_6_4_6_5_6_8_py():
         ("TRY ?2 := decide", "OK"),
         ("QED", "OK"),
     ])
+
+
+def test_mask_hardening_active_back_and_bv_hex_cap_py():
+    sess = tracett_core.Session(backend="track_a")
+    assert sess.step_str("LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N1)))") == "OK"
+    assert sess.step_str("GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))") == "OK"
+
+    back_id = tracett_core.py_tokenize("BACK")[0]
+    step_id = tracett_core.py_tokenize("STEP")[0]
+    slot0_id = tracett_core.py_tokenize("@0")[0]
+    slot1_id = tracett_core.py_tokenize("@1")[0]
+    hole0_id = tracett_core.py_tokenize("?0")[0]
+    hole1_id = tracett_core.py_tokenize("?1")[0]
+    rangle_id = tracett_core.py_tokenize(">")[0]
+
+    # Empty Zone 3 and EVAL-only Zone 3: BACK must be blocked
+    assert sess.logit_mask([])[step_id] is True
+    assert sess.logit_mask([])[back_id] is False
+    assert sess.step_str("EVAL (L0 (bv BV8 N0))").startswith("RES ")
+    assert sess.logit_mask([])[back_id] is False
+
+    # After STEP @0, BACK is allowed with ONLY @0 and ?0
+    assert sess.step_str("STEP @0 : (Code BV8 BV8) := (c_var N0)") == "OK"
+    assert sess.logit_mask([])[back_id] is True
+    m_back = sess.logit_mask([back_id])
+    assert m_back[slot0_id] is True and m_back[hole0_id] is True
+    assert m_back[slot1_id] is False and m_back[hole1_id] is False
+
+    # BV8 hex literal caps strictly at 2 hex digits (forcing `>`)
+    bv8_at_cap = list(tracett_core.py_tokenize("STEP @1 : (Code BV8 BV8) := (c_const (bv BV8 <22>))"))[:-3]
+    m_bv8 = sess.logit_mask(bv8_at_cap)
+    assert m_bv8[rangle_id] is True
+    hex0_id = tracett_core.py_tokenize("<10>")[2]  # '0'
+    for d in range(16):
+        assert m_bv8[hex0_id + d] is False
+
+    # BV16 hex literal caps strictly at 4 hex digits
+    bv16_at_cap = list(tracett_core.py_tokenize("EVAL (bv BV16 <FFFF>)"))[:-2]
+    m_bv16 = sess.logit_mask(bv16_at_cap)
+    assert m_bv16[rangle_id] is True
+    for d in range(16):
+        assert m_bv16[hex0_id + d] is False

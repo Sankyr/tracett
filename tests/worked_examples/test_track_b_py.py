@@ -353,3 +353,33 @@ def test_mid_branch_learn_nat_comm_and_list_reverse_py() -> None:
     assert s3.succeeded is True and s3.tracked_axiom_count == 0
 
 
+def test_lean_mask_hardening_no_code_bleed_and_active_back_py() -> None:
+    """Verify Track-A Code/STEP tokens are gated off on Lean and BACK only allows active marks."""
+    sess = tracett_core.Session(backend="lean")
+    _step_masked(sess, "GOAL ?0 : (pi Nat (Eq _ ^0 ^0))", "OK")
+
+    back_id = tracett_core.py_tokenize("BACK")[0]
+    step_id = tracett_core.py_tokenize("STEP")[0]
+    hole0_id = tracett_core.py_tokenize("?0")[0]
+    hole1_id = tracett_core.py_tokenize("?1")[0]
+    slot0_id = tracett_core.py_tokenize("@0")[0]
+
+    m0 = sess.logit_mask([])
+    assert m0[step_id] is False
+    assert m0[back_id] is False
+
+    assert sess.step_str("INTRO").startswith("OK")
+    assert sess.logit_mask([])[back_id] is True
+    m_back = sess.logit_mask([back_id])
+    assert m_back[hole0_id] is True
+    assert m_back[hole1_id] is False
+    assert m_back[slot0_id] is False
+
+    # Track-A Code tokens must be blocked after `TRY ?1 := (`
+    pref = list(tracett_core.py_tokenize("TRY ?1 := ("))
+    m_term = sess.logit_mask(pref)
+    for tok_str in ("c_var", "c_const", "c_let", "c_op", "c_app", "Code", "run", "cost"):
+        tid = tracett_core.py_tokenize(tok_str)[0]
+        assert m_term[tid] is False, f"{tok_str} must be blocked on Lean backend"
+
+
