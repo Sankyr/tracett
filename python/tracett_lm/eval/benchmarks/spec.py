@@ -283,3 +283,22 @@ SPEC_WORKED_EXAMPLES: list[dict[str, Any]] = [
         ],
     },
 ]
+
+
+def get_spec_problems(backend: str | None = None) -> list[dict[str, Any]]:
+    """Return Spec Worked Examples formatted as benchmark problem dicts, optionally filtered by backend."""
+    out: list[dict[str, Any]] = []
+    for ex in SPEC_WORKED_EXAMPLES:
+        ex_backend = ex.get("backend", "track_a")
+        if backend is not None and ex_backend != backend:
+            continue
+        out.append(
+            {
+                "id": ex["id"],
+                "family": ex["id"],
+                "title": ex["title"],
+                "backend": ex_backend,
+                "setup_cmds": list(ex["setup_cmds"]),
+            }
+        )
+    return out

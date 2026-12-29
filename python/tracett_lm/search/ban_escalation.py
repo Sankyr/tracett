@@ -10,12 +10,10 @@ import torch
 import tracett_core
 
 from tracett_lm.model import TraceTTLM
-from tracett_lm.search.decode import (
-    batched_decode_one_turn,
-    is_pure_lean_problem,
-    make_session,
-)
+from tracett_lm.model.decode import batched_decode_one_turn
+from tracett_lm.search.decode import is_pure_lean_problem
 from tracett_lm.search.types import DEFAULT_BUDGETS, summarize_budget_outcomes
+from tracett_lm.session import make_session
 from tracett_lm.tokens import BAN_ID, EVAL_ID, LEARN_ID, NEWLINE_ID, Z3_ID
 
 
@@ -93,6 +91,7 @@ def run_arm_b_ban_escalation(
                     backend=backend,
                     wit_policy=wit_policy,
                     max_turns=max_budget + 64,
+                    smt_timeout_ms=3000,
                 )
                 trackers.append(
                     {

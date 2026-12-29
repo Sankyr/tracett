@@ -19,9 +19,9 @@ build/
 .ruff_cache/
 
 # Data / Checkpoints / Logs
-checkpoints/
-runs/
-data/
+/checkpoints/
+/runs/
+/data/
 *.pt
 *.pth
 *.safetensors

@@ -10,7 +10,8 @@ import torch
 import tracett_core
 
 from tracett_lm.eval.runner import evaluate_policy_batched
-from tracett_lm.data.segmenter import TOK_WIT, extract_sft_segments
+from tracett_lm.data.segmenter import extract_sft_segments
+from tracett_lm.tokens import WIT_ID as TOK_WIT
 from tracett_lm.data.track_b import (
     TRACK_B_FAMILIES,
     TRACK_B_OOD_TEMPLATES,

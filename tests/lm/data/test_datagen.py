@@ -12,30 +12,33 @@ import tracett_core
 
 from tracett_lm.data.track_a import (
     FAMILIES,
-    TOK_BACK,
-    TOK_BAN,
-    TOK_BOS,
-    TOK_CALL,
-    TOK_EOS,
-    TOK_EVAL,
-    TOK_FAIL,
-    TOK_GOAL,
-    TOK_LEARN,
-    TOK_NEWLINE,
-    TOK_OK,
-    TOK_PAD,
-    TOK_QED,
-    TOK_RES,
-    TOK_STEP,
-    TOK_TRY,
-    TOK_Z2,
-    TOK_Z3,
     build_gold_solver_cmds,
     build_trace,
     extract_sft_segments,
     generate_dataset,
     main as datagen_main,
     sample_problem,
+)
+from tracett_lm.tokens import (
+    BACK_ID as TOK_BACK,
+    BAN_ID as TOK_BAN,
+    BOS_ID as TOK_BOS,
+    CALL_ID as TOK_CALL,
+    EOS_ID as TOK_EOS,
+    EVAL_ID as TOK_EVAL,
+    FAIL_ID as TOK_FAIL,
+    GOAL_ID as TOK_GOAL,
+    LEARN_ID as TOK_LEARN,
+    NEWLINE_ID as TOK_NEWLINE,
+    OK_ID as TOK_OK,
+    PAD_ID as TOK_PAD,
+    QED_ID as TOK_QED,
+    RES_ID as TOK_RES,
+    STEP_ID as TOK_STEP,
+    TRY_ID as TOK_TRY,
+    WIT_ID as TOK_WIT,
+    Z2_ID as TOK_Z2,
+    Z3_ID as TOK_Z3,
 )
 
 
@@ -466,8 +469,6 @@ def test_exclude_eval_and_ood_eval_generation(tmp_path: Path) -> None:
 
 def test_trace_formats_flat_cot_and_no_wit_exact_loss_parity(tmp_path: Path) -> None:
     """Verify flat_cot & three_zone_no_wit match three_zone's exact positive-weight target tokens."""
-    from tracett_lm.data.segmenter import TOK_WIT
-
     # 1. Root-BACK + child-BACK traces
     root_cmds = [
         "LEARN L0 : (-> BV8 BV8) := (lam BV8 (ite (sltb ^0 (bv BV8 N0)) (bv BV8 N0) ^0))",

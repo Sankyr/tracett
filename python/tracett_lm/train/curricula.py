@@ -13,11 +13,12 @@ from tracett_lm.data.track_a import (
     bv_mask,
     fmt_bv,
     fmt_bv_type,
-    fmt_nat,
     sample_ood_problem,
     sample_problem,
 )
 from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
+from tracett_lm.session import make_session, replay_session
+from tracett_lm.tokens import fmt_nat_tok as fmt_nat
 from tracett_lm.train.rollouts import EpisodeRollout
 
 
@@ -73,9 +74,7 @@ def _propose_hard_hex_problem(rng: random.Random, idx: int) -> dict[str, Any]:
         goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))"
 
     # Kernel-verify setup commands before accepting into AZR curriculum
-    sess = tracett_core.Session()
-    assert sess.step_str(l0) == "OK", f"Invalid proposed L0: {l0}"
-    assert sess.step_str(goal) == "OK", f"Invalid proposed GOAL: {goal}"
+    make_session([l0, goal], check_setup=True)
     return {
         "id": f"azr_{kind}_{idx:05d}",
         "family": "unary_bithack",
@@ -205,9 +204,7 @@ def sample_rung1_problem(rng: random.Random, idx: int, kind: str | None = None) 
 
     l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} {spec_expr})"
     goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) {fmt_nat(bound)})))"
-    sess = tracett_core.Session()
-    assert sess.step_str(l0) == "OK", f"Invalid R1 L0: {l0}"
-    assert sess.step_str(goal) == "OK", f"Invalid R1 GOAL: {goal}"
+    make_session([l0, goal], check_setup=True)
     gold_cmds = [
         f"STEP @0 : (Code {bvt} {bvt}) := {gold_code}",
         "TRY ?0 := (pair @0 (pair ?1 ?2))",
@@ -273,9 +270,7 @@ def sample_rung3_problem(rng: random.Random, idx: int, kind: str | None = None) 
 
     l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} {spec_expr})"
     goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) {fmt_nat(bound)})))"
-    sess = tracett_core.Session()
-    assert sess.step_str(l0) == "OK", f"Invalid R3 L0: {l0}"
-    assert sess.step_str(goal) == "OK", f"Invalid R3 GOAL: {goal}"
+    make_session([l0, goal], check_setup=True)
     return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 3, "setup_cmds": [l0, goal]}
 
 
@@ -819,10 +814,10 @@ def _build_forced_failure_prefix(
         target_k = rng.randint(1, min(max_bans, len(wrong_exprs)))
         prefix: list[str] = []
         seen_bans: set[str] = set()
-        sess = tracett_core.Session(backend="track_a", wit_policy=wit_policy, max_turns=64)
-        for c in setup:
-            if sess.step_str(c).startswith("FAIL"):
-                return []
+        try:
+            sess = make_session(setup, backend="track_a", wit_policy=wit_policy, max_turns=64)
+        except ValueError:
+            return []
         injected = 0
         for expr in wrong_exprs:
             if injected >= target_k:
@@ -834,9 +829,9 @@ def _build_forced_failure_prefix(
                 "TRY ?0 := (pair @0 (pair ?1 decide))",
                 "TRY ?0 := (pair @0 (pair decide ?1))",
             ):
-                sh = tracett_core.Session(backend="track_a", wit_policy=wit_policy, max_turns=64)
-                for c in setup + prefix:
-                    sh.step_str(c)
+                sh = replay_session(
+                    setup, prefix, backend="track_a", wit_policy=wit_policy, max_turns=64, check_setup=False
+                )
                 if sh.step_str(step_cmd).startswith("FAIL"):
                     break
                 if sh.step_str(try_cmd).startswith("FAIL"):
@@ -858,10 +853,10 @@ def _build_forced_failure_prefix(
         from tracett_lm.data.track_b import fmt_int
 
         fam_l = str(prob.get("family", "")).lower()
-        sess = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
-        for c in setup:
-            if sess.step_str(c).startswith("FAIL"):
-                return []
+        try:
+            sess = make_session(setup, backend="lean", wit_policy=wit_policy, max_turns=64)
+        except ValueError:
+            return []
 
         # 1. Reachability invariants: inject 1..4 buggy inductive-step `CALL _ := O_SMT` -> `FAIL E_TEST/E_CONF WIT`
         is_reach = (
@@ -910,19 +905,19 @@ def _build_forced_failure_prefix(
             if saw_fail and saw_ban and sess.focus == h_dec and not sess.terminated:
                 return ["INTRO"] + cand
             # Fall through to generic unwrapped strategy if `L0` shape differs (e.g. multi-arg L0)
-            sess = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
-            for c in setup:
-                if sess.step_str(c).startswith("FAIL"):
-                    return []
+            try:
+                sess = make_session(setup, backend="lean", wit_policy=wit_policy, max_turns=64)
+            except ValueError:
+                return []
 
         # 3. General unwrapped Track-B goals (Nat, List, Prop):
         #    Peel outer `INTRO` binders cleanly, then attempt a realistic tactic/term failure + `BACK`
         #    (producing a genuine `BAN ?h := ... FAIL E_UNIF/E_TYPE` or Zone-3 `FAIL E_UNIF`).
         intros: list[str] = []
         for _ in range(8):
-            probe = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
-            for c in setup + intros:
-                probe.step_str(c)
+            probe = replay_session(
+                setup, intros, backend="lean", wit_policy=wit_policy, max_turns=64, check_setup=False
+            )
             if probe.step_str("INTRO").startswith("OK"):
                 sess.step_str("INTRO")
                 intros.append("INTRO")
@@ -943,9 +938,9 @@ def _build_forced_failure_prefix(
         for k in cand_vars:
             if tb_injected >= target_k:
                 break
-            sh = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
-            for c in setup + tb_prefix:
-                sh.step_str(c)
+            sh = replay_session(
+                setup, tb_prefix, backend="lean", wit_policy=wit_policy, max_turns=64, check_setup=False
+            )
             if sh.focus != h_cur or sh.terminated:
                 break
             r_ind = sh.step_str(f"IND ${k}")
@@ -972,9 +967,9 @@ def _build_forced_failure_prefix(
         # (3b) Fallback for direct `refl`-unsolvable or `prop_logic` goals:
         #      emit 1 failing `TRY ?h := refl` / `TRY ?h := $0` so Zone 3 has an active `FAIL` to recover from
         for fc in (f"TRY ?{h_cur} := refl", f"TRY ?{h_cur} := $0"):
-            sh = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
-            for c in setup + intros:
-                sh.step_str(c)
+            sh = replay_session(
+                setup, intros, backend="lean", wit_policy=wit_policy, max_turns=64, check_setup=False
+            )
             r_fc = sh.step_str(fc)
             if r_fc.startswith("FAIL ") and not sh.terminated:
                 return intros + [fc]

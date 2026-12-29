@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import torch
@@ -10,6 +9,7 @@ import tracett_core
 
 from tracett_lm.eval.metrics import wilson_ci
 from tracett_lm.model import TraceTTLM
+from tracett_lm.model.decode import measure_cuda_run
 from tracett_lm.search.decode import is_pure_lean_problem
 from tracett_lm.search.types import (
     DEFAULT_BUDGETS,
@@ -39,10 +39,6 @@ def run_arm_a_best_of_n(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run staged Parallel Best-of-N (`k in k_ladder`), short-circuiting per problem on QED."""
-    device_obj = torch.device(device)
-    if device_obj.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device_obj)
-    t0 = time.time()
     max_k = max(k_ladder)
     max_budget = max(budgets)
 
@@ -67,96 +63,93 @@ def run_arm_a_best_of_n(
         for p in problems
     ]
 
-    # Run incremental waves matching k_ladder: wave 0 = 1 greedy attempt, then 3, 12, 48...
-    prev_k = 0
-    for wave_idx, target_k in enumerate(sorted(set(k_ladder))):
-        delta_k = target_k - prev_k
-        if delta_k <= 0:
-            continue
-        pending_indices = [
-            i
-            for i, st in enumerate(state)
-            if not st["passed"] and (not stop_at_budget or st["total_steps"] < max_budget)
-        ]
-        if not pending_indices:
-            prev_k = target_k
-            continue
-        print(
-            f"    [Arm A wave k={target_k}] pending={len(pending_indices)}/{len(problems)} (delta_k={delta_k})",
-            flush=True,
-        )
-
-        if prev_k == 0 and delta_k == 1:
-            wave_temps = [0.0]
-            wave_post_ban = None
-        else:
-            wave_temps = [temps[(prev_k + j) % len(temps)] for j in range(delta_k)]
-            wave_post_ban = post_ban_temp
-
-        probs_per_chunk = max(1, batch_episodes // max(1, delta_k))
-        for start in range(0, len(pending_indices), probs_per_chunk):
-            idx_chunk = pending_indices[start : start + probs_per_chunk]
-            prob_chunk = [problems[i] for i in idx_chunk]
-            groups = collect_batched_rollouts(
-                model,
-                prob_chunk,
-                group_size=delta_k,
-                device=device,
-                max_turns=max_turns,
-                max_cmd_tokens=max_cmd_tokens,
-                temperature=wave_temps[0],
-                rollout_temperatures=wave_temps if delta_k > 1 else None,
-                post_ban_temperature=wave_post_ban,
-                top_p=top_p,
-                use_mask=True,
-                backend=backend,
-                wit_policy=wit_policy,
-                seed=seed + wave_idx * 10007 + start * 31,
+    with measure_cuda_run(device) as perf:
+        # Run incremental waves matching k_ladder: wave 0 = 1 greedy attempt, then 3, 12, 48...
+        prev_k = 0
+        for wave_idx, target_k in enumerate(sorted(set(k_ladder))):
+            delta_k = target_k - prev_k
+            if delta_k <= 0:
+                continue
+            pending_indices = [
+                i
+                for i, st in enumerate(state)
+                if not st["passed"] and (not stop_at_budget or st["total_steps"] < max_budget)
+            ]
+            if not pending_indices:
+                prev_k = target_k
+                continue
+            print(
+                f"    [Arm A wave k={target_k}] pending={len(pending_indices)}/{len(problems)} (delta_k={delta_k})",
+                flush=True,
             )
-            for p_idx, group in zip(idx_chunk, groups):
-                st = state[p_idx]
-                pure_lean = is_pure_lean_problem(problems[p_idx], backend)
-                for local_j, ep in enumerate(group):
-                    if st["passed"] or (stop_at_budget and st["total_steps"] >= max_budget):
-                        break
-                    ep_steps = len(ep.turns)
-                    ep_toks = sum(len(t.cmd_tokens) for t in ep.turns)
-                    st["total_steps"] += ep_steps
-                    st["total_gen_tokens"] += ep_toks
-                    st["eval_calls"] += sum(
-                        1 for t in ep.turns if t.cmd_tokens and t.cmd_tokens[0] == EVAL_ID
-                    )
-                    st["learn_calls"] += sum(
-                        1 for t in ep.turns if t.cmd_tokens and t.cmd_tokens[0] == LEARN_ID
-                    )
-                    st["dup_ban_count"] += int(ep.dup_ban_count)
-                    valid_solve = ep.succeeded and (not pure_lean or ep.tracked_axiom_count == 0)
-                    if valid_solve and (not stop_at_budget or st["total_steps"] <= max_budget):
-                        st["passed"] = True
-                        st["attempt_solved"] = prev_k + local_j + 1
-                        st["steps_to_solve"] = st["total_steps"]
-                        st["pure_tracked_axioms"] = int(ep.tracked_axiom_count) if pure_lean else 0
-                        win_toks = [
-                            list(
-                                t.cmd_tokens[:-1]
-                                if t.cmd_tokens and t.cmd_tokens[-1] == NEWLINE_ID
-                                else t.cmd_tokens
-                            )
-                            for t in ep.turns
-                        ]
-                        st["winning_cmd_tokens"] = win_toks
-                        st["winning_cmds"] = [tracett_core.py_detokenize(toks) for toks in win_toks]
-                        st["winning_snapshot"] = ep.final_snapshot
-                        break
-        prev_k = target_k
+
+            if prev_k == 0 and delta_k == 1:
+                wave_temps = [0.0]
+                wave_post_ban = None
+            else:
+                wave_temps = [temps[(prev_k + j) % len(temps)] for j in range(delta_k)]
+                wave_post_ban = post_ban_temp
+
+            probs_per_chunk = max(1, batch_episodes // max(1, delta_k))
+            for start in range(0, len(pending_indices), probs_per_chunk):
+                idx_chunk = pending_indices[start : start + probs_per_chunk]
+                prob_chunk = [problems[i] for i in idx_chunk]
+                groups = collect_batched_rollouts(
+                    model,
+                    prob_chunk,
+                    group_size=delta_k,
+                    device=device,
+                    max_turns=max_turns,
+                    max_cmd_tokens=max_cmd_tokens,
+                    temperature=wave_temps[0],
+                    rollout_temperatures=wave_temps if delta_k > 1 else None,
+                    post_ban_temperature=wave_post_ban,
+                    top_p=top_p,
+                    use_mask=True,
+                    backend=backend,
+                    wit_policy=wit_policy,
+                    seed=seed + wave_idx * 10007 + start * 31,
+                )
+                for p_idx, group in zip(idx_chunk, groups):
+                    st = state[p_idx]
+                    pure_lean = is_pure_lean_problem(problems[p_idx], backend)
+                    for local_j, ep in enumerate(group):
+                        if st["passed"] or (stop_at_budget and st["total_steps"] >= max_budget):
+                            break
+                        ep_steps = len(ep.turns)
+                        ep_toks = sum(len(t.cmd_tokens) for t in ep.turns)
+                        st["total_steps"] += ep_steps
+                        st["total_gen_tokens"] += ep_toks
+                        st["eval_calls"] += sum(
+                            1 for t in ep.turns if t.cmd_tokens and t.cmd_tokens[0] == EVAL_ID
+                        )
+                        st["learn_calls"] += sum(
+                            1 for t in ep.turns if t.cmd_tokens and t.cmd_tokens[0] == LEARN_ID
+                        )
+                        st["dup_ban_count"] += int(ep.dup_ban_count)
+                        valid_solve = ep.succeeded and (not pure_lean or ep.tracked_axiom_count == 0)
+                        if valid_solve and (not stop_at_budget or st["total_steps"] <= max_budget):
+                            st["passed"] = True
+                            st["attempt_solved"] = prev_k + local_j + 1
+                            st["steps_to_solve"] = st["total_steps"]
+                            st["pure_tracked_axioms"] = int(ep.tracked_axiom_count) if pure_lean else 0
+                            win_toks = [
+                                list(
+                                    t.cmd_tokens[:-1]
+                                    if t.cmd_tokens and t.cmd_tokens[-1] == NEWLINE_ID
+                                    else t.cmd_tokens
+                                )
+                                for t in ep.turns
+                            ]
+                            st["winning_cmd_tokens"] = win_toks
+                            st["winning_cmds"] = [tracett_core.py_detokenize(toks) for toks in win_toks]
+                            st["winning_snapshot"] = ep.final_snapshot
+                            break
+            prev_k = target_k
 
     # Compute exact pass@k stats alongside budget stats
-    elapsed_s = time.time() - t0
-    peak_vram_gb = (
-        torch.cuda.max_memory_allocated(device_obj) / 1e9 if device_obj.type == "cuda" else 0.0
-    )
     rep = summarize_budget_outcomes(
-        state, budgets=budgets, elapsed_s=elapsed_s, peak_vram_gb=peak_vram_gb
+        state, budgets=budgets, elapsed_s=perf["elapsed_s"], peak_vram_gb=perf["peak_vram_gb"]
     )
     n = len(state)
     at_k: dict[str, Any] = {}

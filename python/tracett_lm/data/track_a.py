@@ -26,34 +26,8 @@ from typing import Sequence
 import torch
 import tracett_core
 
-# --- Frozen TraceTT v11 Token Constants (crates/tracett-core/src/vocab.rs) ---
-TOK_PAD = 0
-TOK_BOS = 1
-TOK_EOS = 2
-TOK_Z2 = 3
-TOK_Z3 = 4
-TOK_LBRACK = 7
-TOK_RBRACK = 8
-TOK_NEWLINE = 14
-TOK_GOAL = 15
-TOK_STEP = 21
-TOK_TRY = 22
-TOK_EVAL = 23
-TOK_CALL = 24
-TOK_LEARN = 25
-TOK_BACK = 26
-TOK_QED = 27
-TOK_UNDERSCORE = 28
-TOK_OK = 29
-TOK_RES = 30
-TOK_FAIL = 31
-TOK_WIT = 32
-TOK_BAN = 33
-TOK_LEM0 = 121
-TOK_LEM15 = 136
-TOK_LEM_PLUS = 174
-TOK_O_SMT = 247
-TOK_O_FUZZ = 251
+from tracett_lm.session import make_session, replay_session
+from tracett_lm.tokens import NEWLINE_ID, fmt_nat_tok as fmt_nat
 
 BV_WIDTHS: tuple[int, ...] = (8, 16, 32, 64)
 BV_TYPE_NAMES: dict[int, str] = {8: "BV8", 16: "BV16", 32: "BV32", 64: "BV64"}
@@ -68,15 +42,6 @@ FAMILIES: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Canonical v11 Syntax Formatting Helpers
 # ---------------------------------------------------------------------------
-
-def fmt_nat(n: int) -> str:
-    """Format a non-negative integer as a canonical TraceTT v11 NatLit."""
-    if n < 0:
-        raise ValueError(f"NatLit must be >= 0, got {n}")
-    if n <= 15:
-        return f"N{n}"
-    return f"<{n:X}>"
-
 
 def fmt_bv_type(width: int) -> str:
     """Return canonical BVStdWidth token for 8/16/32/64."""
@@ -1464,19 +1429,15 @@ def _smt_fails_on_candidate(
     smt_cmd: str,
 ) -> str | None:
     """Verify `smt_cmd` produces `FAIL E_CONF` and return the reply string (or `None`)."""
-    sess = tracett_core.Session()
-    for c in setup_cmds:
-        rep = sess.step_str(c)
-        if rep.startswith("FAIL"):
-            return None
-    for c in prefix_cmds:
-        rep = sess.step_str(c)
-        if rep.startswith("FAIL"):
-            return None
-    for c in test_cmds:
-        rep = sess.step_str(c)
-        if rep.startswith("FAIL"):
-            return None
+    try:
+        sess = replay_session(
+            setup_cmds,
+            list(prefix_cmds) + list(test_cmds),
+            check_setup=True,
+            check_history=True,
+        )
+    except ValueError:
+        return None
     rep = sess.step_str(smt_cmd)
     return rep if rep.startswith("FAIL E_CONF") else None
 
@@ -1488,19 +1449,15 @@ def _fuzz_fails_on_candidate(
     fuzz_cmd: str,
 ) -> str | None:
     """Verify `fuzz_cmd` produces `FAIL E_TEST` and return the reply string (or `None`)."""
-    sess = tracett_core.Session()
-    for c in setup_cmds:
-        rep = sess.step_str(c)
-        if rep.startswith("FAIL"):
-            return None
-    for c in prefix_cmds:
-        rep = sess.step_str(c)
-        if rep.startswith("FAIL"):
-            return None
-    for c in test_cmds:
-        rep = sess.step_str(c)
-        if rep.startswith("FAIL"):
-            return None
+    try:
+        sess = replay_session(
+            setup_cmds,
+            list(prefix_cmds) + list(test_cmds),
+            check_setup=True,
+            check_history=True,
+        )
+    except ValueError:
+        return None
     rep = sess.step_str(fuzz_cmd)
     return rep if rep.startswith("FAIL E_TEST") else None
 
@@ -1521,14 +1478,12 @@ def _extract_wit_input_from_reply(reply: str) -> str | None:
 
 def _eval_cmd_succeeds(setup_cmds: Sequence[str], prior_cmds: Sequence[str], eval_cmd: str) -> str | None:
     """Run `eval_cmd` on a fresh shadow session and return the `RES <val>` payload (or `None`)."""
-    sess = tracett_core.Session()
-    for c in list(setup_cmds) + list(prior_cmds):
-        sess.step_str(c)
+    sess = replay_session(setup_cmds, prior_cmds, check_setup=False)
     toks = list(tracett_core.py_tokenize(eval_cmd))
     for i, t in enumerate(toks):
         if not sess.logit_mask(toks[:i])[t]:
             return None
-    if not sess.logit_mask(toks)[TOK_NEWLINE]:
+    if not sess.logit_mask(toks)[NEWLINE_ID]:
         return None
     rep = sess.step_str(eval_cmd)
     if rep.startswith("RES "):

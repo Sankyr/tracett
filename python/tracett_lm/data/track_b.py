@@ -38,10 +38,9 @@ from tracett_lm.data.segmenter import (
     TRACE_FORMATS,
     extract_sft_segments,
 )
-from tracett_lm.data.track_a import (
-    _split_counts,
-    fmt_nat,
-)
+from tracett_lm.data.track_a import _split_counts
+from tracett_lm.session import make_session, replay_session
+from tracett_lm.tokens import fmt_nat_tok as fmt_nat
 
 TRACK_B_FAMILIES: tuple[str, ...] = (
     "prop_logic",
@@ -1729,9 +1728,9 @@ def build_track_b_forced_recovery_problems(
 
         # Build `n_failures` kernel-verified mistake cycles appropriate for this problem
         prefix: list[str] = []
-        sess = tracett_core.Session(backend="lean", max_turns=128)
-        ok_setup = all(not sess.step_str(c).startswith("FAIL") for c in setup)
-        if not ok_setup:
+        try:
+            sess = make_session(setup, backend="lean", max_turns=128)
+        except ValueError:
             continue
 
         # Advance leading INTROs to reach the decision hole
@@ -1783,9 +1782,7 @@ def build_track_b_forced_recovery_problems(
                 if injected >= n_failures:
                     break
                 # Test round on shadow session
-                sh = tracett_core.Session(backend="lean", max_turns=128)
-                for c in setup + prefix:
-                    sh.step_str(c)
+                sh = replay_session(setup, prefix, backend="lean", max_turns=128, check_setup=False)
                 r_ok = True
                 saw_fail = False
                 saw_ban = False
@@ -1808,17 +1805,13 @@ def build_track_b_forced_recovery_problems(
             gold_ind = next((c for c in gold if c.startswith("IND $")), None)
             if gold_ind is not None:
                 # Commit IND, fail TRY on first child with wrong atom, BACK ?decision_hole
-                sh = tracett_core.Session(backend="lean", max_turns=128)
-                for c in setup + prefix:
-                    sh.step_str(c)
+                sh = replay_session(setup, prefix, backend="lean", max_turns=128, check_setup=False)
                 if sh.step_str(gold_ind).startswith("OK") and sh.focus is not None:
                     h_ch = sh.focus
                     for bad_try in (f"TRY ?{h_ch} := (inl $0)", f"TRY ?{h_ch} := (inr $0)", f"TRY ?{h_ch} := refl"):
                         if injected >= n_failures:
                             break
-                        sh2 = tracett_core.Session(backend="lean", max_turns=128)
-                        for c in setup + prefix:
-                            sh2.step_str(c)
+                        sh2 = replay_session(setup, prefix, backend="lean", max_turns=128, check_setup=False)
                         r1 = sh2.step_str(gold_ind)
                         r2 = sh2.step_str(bad_try)
                         r3 = sh2.step_str(f"BACK ?{decision_hole}")

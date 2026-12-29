@@ -16,7 +16,7 @@ from typing import Any
 import torch
 
 from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
-from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.spec import get_spec_problems
 from tracett_lm.eval.metrics import attach_wilson_cis, compare_outcomes_paired, save_json as _save_json
 from tracett_lm.eval.runner import (
     audit_lean_init_zero_axioms,
@@ -60,16 +60,8 @@ def run_control1_unmasked(
     tb_id = load_eval_problems("data/track_b_v1/eval_problems.jsonl")
     tb_transfer = list(LEAN_INIT_TRANSFER_BENCHMARK)
 
-    spec_ta = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend", "track_a") == "track_a"
-    ]
-    spec_tb = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend") == "lean"
-    ]
+    spec_ta = get_spec_problems(backend="track_a")
+    spec_tb = get_spec_problems(backend="lean")
 
     c1: dict[str, Any] = {
         "checkpoint": str(checkpoint),
@@ -170,11 +162,7 @@ def run_control2_stepmatched(
     tb_id = load_eval_problems("data/track_b_v1/eval_problems.jsonl")
     tb_ood = load_eval_problems("data/track_b_v1/ood_eval_problems.jsonl")
     tb_transfer = list(LEAN_INIT_TRANSFER_BENCHMARK)
-    spec_tb = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend") == "lean"
-    ]
+    spec_tb = get_spec_problems(backend="lean")
 
     c2: dict[str, Any] = {
         "checkpoint": str(checkpoint),

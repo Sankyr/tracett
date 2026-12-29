@@ -6,7 +6,7 @@ Imported downward by ``model/``, ``data/``, ``train/``, ``search/``, ``eval/``, 
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import tracett_core
 
@@ -65,7 +65,9 @@ CTX0_ID: int = 81
 LOC0_ID: int = 97
 HOLE0_ID: int = 105
 LEMMA0_ID: int = 121
+LEMMA15_ID: int = 136
 NAT0_ID: int = 137
+HEX0_ID: int = 153
 SLOT_PLUS_ID: int = 170
 CTX_PLUS_ID: int = 171
 LOC_PLUS_ID: int = 172
@@ -114,3 +116,71 @@ VOCAB_PALETTE_GROUPS: list[dict[str, Any]] = [
     {"id": "core_logic", "title": "Core, Logic & Collections", "ids": list(range(43, 61)) + [64] + list(range(175, 186)) + list(range(222, 232))},
     {"id": "framing", "title": "Framing & Kernel Replies", "ids": list(range(0, 5)) + list(range(29, 41))},
 ]
+
+
+# ---------------------------------------------------------------------------
+# Shared Command Predicates, Address Parsers, & NatLit Formatters
+# ---------------------------------------------------------------------------
+
+def is_lemma_token(tok: int) -> bool:
+    """Return True iff `tok` is `L0..L15` or the `L+` overflow sigil."""
+    return (LEMMA0_ID <= tok <= LEMMA15_ID) or tok == LEMMA_PLUS_ID
+
+
+def is_diagnostic_cmd(cmd_tokens: Sequence[int]) -> bool:
+    """Return True for diagnostic calls: `EVAL ...` or `CALL _ := O_FUZZ/O_SMT ...`."""
+    if not cmd_tokens:
+        return False
+    if cmd_tokens[0] == EVAL_ID:
+        return True
+    if cmd_tokens[0] == CALL_ID and len(cmd_tokens) >= 2 and cmd_tokens[1] == UNDERSCORE_ID:
+        return True
+    return False
+
+
+def is_mid_branch_lemma_cmd(cmd_tokens: Sequence[int]) -> bool:
+    """Return True for `LEARN Lk ...` or `CALL Lk := ...`."""
+    if not cmd_tokens:
+        return False
+    if cmd_tokens[0] == LEARN_ID:
+        return True
+    if cmd_tokens[0] == CALL_ID and len(cmd_tokens) >= 2 and is_lemma_token(cmd_tokens[1]):
+        return True
+    return False
+
+
+def parse_addr_after(tokens: Sequence[int], start: int) -> tuple[str | None, int | None]:
+    """Parse a Slot (`@k`) or Hole (`?h`) address starting at `tokens[start]`."""
+    if start >= len(tokens):
+        return None, None
+    t = tokens[start]
+    if SLOT0_ID <= t < SLOT0_ID + 16:
+        return "slot", t - SLOT0_ID
+    if HOLE0_ID <= t < HOLE0_ID + 16:
+        return "hole", t - HOLE0_ID
+    if t in (SLOT_PLUS_ID, HOLE_PLUS_ID):
+        kind = "slot" if t == SLOT_PLUS_ID else "hole"
+        if start + 1 < len(tokens) and tokens[start + 1] == LANGLE_ID:
+            val = 0
+            j = start + 2
+            while j < len(tokens) and tokens[j] != RANGLE_ID:
+                d = tokens[j] - HEX0_ID
+                if 0 <= d < 16:
+                    val = (val << 4) | d
+                j += 1
+            return kind, val
+    return None, None
+
+
+def fmt_nat_tok(n: int) -> str:
+    """Format a non-negative integer as a canonical TraceTT v11 NatLit (`N0..N15` or `<HEX>`)."""
+    if n < 0:
+        raise ValueError(f"NatLit must be >= 0, got {n}")
+    return f"N{n}" if n <= 15 else f"<{n:X}>"
+
+
+def parse_nat_tok(tok: str) -> int:
+    """Parse a canonical TraceTT v11 NatLit (`N0..N15` or `<HEX>`) into a non-negative int."""
+    if tok.startswith("N"):
+        return int(tok[1:])
+    return int(tok[1:-1], 16)

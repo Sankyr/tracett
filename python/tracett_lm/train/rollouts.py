@@ -14,6 +14,12 @@ import tracett_core
 
 from tracett_lm.data.segmenter import strip_wit_from_tokens
 from tracett_lm.model import TraceTTLM
+from tracett_lm.model.decode import (
+    batched_decode_one_turn,
+    pack_bool_mask as _pack_bool_mask,
+    sample_masked_token as _sample_from_masked_logits,
+)
+from tracett_lm.session import make_session
 from tracett_lm.tokens import (
     ASSIGN_ID,
     BACK_ID,
@@ -45,6 +51,9 @@ from tracett_lm.tokens import (
     WIT_ID,
     Z2_ID,
     Z3_ID,
+    is_diagnostic_cmd as _is_diagnostic_cmd,
+    is_mid_branch_lemma_cmd as _is_mid_branch_learn,
+    parse_addr_after as _parse_addr_after,
 )
 
 
@@ -78,15 +87,6 @@ def compute_turn_weight(
         if role in (ActionRole.RECOVERY_BACK, ActionRole.DIAGNOSTIC):
             return 0.0
         return 1.0
-
-
-def _pack_bool_mask(mask: list[bool]) -> bytes:
-    """Pack a 256-entry boolean mask into 32 bytes for compact rollout storage."""
-    buf = bytearray(32)
-    for idx, allowed in enumerate(mask):
-        if allowed:
-            buf[idx >> 3] |= 1 << (idx & 7)
-    return bytes(buf)
 
 
 def _unpack_bool_mask(packed: bytes, device: torch.device) -> torch.Tensor:
@@ -129,53 +129,6 @@ class EpisodeRollout:
     reward: float = 0.0
     advantage: float = 0.0
     final_snapshot: str = ""
-
-
-def _parse_addr_after(tokens: list[int], start: int) -> tuple[str | None, int | None]:
-    """Parse Slot (@k) or Hole (?h) ID starting at `tokens[start]`."""
-    if start >= len(tokens):
-        return None, None
-    t = tokens[start]
-    if SLOT0_ID <= t < SLOT0_ID + 16:
-        return "slot", t - SLOT0_ID
-    if HOLE0_ID <= t < HOLE0_ID + 16:
-        return "hole", t - HOLE0_ID
-    if t in (SLOT_PLUS_ID, HOLE_PLUS_ID):
-        kind = "slot" if t == SLOT_PLUS_ID else "hole"
-        # Parse <HEX>
-        if start + 1 < len(tokens) and tokens[start + 1] == 9:  # LAngle
-            val = 0
-            j = start + 2
-            while j < len(tokens) and tokens[j] != 10:  # RAngle
-                d = tokens[j] - 153  # Hex0 = 153
-                if 0 <= d < 16:
-                    val = (val << 4) | d
-                j += 1
-            return kind, val
-    return None, None
-
-
-def _is_diagnostic_cmd(cmd_prefix: list[int]) -> bool:
-    if not cmd_prefix:
-        return False
-    if cmd_prefix[0] == EVAL_ID:
-        return True
-    if cmd_prefix[0] == CALL_ID and len(cmd_prefix) >= 4:
-        if cmd_prefix[1] == UNDERSCORE_ID and cmd_prefix[2] == ASSIGN_ID:
-            return True
-    return False
-
-
-def _is_mid_branch_learn(cmd_prefix: list[int]) -> bool:
-    if not cmd_prefix:
-        return False
-    if cmd_prefix[0] == LEARN_ID:
-        return True
-    if cmd_prefix[0] == CALL_ID and len(cmd_prefix) >= 2:
-        t = cmd_prefix[1]
-        if (121 <= t < 137) or t == 174:  # L0..L15 or L+
-            return True
-    return False
 
 
 def _detect_step_cut_hole(cmd_prefix: list[int]) -> int | None:
@@ -475,47 +428,6 @@ def compute_episode_reward(
     return -penalty
 
 
-def _sample_from_masked_logits(
-    logits_1d: torch.Tensor,  # CPU float32 tensor of shape (256,)
-    *,
-    mask: list[bool] | None,
-    temperature: float,
-    top_p: float,
-    generator: torch.Generator,
-) -> tuple[int, float]:
-    """Sample one token and return `(token_id, exact_masked_logprob)`."""
-    work = logits_1d.clone()
-    if mask is not None:
-        mask_t = torch.tensor(mask, dtype=torch.bool)
-        work = work.masked_fill(~mask_t, float("-inf"))
-
-    if temperature <= 0.0:
-        log_probs = F.log_softmax(work, dim=-1)
-        tok = int(torch.argmax(work).item())
-        return tok, float(log_probs[tok].item())
-
-    scaled = work / float(temperature)
-    log_probs = F.log_softmax(scaled, dim=-1)
-    probs = log_probs.exp()
-
-    if 0.0 < top_p < 1.0:
-        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
-        cum = torch.cumsum(sorted_probs, dim=-1)
-        keep = (cum - sorted_probs) < top_p
-        keep[0] = True
-        filtered = sorted_probs.masked_fill(~keep, 0.0)
-        denom = float(filtered.sum().item())
-        if denom > 0.0:
-            filtered = filtered / denom
-        pos = int(torch.multinomial(filtered, num_samples=1, generator=generator).item())
-        tok = int(sorted_idx[pos].item())
-        # Store un-truncated temperature-scaled masked logprob (matches policy gradient step)
-        return tok, float(log_probs[tok].item())
-
-    tok = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
-    return tok, float(log_probs[tok].item())
-
-
 def _resolve_rollout_temperatures(
     group_size: int,
     temperature: float,
@@ -566,9 +478,6 @@ def collect_batched_rollouts(
     evaluation matches strictly (`exp(new_lp - old_lp) == 1.0`).
     """
     device_obj = torch.device(device)
-    device_type = "cuda" if device_obj.type == "cuda" else "cpu"
-    use_amp = device_type == "cuda"
-    amp_dtype = torch.float16 if use_amp else torch.float32
 
     raw_model: TraceTTLM = getattr(model, "_orig_mod", model)
     was_training = raw_model.training
@@ -587,16 +496,14 @@ def collect_batched_rollouts(
         setup_cmds = prob["setup_cmds"]
         forced_prefix_cmds = prob.get("forced_prefix_cmds") or []
         for g_idx in range(group_size):
-            sess = tracett_core.Session(
+            sess = make_session(
+                setup_cmds,
                 max_turns=max(128, max_turns + len(setup_cmds) + len(forced_prefix_cmds) + 4),
                 smt_timeout_ms=smt_timeout_ms,
                 backend=backend,
                 wit_policy=wit_policy,
+                problem_id=prob["id"],
             )
-            for cmd in setup_cmds:
-                rep = sess.step_str(cmd)
-                if rep.startswith("FAIL"):
-                    raise ValueError(f"Setup command failed for {prob['id']}: {cmd!r} -> {rep!r}")
             init_snap = list(sess.snapshot_tokens())
             flat_hist = list(init_snap)
             seen_bans_init: set[str] = set()
@@ -625,6 +532,8 @@ def collect_batched_rollouts(
             )
             tracker_base_temps.append(group_temps[g_idx])
 
+    eff_disable_back = disable_back or (flat_cot and not allow_back_in_flat)
+
     try:
         while True:
             active_indices = [i for i, tr in enumerate(trackers) if not tr.done]
@@ -632,7 +541,6 @@ def collect_batched_rollouts(
                 break
             active = [trackers[i] for i in active_indices]
 
-            B = len(active)
             prompts: list[list[int]] = []
             zone3_empties: list[bool] = []
             turn_temps: list[float] = []
@@ -652,121 +560,21 @@ def collect_batched_rollouts(
                     p_toks = [BOS_ID] + p_toks[-(max_prompt_cap - 1) :]
                 prompts.append(p_toks)
 
-            lens = [len(p) for p in prompts]
-            max_len = max(lens)
-            pad_lens = [max_len - l for l in lens]
-            step_budget = min(max_cmd_tokens, max_seq_len - max_len - 1)
-
-            # Build left-padded prefill batch, position_ids, and attention mask
-            input_ids = torch.full((B, max_len), PAD_ID, dtype=torch.long, device=device_obj)
-            pos_ids = torch.zeros((B, max_len), dtype=torch.long, device=device_obj)
-            prefill_mask = torch.zeros((B, 1, max_len, max_len), dtype=torch.bool, device=device_obj)
-            causal = torch.tril(torch.ones((max_len, max_len), dtype=torch.bool, device=device_obj))
-
-            for bi, p_toks in enumerate(prompts):
-                pl = pad_lens[bi]
-                l = lens[bi]
-                input_ids[bi, pl:] = torch.tensor(p_toks, dtype=torch.long, device=device_obj)
-                pos_ids[bi, pl:] = torch.arange(l, dtype=torch.long, device=device_obj)
-                valid_k = torch.arange(max_len, device=device_obj) >= pl
-                row_mask = causal & valid_k.unsqueeze(0)
-                # Ensure pad query rows attend to themselves (prevents NaN in SDPA)
-                if pl > 0:
-                    eye_idx = torch.arange(pl, device=device_obj)
-                    row_mask[eye_idx, eye_idx] = True
-                prefill_mask[bi, 0] = row_mask
-
-            with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
-                logits, kv_cache = raw_model(
-                    input_ids,
-                    position_ids=pos_ids,
-                    attn_mask=prefill_mask,
-                    use_cache=True,
-                )
-            next_logits_cpu = logits[:, -1, :].float().cpu()  # (B, 256)
-
-            cmd_prefixes: list[list[int]] = [[] for _ in range(B)]
-            cmd_logprobs: list[list[float]] = [[] for _ in range(B)]
-            cmd_masks: list[list[bytes | None]] = [[] for _ in range(B)]
-            finished_cmd = [False] * B
-            emitted_nl = [False] * B
-
-            for step_idx in range(step_budget):
-                next_toks_batch = [PAD_ID] * B
-                any_still_open = False
-
-                for bi, tr in enumerate(active):
-                    if finished_cmd[bi]:
-                        continue
-                    t_eff = turn_temps[bi]
-                    mask: list[bool] | None = None
-                    if use_mask:
-                        mask = tr.session.logit_mask(cmd_prefixes[bi])
-                        if not cmd_prefixes[bi]:
-                            if mask[FOCUS_ID] and not any(tr.session.logit_mask([FOCUS_ID])):
-                                mask[FOCUS_ID] = False
-                            if mask[BACK_ID] and (
-                                zone3_empties[bi]
-                                or disable_back
-                                or (flat_cot and not allow_back_in_flat)
-                            ):
-                                mask[BACK_ID] = False
-                        if not any(mask):
-                            finished_cmd[bi] = True
-                            continue
-                        if step_idx == step_budget - 1 and mask[NEWLINE_ID]:
-                            # Force clean newline close on last allowed token
-                            nl_logits = next_logits_cpu[bi].masked_fill(
-                                ~torch.tensor(mask, dtype=torch.bool), float("-inf")
-                            )
-                            if t_eff > 0.0:
-                                nl_logits = nl_logits / float(t_eff)
-                            nl_logp = float(F.log_softmax(nl_logits, dim=-1)[NEWLINE_ID].item())
-                            cmd_logprobs[bi].append(nl_logp)
-                            cmd_masks[bi].append(_pack_bool_mask(mask))
-                            finished_cmd[bi] = True
-                            emitted_nl[bi] = True
-                            continue
-
-                    tok, lp = _sample_from_masked_logits(
-                        next_logits_cpu[bi],
-                        mask=mask,
-                        temperature=t_eff,
-                        top_p=top_p,
-                        generator=cpu_gen,
-                    )
-                    cmd_logprobs[bi].append(lp)
-                    cmd_masks[bi].append(_pack_bool_mask(mask) if mask is not None else None)
-                    if tok == NEWLINE_ID:
-                        finished_cmd[bi] = True
-                        emitted_nl[bi] = True
-                    else:
-                        cmd_prefixes[bi].append(tok)
-                        next_toks_batch[bi] = tok
-                        any_still_open = True
-
-                if not any_still_open or step_idx + 1 >= step_budget:
-                    break
-
-                # Batched 1-token incremental KV-cache step on GPU/CPU
-                tok_t = torch.tensor(next_toks_batch, dtype=torch.long, device=device_obj).unsqueeze(1)
-                cur_pos = torch.tensor(
-                    [lens[bi] + step_idx for bi in range(B)], dtype=torch.long, device=device_obj
-                ).unsqueeze(1)
-                total_k = max_len + step_idx + 1
-                k_arange = torch.arange(total_k, device=device_obj).unsqueeze(0)
-                pad_t = torch.tensor(pad_lens, dtype=torch.long, device=device_obj).unsqueeze(1)
-                step_mask = (k_arange >= pad_t).unsqueeze(1).unsqueeze(2)  # (B, 1, 1, total_k)
-
-                with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
-                    step_logits, kv_cache = raw_model(
-                        tok_t,
-                        position_ids=cur_pos,
-                        attn_mask=step_mask,
-                        kv_cache=kv_cache,
-                        use_cache=True,
-                    )
-                next_logits_cpu = step_logits[:, -1, :].float().cpu()
+            cmd_prefixes, cmd_logprobs, emitted_nl, cmd_masks = batched_decode_one_turn(
+                raw_model,
+                [tr.session for tr in active],
+                prompts,
+                turn_temps,
+                top_p=top_p,
+                max_cmd_tokens=max_cmd_tokens,
+                device_obj=device_obj,
+                cpu_gen=cpu_gen,
+                use_mask=use_mask,
+                disable_back=eff_disable_back,
+                zone3_empties=zone3_empties,
+                already_trimmed=True,
+                return_packed_masks=True,
+            )
 
             # Step each active session with its sampled command (parallelized across warm Lean pool)
             if backend == "lean" and len(active) > 1:

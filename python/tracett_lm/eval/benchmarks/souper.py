@@ -14,6 +14,9 @@ from __future__ import annotations
 from typing import Any
 import tracett_core
 
+from tracett_lm.session import make_session
+from tracett_lm.tokens import NEWLINE_ID, fmt_nat_tok
+
 
 def _unary_target(
     tid: str,
@@ -24,7 +27,7 @@ def _unary_target(
     gold_code: str,
     cost_bound: int,
 ) -> dict[str, Any]:
-    cb = f"N{cost_bound}" if cost_bound <= 15 else f"<{cost_bound:X}>"
+    cb = fmt_nat_tok(cost_bound)
     return {
         "id": tid,
         "family": family,
@@ -51,7 +54,7 @@ def _binary_target(
     cost_bound: int,
 ) -> dict[str, Any]:
     """2-arg `(sig W W) -> W` target where `^0` is the pair (`fst ^0` = x, `snd ^0` = y)."""
-    cb = f"N{cost_bound}" if cost_bound <= 15 else f"<{cost_bound:X}>"
+    cb = fmt_nat_tok(cost_bound)
     pair_ty = f"(sig {w} {w})"
     return {
         "id": tid,
@@ -369,7 +372,7 @@ def verify_souper_transfer_benchmark() -> dict[str, int]:
         assert key not in forbidden, f"Overlap with frozen Track-A benchmark: {item['id']}"
         seen_setups.add(key)
 
-        sess = tracett_core.Session(backend="track_a", max_turns=32)
+        sess = make_session(backend="track_a", max_turns=32)
         for cmd in item["setup_cmds"] + item["gold_cmds"]:
             toks = list(tracett_core.py_tokenize(cmd))
             prefix: list[int] = []
@@ -377,7 +380,7 @@ def verify_souper_transfer_benchmark() -> dict[str, int]:
                 m = sess.logit_mask(prefix)
                 assert m[t], f"{item['id']}: mask blocked token {t} in {cmd!r}"
                 prefix.append(t)
-            assert sess.logit_mask(prefix)[14], f"{item['id']}: mask blocked NL in {cmd!r}"
+            assert sess.logit_mask(prefix)[NEWLINE_ID], f"{item['id']}: mask blocked NL in {cmd!r}"
             rep = sess.step_str(cmd)
             assert not rep.startswith("FAIL"), f"{item['id']}: {cmd!r} failed -> {rep!r}"
         assert sess.succeeded, f"{item['id']}: did not reach QED"

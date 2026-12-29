@@ -15,6 +15,9 @@ from __future__ import annotations
 from typing import Any
 import tracett_core
 
+from tracett_lm.session import make_session
+from tracett_lm.tokens import NEWLINE_ID
+
 LEAN_INIT_TRANSFER_BENCHMARK: list[dict[str, Any]] = [
     # ------------------------------------------------------------------
     # 1. Init.Core Propositional Logic (10 named Lean 4 core theorems)
@@ -297,7 +300,7 @@ def verify_lean_transfer_benchmark() -> dict[str, int]:
     """Replay every theorem's gold proof in Lean 4, asserting 100% mask legality & kernel QED."""
     counts: dict[str, int] = {}
     for item in LEAN_INIT_TRANSFER_BENCHMARK:
-        sess = tracett_core.Session(backend="lean", max_turns=64)
+        sess = make_session(backend="lean", max_turns=64)
         for cmd in item["setup_cmds"] + item["gold_cmds"]:
             toks = list(tracett_core.py_tokenize(cmd))
             prefix: list[int] = []
@@ -305,7 +308,7 @@ def verify_lean_transfer_benchmark() -> dict[str, int]:
                 m = sess.logit_mask(prefix)
                 assert m[t], f"{item['id']}: mask blocked token {t} in {cmd!r}"
                 prefix.append(t)
-            assert sess.logit_mask(prefix)[14], f"{item['id']}: mask blocked NL in {cmd!r}"
+            assert sess.logit_mask(prefix)[NEWLINE_ID], f"{item['id']}: mask blocked NL in {cmd!r}"
             rep = sess.step_str(cmd)
             assert not rep.startswith("FAIL"), f"{item['id']}: {cmd!r} failed -> {rep!r}"
         assert sess.succeeded, f"{item['id']}: did not reach QED"
@@ -942,7 +945,7 @@ def verify_lean_extended_benchmark() -> dict[str, int]:
         assert key not in seen_setups, f"Duplicate setup_cmds: {item['id']}"
         seen_setups.add(key)
 
-        sess = tracett_core.Session(backend="lean", max_turns=64)
+        sess = make_session(backend="lean", max_turns=64)
         for cmd in item["setup_cmds"] + item["gold_cmds"]:
             toks = list(tracett_core.py_tokenize(cmd))
             prefix: list[int] = []
@@ -950,7 +953,7 @@ def verify_lean_extended_benchmark() -> dict[str, int]:
                 m = sess.logit_mask(prefix)
                 assert m[t], f"{item['id']}: mask blocked token {t} in {cmd!r}"
                 prefix.append(t)
-            assert sess.logit_mask(prefix)[14], f"{item['id']}: mask blocked NL in {cmd!r}"
+            assert sess.logit_mask(prefix)[NEWLINE_ID], f"{item['id']}: mask blocked NL in {cmd!r}"
             rep = sess.step_str(cmd)
             assert not rep.startswith("FAIL"), f"{item['id']}: {cmd!r} failed -> {rep!r}"
         assert sess.succeeded, f"{item['id']}: did not reach QED"

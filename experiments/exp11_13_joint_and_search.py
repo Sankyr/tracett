@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 
 from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
 from tracett_lm.eval.benchmarks.lean_transfer import LEAN_INIT_TRANSFER_BENCHMARK
-from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.spec import get_spec_problems
 from tracett_lm.eval.metrics import (
     attach_wilson_cis,
     compare_outcomes_paired,
@@ -74,16 +74,8 @@ def run_exp11_joint_ab_eval(
     tb_ood = load_eval_problems("data/track_b_v1/ood_eval_problems.jsonl")
     tb_transfer = list(LEAN_INIT_TRANSFER_BENCHMARK)
 
-    spec_ta = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend", "track_a") == "track_a"
-    ]
-    spec_tb = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend") == "lean"
-    ]
+    spec_ta = get_spec_problems(backend="track_a")
+    spec_tb = get_spec_problems(backend="lean")
 
     results: dict[str, Any] = {
         "meta": {
@@ -272,16 +264,8 @@ def run_exp12_phase61_eval(
     tb_ood = load_eval_problems("data/track_b_v1/ood_eval_problems.jsonl")
     tb_transfer = list(LEAN_INIT_TRANSFER_BENCHMARK)
 
-    spec_ta = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend", "track_a") == "track_a"
-    ]
-    spec_tb = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend") == "lean"
-    ]
+    spec_ta = get_spec_problems(backend="track_a")
+    spec_tb = get_spec_problems(backend="lean")
 
     print("Building Track-A Deep ID 200 (k_fail=4) and Track-B reach k_fail=4 (n=100)...", flush=True)
     ta_deep_k4 = build_forced_recovery_problems(

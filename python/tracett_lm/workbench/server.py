@@ -24,11 +24,13 @@ import tracett_core
 from tracett_lm.data.segmenter import strip_wit_from_tokens
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.model.decode import batched_decode_one_turn
 from tracett_lm.search import (
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
 )
+from tracett_lm.session import make_session
 from tracett_lm.tokens import (
     BACK_ID,
     BAN_ID,
@@ -130,10 +132,10 @@ def evaluate_wit_counterexample(
             if m_slot:
                 cand_slot = m_slot.group(1)
 
-    shadow = tracett_core.Session(max_turns=32)
-    for lc in learn_cmds:
-        if shadow.step_str(lc).startswith("FAIL"):
-            return None
+    try:
+        shadow = make_session(learn_cmds, max_turns=32, check_setup=True)
+    except ValueError:
+        return None
     shadow.step_str("GOAL ?0 : Top")
 
     res_spec = shadow.step_str(f"EVAL (L0 {wit_val})")
@@ -319,8 +321,6 @@ class ModelManager:
         t0 = time.time()
         model = self.ensure_loaded(ckpt_name, device=device)
         dev_obj = torch.device(self.loaded_device)
-        use_amp = dev_obj.type == "cuda"
-        amp_dtype = torch.float16 if use_amp else torch.float32
         max_seq_len = int(model.config.max_seq_len)
 
         raw_snap = list(session.snapshot_tokens())
@@ -335,57 +335,20 @@ class ModelManager:
         gen = torch.Generator(device="cpu")
         gen.manual_seed(int(seed) if seed is not None else random.randint(1, 2**31 - 1))
 
-        inp = torch.tensor([prompt], dtype=torch.long, device=dev_obj)
-        with torch.amp.autocast(device_type=dev_obj.type, dtype=amp_dtype, enabled=use_amp):
-            logits, kv_cache = model(inp, use_cache=True)
-        next_logits = logits[0, -1, :].float().cpu()
-
-        cmd_tokens: list[int] = []
-        step_budget = min(max_cmd_tokens, max_seq_len - len(prompt) - 1)
-        for step_idx in range(step_budget):
-            mask = session.logit_mask(cmd_tokens)
-            if not cmd_tokens:
-                if mask[FOCUS_ID] and not any(session.logit_mask([FOCUS_ID])):
-                    mask[FOCUS_ID] = False
-                if mask[BACK_ID] and zone3_empty:
-                    mask[BACK_ID] = False
-            if not any(mask):
-                break
-            if step_idx == step_budget - 1 and mask[NEWLINE_ID]:
-                break
-
-            mask_t = torch.tensor(mask, dtype=torch.bool)
-            work = next_logits.masked_fill(~mask_t, float("-inf"))
-            if temperature <= 0.0:
-                tok = int(torch.argmax(work).item())
-            else:
-                probs = F.softmax(work / float(temperature), dim=-1)
-                if 0.0 < top_p < 1.0:
-                    sp, sidx = torch.sort(probs, descending=True)
-                    cum = torch.cumsum(sp, dim=-1)
-                    keep = (cum - sp) < top_p
-                    keep[0] = True
-                    filt = sp.masked_fill(~keep, 0.0)
-                    denom = float(filt.sum().item())
-                    if denom > 0.0:
-                        filt = filt / denom
-                    pos = int(torch.multinomial(filt, num_samples=1, generator=gen).item())
-                    tok = int(sidx[pos].item())
-                else:
-                    tok = int(torch.multinomial(probs, num_samples=1, generator=gen).item())
-
-            if tok == NEWLINE_ID:
-                break
-            cmd_tokens.append(tok)
-            if step_idx + 1 >= step_budget:
-                break
-
-            tok_t = torch.tensor([[tok]], dtype=torch.long, device=dev_obj)
-            cur_pos = torch.tensor([[len(prompt) + step_idx]], dtype=torch.long, device=dev_obj)
-            with torch.amp.autocast(device_type=dev_obj.type, dtype=amp_dtype, enabled=use_amp):
-                step_logits, kv_cache = model(tok_t, position_ids=cur_pos, kv_cache=kv_cache, use_cache=True)
-            next_logits = step_logits[0, -1, :].float().cpu()
-
+        cmds, _, _ = batched_decode_one_turn(
+            model,
+            [session],
+            [prompt],
+            [float(temperature)],
+            top_p=top_p,
+            max_cmd_tokens=max_cmd_tokens,
+            device_obj=dev_obj,
+            cpu_gen=gen,
+            use_mask=True,
+            zone3_empties=[zone3_empty],
+            already_trimmed=True,
+        )
+        cmd_tokens = cmds[0]
         cmd_text = tracett_core.py_detokenize(cmd_tokens)
         return {
             "cmd": cmd_text,
@@ -603,7 +566,7 @@ class WorkbenchState:
         if eff_backend not in ("track_a", "lean"):
             raise ValueError(f"Unsupported backend {eff_backend!r} (expected 'track_a' or 'lean').")
         try:
-            sess = tracett_core.Session(max_turns=128, smt_timeout_ms=5000, backend=eff_backend)
+            sess = make_session(max_turns=128, smt_timeout_ms=5000, backend=eff_backend)
         except Exception as exc:
             if eff_backend == "lean":
                 raise RuntimeError(

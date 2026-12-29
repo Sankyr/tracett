@@ -11,12 +11,10 @@ import torch
 import tracett_core
 
 from tracett_lm.model import TraceTTLM
-from tracett_lm.search.decode import (
-    batched_decode_one_turn,
-    is_pure_lean_problem,
-    make_session,
-)
+from tracett_lm.model.decode import batched_decode_one_turn
+from tracett_lm.search.decode import is_pure_lean_problem
 from tracett_lm.search.types import DEFAULT_BUDGETS, summarize_budget_outcomes
+from tracett_lm.session import replay_session
 from tracett_lm.tokens import BAN_ID, EVAL_ID, FAIL_ID, LEARN_ID
 
 
@@ -28,10 +26,14 @@ def _replay_session(
     wit_policy: str,
     max_turns: int,
 ) -> Any:
-    sess = make_session(setup_cmds, backend=backend, wit_policy=wit_policy, max_turns=max_turns)
-    for toks in cmd_history:
-        sess.step_tokens(toks)
-    return sess
+    return replay_session(
+        setup_cmds,
+        cmd_history,
+        backend=backend,
+        wit_policy=wit_policy,
+        max_turns=max_turns,
+        smt_timeout_ms=3000,
+    )
 
 
 def run_arm_c_bfs_tree(
@@ -71,8 +73,9 @@ def run_arm_c_bfs_tree(
             chunk = problems[start : start + batch_problems]
             trees: list[dict[str, Any]] = []
             for p in chunk:
-                root_sess = make_session(
+                root_sess = _replay_session(
                     p["setup_cmds"],
+                    [],
                     backend=backend,
                     wit_policy=wit_policy,
                     max_turns=max_depth + 32,

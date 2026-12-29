@@ -22,7 +22,7 @@ from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_INIT_TRANSFER_BENCHMARK,
 )
 from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
-from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.spec import get_spec_problems
 from tracett_lm.eval.metrics import (
     attach_wilson_cis as _add_wilson_fields,
     compact_outcomes as _compact,
@@ -73,16 +73,8 @@ BENCHMARK_KEYS = (
 
 
 def _load_all_eval_suites() -> dict[str, tuple[list[dict[str, Any]], str, int]]:
-    spec_a = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend", "track_a") == "track_a"
-    ]
-    spec_b = [
-        {"id": ex["id"], "family": ex["id"], "setup_cmds": list(ex["setup_cmds"])}
-        for ex in SPEC_WORKED_EXAMPLES
-        if ex.get("backend") == "lean"
-    ]
+    spec_a = get_spec_problems(backend="track_a")
+    spec_b = get_spec_problems(backend="lean")
     ta_id_500 = load_eval_problems("data/sft_v1/eval_problems.jsonl")
     ta_ood_180 = load_eval_problems("data/sft_v2/ood_eval_problems.jsonl")
     ta_excl = {"\n".join(r["setup_cmds"]) for r in ta_id_500 + ta_ood_180}

@@ -24,10 +24,17 @@ from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_INIT_TRANSFER_BENCHMARK,
     PURE_LEAN_TRANSFER_FAMILIES,
 )
-from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
+from tracett_lm.eval.benchmarks.spec import get_spec_problems
 from tracett_lm.eval.metrics import attach_wilson_cis
 from tracett_lm.model import ModelConfig, TraceTTLM
 from tracett_lm.model.checkpoint import load_checkpoint
+from tracett_lm.model.decode import (
+    amp_context,
+    apply_turn0_mask_guards,
+    measure_cuda_run,
+    sample_masked_token,
+)
+from tracett_lm.session import make_session, replay_session
 from tracett_lm.tokens import (
     BACK_ID,
     BAN_ID,
@@ -35,10 +42,11 @@ from tracett_lm.tokens import (
     E_TERM_ID,
     EVAL_ID,
     FAIL_ID,
-    FOCUS_ID,
     LEARN_ID,
     NEWLINE_ID,
     Z3_ID,
+    fmt_nat_tok as _fmt_nat_tok,
+    parse_nat_tok as _parse_nat_tok,
 )
 from tracett_lm.train.curricula import RUNG1_TEMPLATES, sample_rung1_problem
 from tracett_lm.train.grpo import train_grpo
@@ -73,19 +81,7 @@ def load_eval_problems(
 
 def get_track_b_spec_problems() -> list[dict[str, Any]]:
     """Return the 5 Track-B Spec Worked Examples formatted for `evaluate_policy_batched`."""
-    out: list[dict[str, Any]] = []
-    for ex in SPEC_WORKED_EXAMPLES:
-        if ex.get("backend") == "lean":
-            out.append(
-                {
-                    "id": ex["id"],
-                    "family": ex["id"],
-                    "title": ex["title"],
-                    "backend": "lean",
-                    "setup_cmds": list(ex["setup_cmds"]),
-                }
-            )
-    return out
+    return get_spec_problems(backend="lean")
 
 
 def build_disjoint_rung1_eval(
@@ -259,30 +255,14 @@ def _sample_next_token(
     generator: torch.Generator,
 ) -> int:
     """Apply optional boolean logit mask and decode one token (greedy or top-p)."""
-    work = logits.float()
-    if mask is not None:
-        mask_t = torch.tensor(mask, dtype=torch.bool, device=work.device)
-        work = work.masked_fill(~mask_t, float("-inf"))
-
-    if temperature <= 0.0:
-        return int(torch.argmax(work).item())
-
-    scaled = work / float(temperature)
-    probs = F.softmax(scaled, dim=-1)
-
-    if 0.0 < top_p < 1.0:
-        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-        cum_probs = torch.cumsum(sorted_probs, dim=-1)
-        keep = (cum_probs - sorted_probs) < top_p
-        keep[0] = True
-        filtered = sorted_probs.masked_fill(~keep, 0.0)
-        denom = filtered.sum()
-        if float(denom.item()) > 0.0:
-            filtered = filtered / denom
-        sampled_pos = int(torch.multinomial(filtered, num_samples=1, generator=generator).item())
-        return int(sorted_indices[sampled_pos].item())
-
-    return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+    tok, _ = sample_masked_token(
+        logits,
+        mask=mask,
+        temperature=temperature,
+        top_p=top_p,
+        generator=generator,
+    )
+    return tok
 
 
 @torch.inference_mode()
@@ -303,9 +283,6 @@ def solve_problem(
 ) -> dict[str, Any]:
     """Run one interactive 3-zone rollout against ``tracett_core.Session``."""
     device_obj = torch.device(device)
-    device_type = "cuda" if device_obj.type == "cuda" else "cpu"
-    use_amp = device_type == "cuda"
-    amp_dtype = torch.float16 if use_amp else torch.float32
 
     raw_model: TraceTTLM = getattr(model, "_orig_mod", model)
     was_training = raw_model.training
@@ -315,16 +292,13 @@ def solve_problem(
     gen = torch.Generator(device=device_obj)
     gen.manual_seed(int(seed))
 
-    session = tracett_core.Session(
+    session = make_session(
+        setup_cmds,
         max_turns=max(128, max_turns + len(setup_cmds) + 4),
         smt_timeout_ms=smt_timeout_ms,
         backend=backend,
         wit_policy=wit_policy,
     )
-    for cmd in setup_cmds:
-        reply = session.step_str(cmd)
-        if reply.startswith("FAIL"):
-            raise ValueError(f"Setup command failed: {cmd!r} -> {reply!r}")
 
     turns = 0
     had_fail = False
@@ -349,7 +323,7 @@ def solve_problem(
             step_budget = min(max_cmd_tokens, max_seq_len - len(prompt_ids))
 
             prompt_t = torch.tensor([prompt_ids], dtype=torch.long, device=device_obj)
-            with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
+            with amp_context(device_obj):
                 logits, kv_cache = raw_model(prompt_t, use_cache=True)
             next_logits = logits[0, -1, :].float()
 
@@ -357,12 +331,9 @@ def solve_problem(
             for step_idx in range(step_budget):
                 mask: list[bool] | None = None
                 if use_mask:
-                    mask = session.logit_mask(cmd_prefix)
+                    mask = list(session.logit_mask(cmd_prefix))
                     if not cmd_prefix:
-                        if mask[FOCUS_ID] and not any(session.logit_mask([FOCUS_ID])):
-                            mask[FOCUS_ID] = False
-                        if mask[BACK_ID] and zone3_empty:
-                            mask[BACK_ID] = False
+                        apply_turn0_mask_guards(session, mask, zone3_empty=zone3_empty)
                     if not any(mask):
                         break
                     if step_idx == step_budget - 1 and mask[NEWLINE_ID]:
@@ -381,9 +352,7 @@ def solve_problem(
                 cmd_prefix.append(next_tok)
                 if step_idx + 1 < step_budget:
                     tok_t = torch.tensor([[next_tok]], dtype=torch.long, device=device_obj)
-                    with torch.amp.autocast(
-                        device_type=device_type, dtype=amp_dtype, enabled=use_amp
-                    ):
+                    with amp_context(device_obj):
                         step_logits, kv_cache = raw_model(
                             tok_t, kv_cache=kv_cache, use_cache=True
                         )
@@ -587,16 +556,6 @@ _OP_SWAPS: tuple[tuple[str, str], ...] = (
 _BV_CONST_RE = re.compile(r"\(bv (BV(?:8|16|32|64)) (N\d+|<[0-9A-F]+>)\)")
 
 
-def _parse_nat_tok(tok: str) -> int:
-    if tok.startswith("N"):
-        return int(tok[1:])
-    return int(tok[1:-1], 16)
-
-
-def _fmt_nat_tok(n: int) -> str:
-    return f"N{n}" if n <= 15 else f"<{n:X}>"
-
-
 def _generate_candidate_wrong_steps(gold_step_cmd: str) -> list[str]:
     """Produce realistic single-mutation variants of a gold `STEP` command (enough for depth up to 4+)."""
     cands: list[str] = []
@@ -726,13 +685,9 @@ def build_forced_recovery_problems(
             wrong_cands = _generate_candidate_wrong_steps(gold_step)
             rng.shuffle(wrong_cands)
 
-            sess = tracett_core.Session(max_turns=128)
-            setup_ok = True
-            for c in setup + prefix_before:
-                if sess.step_str(c).startswith("FAIL"):
-                    setup_ok = False
-                    break
-            if not setup_ok:
+            try:
+                make_session(setup + prefix_before, max_turns=128)
+            except ValueError:
                 continue
 
             wrong_steps_picked: list[str] = []
@@ -747,13 +702,11 @@ def build_forced_recovery_problems(
                 for use_smt in ([True, False] if prefer_smt else [False, True]):
                     fail_cmd = "CALL ?1 := O_SMT" if use_smt else "CALL _ := O_FUZZ ?1"
                     expected_err = "FAIL E_CONF" if use_smt else "FAIL E_TEST"
-                    shadow = tracett_core.Session(max_turns=128)
+                    hist = [c for prev_r in rounds_cmds for c in prev_r]
+                    shadow = replay_session(
+                        setup + prefix_before, hist, max_turns=128, check_setup=False
+                    )
                     ok = True
-                    for c in setup + prefix_before:
-                        shadow.step_str(c)
-                    for prev_r in rounds_cmds:
-                        for c in prev_r:
-                            shadow.step_str(c)
                     if shadow.step_str(w_step).startswith("FAIL"):
                         ok = False
                     elif shadow.step_str(try_cmd).startswith("FAIL"):
@@ -1447,28 +1400,21 @@ def measure_rollout_latency_and_vram(
         wit_policy=wit_policy,
         seed=42,
     )
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-        torch.cuda.synchronize(dev)
-    t0 = time.perf_counter()
-    groups = collect_batched_rollouts(
-        model,
-        problems[:20],
-        group_size=1,
-        device=device,
-        max_turns=14,
-        temperature=0.0,
-        use_mask=True,
-        backend="track_a",
-        wit_policy=wit_policy,
-        seed=42,
-    )
-    if dev.type == "cuda":
-        torch.cuda.synchronize(dev)
-        peak_vram_gb = torch.cuda.max_memory_allocated(dev) / 1e9
-    else:
-        peak_vram_gb = 0.0
-    elapsed_s = time.perf_counter() - t0
+    with measure_cuda_run(dev, sync=True) as perf:
+        groups = collect_batched_rollouts(
+            model,
+            problems[:20],
+            group_size=1,
+            device=device,
+            max_turns=14,
+            temperature=0.0,
+            use_mask=True,
+            backend="track_a",
+            wit_policy=wit_policy,
+            seed=42,
+        )
+    elapsed_s = perf["elapsed_s"]
+    peak_vram_gb = perf["peak_vram_gb"]
     gen_tokens = sum(sum(len(t.cmd_tokens) for t in g[0].turns) for g in groups)
     return {
         "n_problems": len(problems[:20]),
