@@ -295,6 +295,12 @@ partial def betaIotaNorm (e : Expr) : MetaM Expr := do
       if a.isAppOfArity ``Nat.succ 1 then
         let inner ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natMul []) a.appArg! b)
         return ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) b inner)
+      if let some k := closedNatVal? a then
+        if k > 0 && k <= 8 then
+          let mut cur := Expr.const ``Nat.zero []
+          for _ in [0:k] do
+            cur := ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natAdd []) b cur)
+          return cur
     -- List.concat left-constructor ι-rules (Spec Section 4.7)
     if rebuilt.isAppOfArity ``TraceTT.listConcat 3 then
       let ty := args[0]!
@@ -317,6 +323,66 @@ partial def betaIotaNorm (e : Expr) : MetaM Expr := do
       if xs.isAppOfArity ``List.cons 3 then
         let tail ← betaIotaNorm (mkApp2 fn args[0]! xs.getAppArgs[2]!)
         return mkApp (Expr.const ``Nat.succ []) tail
+    -- List.map left-constructor ι-rules (Spec Section 4.7)
+    if rebuilt.isAppOfArity ``TraceTT.listMap 4 then
+      let tyA := args[0]!
+      let tyB := args[1]!
+      let f := args[2]!
+      let xs := args[3]!
+      let lvls := fn.constLevels!
+      let uA := lvls[0]!
+      let uB := lvls[1]!
+      if xs.isAppOfArity ``List.nil 1 then
+        return mkApp (Expr.const ``List.nil [uB]) tyB
+      if xs.isAppOfArity ``List.cons 3 then
+        let cArgs := xs.getAppArgs
+        let h := cArgs[1]!
+        let t := cArgs[2]!
+        let fh ← betaIotaNorm (mkApp f h)
+        let tail ← betaIotaNorm (mkApp4 (Expr.const ``TraceTT.listMap [uA, uB]) tyA tyB f t)
+        return mkApp3 (Expr.const ``List.cons [uB]) tyB fh tail
+    -- List.fold left-constructor ι-rules (Spec Section 4.7)
+    if rebuilt.isAppOfArity ``TraceTT.listFold 5 then
+      let tyA := args[0]!
+      let tyB := args[1]!
+      let f := args[2]!
+      let acc := args[3]!
+      let xs := args[4]!
+      let lvls := fn.constLevels!
+      if xs.isAppOfArity ``List.nil 1 then
+        return acc
+      if xs.isAppOfArity ``List.cons 3 then
+        let cArgs := xs.getAppArgs
+        let h := cArgs[1]!
+        let t := cArgs[2]!
+        let nextAcc ← betaIotaNorm (mkApp2 f acc h)
+        return ← betaIotaNorm (mkApp5 (Expr.const ``TraceTT.listFold lvls) tyA tyB f nextAcc t)
+    -- Bool ite ι-rules
+    if rebuilt.isAppOfArity ``TraceTT.boolIte 4 then
+      let c := args[1]!
+      if c.isConstOf ``Bool.true then return args[2]!
+      if c.isConstOf ``Bool.false then return args[3]!
+    -- Bool ops ι-rules
+    if rebuilt.isAppOfArity ``TraceTT.boolNot 1 then
+      if args[0]!.isConstOf ``Bool.true then return Expr.const ``Bool.false []
+      if args[0]!.isConstOf ``Bool.false then return Expr.const ``Bool.true []
+    if rebuilt.isAppOfArity ``TraceTT.boolAnd 2 then
+      if args[0]!.isConstOf ``Bool.true then return args[1]!
+      if args[0]!.isConstOf ``Bool.false then return Expr.const ``Bool.false []
+    if rebuilt.isAppOfArity ``TraceTT.boolOr 2 then
+      if args[0]!.isConstOf ``Bool.true then return Expr.const ``Bool.true []
+      if args[0]!.isConstOf ``Bool.false then return args[1]!
+    -- Nat.sub ι-rules
+    if rebuilt.isAppOfArity ``TraceTT.natSub 2 then
+      let a := args[0]!
+      let b := args[1]!
+      if let (some ka, some kb) := (closedNatVal? a, closedNatVal? b) then
+        let d := ka - kb
+        return if d == 0 then Expr.const ``Nat.zero [] else mkNatLit d
+      if let some 0 := closedNatVal? a then return Expr.const ``Nat.zero []
+      if let some 0 := closedNatVal? b then return a
+      if a.isAppOfArity ``Nat.succ 1 && b.isAppOfArity ``Nat.succ 1 then
+        return ← betaIotaNorm (mkApp2 (Expr.const ``TraceTT.natSub []) a.appArg! b.appArg!)
     return rebuilt
   | .lam n d b bi =>
     let d' ← betaIotaNorm d
@@ -679,7 +745,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       if h == "Iff" && items.size == 3 then
         let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
         let .ok q ← elabSTerm ec items[2]! | return .error "E_TYPE"
-        return .ok (mkApp2 (Expr.const ``Iff []) p q)
+        return .ok (mkApp2 (Expr.const ``TraceTT.iffProp []) p q)
       if h == "inl" && items.size == 2 then
         let some exp := expected? | return .error "E_TYPE"
         let expW ← whnf exp
@@ -793,6 +859,195 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         if tyA.isAppOfArity ``List 1 then
           return .ok (← mkAppM ``TraceTT.listConcat #[a, b])
         else return .error "E_TYPE"
+
+      -- List higher-order & collection ops: map, fold, get, set, zip, slice
+      if h == "map" && items.size == 3 then
+        let .ok f ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok xs ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listMap #[f, xs])
+      if h == "fold" && items.size == 4 then
+        let .ok f ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok init ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        let .ok xs ← elabSTerm ec items[3]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listFold #[f, init, xs])
+      if h == "get" && items.size == 4 then
+        let .ok xs ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok idx ← elabSTerm ec items[2]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok dflt ← elabSTerm ec items[3]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listGet #[xs, idx, dflt])
+      if h == "set" && items.size == 4 then
+        let .ok xs ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok idx ← elabSTerm ec items[2]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok val ← elabSTerm ec items[3]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listSet #[xs, idx, val])
+      if h == "zip" && items.size == 3 then
+        let .ok xs ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok ys ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listZip #[xs, ys])
+      if h == "slice" && items.size == 4 then
+        let .ok xs ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok lo ← elabSTerm ec items[2]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok hi ← elabSTerm ec items[3]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        return .ok (← mkAppM ``TraceTT.listSlice #[xs, lo, hi])
+
+      -- (Eqv A B f g)
+      if h == "Eqv" && items.size == 5 then
+        let .ok f ← elabSTerm ec items[3]! | return .error "E_TYPE"
+        let fTy ← whnf (← inferType f)
+        let .forallE _ aTy bTy _ := fTy | return .error "E_TYPE"
+        let .ok g ← elabSTerm ec items[4]! (some fTy) | return .error "E_TYPE"
+        return .ok (← mkAppOptM ``TraceTT.Eqv #[some aTy, some bTy, some f, some g])
+
+      -- (ite c t e)
+      if h == "ite" && items.size == 4 then
+        let .ok c ← elabSTerm ec items[1]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        let .ok t ← elabSTerm ec items[2]! expected? | return .error "E_TYPE"
+        let tTy ← inferType t
+        let .ok e ← elabSTerm ec items[3]! (some tTy) | return .error "E_TYPE"
+        return .ok (← mkAppOptM ``TraceTT.boolIte #[some tTy, some c, some t, some e])
+
+      -- (let T val body)
+      if h == "let" && items.size == 4 then
+        let .ok ty ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok val ← elabSTerm ec items[2]! (some ty) | return .error "E_TYPE"
+        let res ← withLetDecl `x ty val fun fv => do
+          let ec' := { ec with locFVars := ec.locFVars.push fv.fvarId!, locTypes := ec.locTypes.push ty }
+          let .ok body ← elabSTerm ec' items[3]! expected? | return Except.error "E_TYPE"
+          return Except.ok (← mkLetFVars #[fv] body)
+        return res
+
+      -- Bool ops, Nat/Int div/mod, ltb/leb/eqb
+      if h == "bnot" && items.size == 2 then
+        let .ok x ← elabSTerm ec items[1]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        return .ok (mkApp (Expr.const ``TraceTT.boolNot []) x)
+      if h == "band" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        let .ok b ← elabSTerm ec items[2]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``TraceTT.boolAnd []) a b)
+      if h == "bor" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        let .ok b ← elabSTerm ec items[2]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``TraceTT.boolOr []) a b)
+      if h == "bxor" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        let .ok b ← elabSTerm ec items[2]! (some (Expr.const ``Bool [])) | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``TraceTT.boolXor []) a b)
+      if h == "div" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let tyA ← whnf (← inferType a)
+        let .ok b ← elabSTerm ec items[2]! (some tyA) | return .error "E_TYPE"
+        if tyA.isConstOf ``Nat then return .ok (mkApp2 (Expr.const ``TraceTT.natDiv []) a b)
+        else if tyA.isConstOf ``Int then return .ok (mkApp2 (Expr.const ``TraceTT.intDiv []) a b)
+        else return .error "E_TYPE"
+      if h == "mod" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let tyA ← whnf (← inferType a)
+        let .ok b ← elabSTerm ec items[2]! (some tyA) | return .error "E_TYPE"
+        if tyA.isConstOf ``Nat then return .ok (mkApp2 (Expr.const ``TraceTT.natMod []) a b)
+        else if tyA.isConstOf ``Int then return .ok (mkApp2 (Expr.const ``TraceTT.intMod []) a b)
+        else return .error "E_TYPE"
+      if h == "ltb" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok b ← elabSTerm ec items[2]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``TraceTT.natLtb []) a b)
+      if h == "leb" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok b ← elabSTerm ec items[2]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        return .ok (mkApp2 (Expr.const ``TraceTT.natLeb []) a b)
+      if h == "eqb" && items.size == 3 then
+        let .ok a ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let tyA ← whnf (← inferType a)
+        let .ok b ← elabSTerm ec items[2]! (some tyA) | return .error "E_TYPE"
+        if tyA.isConstOf ``Nat then return .ok (mkApp2 (Expr.const ``TraceTT.natEqb []) a b)
+        else if tyA.isConstOf ``Bool then return .ok (mkApp2 (Expr.const ``TraceTT.boolEqb []) a b)
+        else return .error "E_TYPE"
+
+      -- (subst P eq pf): left-to-right Eq transport (Spec Section 4.6)
+      if h == "subst" && items.size == 4 then
+        let .ok p ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok eqE ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        let eqTy ← whnf (← inferType eqE)
+        let some (_, lhs, _) := eqTy.eq? | return .error "E_TYPE"
+        let pfExp ← betaIotaNorm (p.beta #[lhs])
+        let .ok pf ← elabSTerm ec items[3]! (some pfExp) | return .error "E_TYPE"
+        return .ok (← mkEqNDRec p pf eqE)
+
+      -- (elim motive scrutinee cases...) — Spec Section 4.6 exact signatures
+      if h == "elim" && items.size >= 4 then
+        let .ok motive ← elabSTerm ec items[1]! | return .error "E_TYPE"
+        let .ok scrut ← elabSTerm ec items[2]! | return .error "E_TYPE"
+        let scrutTy ← whnf (← inferType scrut)
+        -- Nat (2 cases: c_zero, c_succ)
+        if scrutTy.isConstOf ``Nat && items.size == 5 then
+          let gLevel ← getLevel (motive.beta #[scrut])
+          let cZeroExp ← betaIotaNorm (motive.beta #[Expr.const ``Nat.zero []])
+          let cSuccExp ← withLocalDeclD `n (Expr.const ``Nat []) fun nE => do
+            let ihTy := motive.beta #[nE]
+            let sTy := motive.beta #[mkApp (Expr.const ``Nat.succ []) nE]
+            mkForallFVars #[nE] (← mkArrow ihTy sTy)
+          let .ok cZero ← elabSTerm ec items[3]! (some cZeroExp) | return .error "E_TYPE"
+          let .ok cSucc ← elabSTerm ec items[4]! (some cSuccExp) | return .error "E_TYPE"
+          return .ok (mkApp4 (Expr.const ``Nat.rec [gLevel]) motive cZero cSucc scrut)
+        -- List A (2 cases: c_nil, c_cons)
+        if scrutTy.isAppOfArity ``List 1 && items.size == 5 then
+          let elemTy := scrutTy.appArg!
+          let nilE ← mkAppOptM ``List.nil #[some elemTy]
+          let cNilExp ← betaIotaNorm (motive.beta #[nilE])
+          let listTy ← mkAppM ``List #[elemTy]
+          let cConsExp ← withLocalDeclD `hd elemTy fun hE => do
+            withLocalDeclD `tl listTy fun tE => do
+              let ihTy := motive.beta #[tE]
+              let consE ← mkAppM ``List.cons #[hE, tE]
+              let sTy := motive.beta #[consE]
+              mkForallFVars #[hE, tE] (← mkArrow ihTy sTy)
+          let .ok cNil ← elabSTerm ec items[3]! (some cNilExp) | return .error "E_TYPE"
+          let .ok cCons ← elabSTerm ec items[4]! (some cConsExp) | return .error "E_TYPE"
+          return .ok (← mkAppOptM ``List.rec #[some elemTy, some motive, some cNil, some cCons, some scrut])
+        -- Bool (2 cases: Spec order is c_true FIRST, c_false SECOND; Lean Bool.rec is false, true)
+        if scrutTy.isConstOf ``Bool && items.size == 5 then
+          let gLevel ← getLevel (motive.beta #[scrut])
+          let cTrueExp ← betaIotaNorm (motive.beta #[Expr.const ``Bool.true []])
+          let cFalseExp ← betaIotaNorm (motive.beta #[Expr.const ``Bool.false []])
+          let .ok cTrue ← elabSTerm ec items[3]! (some cTrueExp) | return .error "E_TYPE"
+          let .ok cFalse ← elabSTerm ec items[4]! (some cFalseExp) | return .error "E_TYPE"
+          return .ok (mkApp4 (Expr.const ``Bool.rec [gLevel]) motive cFalse cTrue scrut)
+        -- Int (2 cases: c_pos, c_neg)
+        if scrutTy.isConstOf ``Int && items.size == 5 then
+          let gLevel ← getLevel (motive.beta #[scrut])
+          let cPosExp ← withLocalDeclD `n (Expr.const ``Nat []) fun nE => do
+            mkForallFVars #[nE] (motive.beta #[mkApp (Expr.const ``Int.ofNat []) nE])
+          let cNegExp ← withLocalDeclD `n (Expr.const ``Nat []) fun nE => do
+            mkForallFVars #[nE] (motive.beta #[mkApp (Expr.const ``Int.negSucc []) nE])
+          let .ok cPos ← elabSTerm ec items[3]! (some cPosExp) | return .error "E_TYPE"
+          let .ok cNeg ← elabSTerm ec items[4]! (some cNegExp) | return .error "E_TYPE"
+          return .ok (mkApp4 (Expr.const ``Int.rec [gLevel]) motive cPos cNeg scrut)
+        -- Or P Q (Prop-only, 2 cases: c_inl, c_inr)
+        if scrutTy.isAppOfArity ``Or 2 && items.size == 5 then
+          let retTy := motive.beta #[scrut]
+          if !(← isProp retTy) then return .error "E_TYPE"
+          let p := scrutTy.appFn!.appArg!
+          let q := scrutTy.appArg!
+          let cInlExp ← withLocalDeclD `hp p fun hp => do
+            mkForallFVars #[hp] (motive.beta #[mkApp3 (Expr.const ``Or.inl []) p q hp])
+          let cInrExp ← withLocalDeclD `hq q fun hq => do
+            mkForallFVars #[hq] (motive.beta #[mkApp3 (Expr.const ``Or.inr []) p q hq])
+          let .ok cInl ← elabSTerm ec items[3]! (some cInlExp) | return .error "E_TYPE"
+          let .ok cInr ← elabSTerm ec items[4]! (some cInrExp) | return .error "E_TYPE"
+          return .ok (mkApp6 (Expr.const ``Or.rec []) p q motive cInl cInr scrut)
+        -- Exists A P (Prop-only, 1 case: c_ex)
+        if scrutTy.isAppOfArity ``Exists 2 && items.size == 4 then
+          let retTy := motive.beta #[scrut]
+          if !(← isProp retTy) then return .error "E_TYPE"
+          let aTy := scrutTy.appFn!.appArg!
+          let pred := scrutTy.appArg!
+          let cExExp ← withLocalDeclD `w aTy fun wE => do
+            let pw ← betaIotaNorm (mkApp pred wE)
+            withLocalDeclD `hw pw fun hwE => do
+              let pairE ← mkAppOptM ``Exists.intro #[some aTy, some pred, some wE, some hwE]
+              mkForallFVars #[wE, hwE] (motive.beta #[pairE])
+          let .ok cEx ← elabSTerm ec items[3]! (some cExExp) | return .error "E_TYPE"
+          return .ok (← mkAppOptM ``Exists.rec #[some aTy, some pred, some motive, some cEx, some scrut])
+        return .error "E_TYPE"
 
       -- General function application `(f a1 ... ak)` with bidirectional expected-type propagation & strict arg typecheck!
       let .ok fn ← elabSTerm ec head | return .error "E_TYPE"
@@ -954,6 +1209,58 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
     if e.isAppOfArity ``TraceTT.listLen 2 then
       let args := e.getAppArgs
       return s!"(len {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.listMap 4 then
+      let args := e.getAppArgs
+      return s!"(map {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.listFold 5 then
+      let args := e.getAppArgs
+      return s!"(fold {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!} {← printExprV11 pc args[4]!})"
+    if e.isAppOfArity ``TraceTT.listGet 4 then
+      let args := e.getAppArgs
+      return s!"(get {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.listSet 4 then
+      let args := e.getAppArgs
+      return s!"(set {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.listZip 4 then
+      let args := e.getAppArgs
+      return s!"(zip {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.listSlice 4 then
+      let args := e.getAppArgs
+      return s!"(slice {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.Eqv 4 then
+      let args := e.getAppArgs
+      let aS ← if isSimpleInferredType args[0]! then pure "_" else printExprV11 pc args[0]!
+      let bS ← if isSimpleInferredType args[1]! then pure "_" else printExprV11 pc args[1]!
+      return s!"(Eqv {aS} {bS} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.boolIte 4 then
+      let args := e.getAppArgs
+      return s!"(ite {← printExprV11 pc args[1]!} {← printExprV11 pc args[2]!} {← printExprV11 pc args[3]!})"
+    if e.isAppOfArity ``TraceTT.boolNot 1 then
+      return s!"(bnot {← printExprV11 pc e.appArg!})"
+    if e.isAppOfArity ``TraceTT.boolAnd 2 then
+      let args := e.getAppArgs
+      return s!"(band {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.boolOr 2 then
+      let args := e.getAppArgs
+      return s!"(bor {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.boolXor 2 then
+      let args := e.getAppArgs
+      return s!"(bxor {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.natDiv 2 || e.isAppOfArity ``TraceTT.intDiv 2 then
+      let args := e.getAppArgs
+      return s!"(div {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.natMod 2 || e.isAppOfArity ``TraceTT.intMod 2 then
+      let args := e.getAppArgs
+      return s!"(mod {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.natLtb 2 then
+      let args := e.getAppArgs
+      return s!"(ltb {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.natLeb 2 then
+      let args := e.getAppArgs
+      return s!"(leb {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
+    if e.isAppOfArity ``TraceTT.natEqb 2 || e.isAppOfArity ``TraceTT.boolEqb 2 then
+      let args := e.getAppArgs
+      return s!"(eqb {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
     if e.isAppOfArity ``List 1 then
       return s!"(List {← printExprV11 pc e.appArg!})"
     if e.isAppOfArity ``List.nil 1 then
@@ -970,7 +1277,7 @@ partial def printExprV11 (pc : PrintCtx) (e : Expr) : MetaM String := do
       return s!"(And {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
     if e.isAppOfArity ``Not 1 then
       return s!"(Not {← printExprV11 pc e.appArg!})"
-    if e.isAppOfArity ``Iff 2 then
+    if e.isAppOfArity ``Iff 2 || e.isAppOfArity ``TraceTT.iffProp 2 then
       let args := e.getAppArgs
       return s!"(Iff {← printExprV11 pc args[0]!} {← printExprV11 pc args[1]!})"
     if e.isAppOfArity ``Exists 2 then
@@ -1171,20 +1478,36 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     let .ok defE ← elabSTerm ec defSt (some tyE) | return (sess, "FAIL E_TYPE")
     let defTy ← inferType defE
     if !(← isDefEq defTy tyE) then return (sess, "FAIL E_TYPE")
+    if defE.hasSorry then return (sess, "FAIL E_TYPE")
     let cname := lemmaName sess.sid lid
-    let decl := Declaration.defnDecl {
-      name := cname
-      levelParams := []
-      type := tyE
-      value := defE
-      hints := ReducibilityHints.regular 1
-      safety := DefinitionSafety.safe
-    }
+    let propFlag ← isProp tyE
+    let decl :=
+      if propFlag then
+        Declaration.thmDecl {
+          name := cname
+          levelParams := []
+          type := tyE
+          value := defE
+        }
+      else
+        Declaration.defnDecl {
+          name := cname
+          levelParams := []
+          type := tyE
+          value := defE
+          hints := ReducibilityHints.regular 1
+          safety := DefinitionSafety.safe
+        }
     try
       addDecl decl
     catch _ =>
       return (sess, "FAIL E_TYPE")
-    let lem : LemmaEntry := { constName := cname, ty := tyE, val? := some defE, decl := decl }
+    let lem : LemmaEntry := {
+      constName := cname
+      ty := tyE
+      val? := if propFlag then none else some defE
+      decl := decl
+    }
     let sess' := {
       sess with
       lemmas := sess.lemmas.insert lid lem

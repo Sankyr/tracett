@@ -16,7 +16,7 @@ The walkthrough is organized around the project's **6 milestones** so you can tr
 # 0. Build the Lean 4 Track-B backend server (Milestone 5, pure Lean 4 core, no Mathlib)
 (cd lean && lake build)
 
-# 1. Run all Rust kernel, worked-example (Track A + Track B), & soundness/DoS tests (29 tests, ~0.5s)
+# 1. Run all Rust kernel, worked-example (Track A + Track B), & soundness/DoS tests (30 tests, ~0.5s)
 cargo test --offline -p tracett-core
 
 # 2. Run the full Milestone 2 differential fuzzing gate (100K ground + 20K quantified)
@@ -25,7 +25,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 3. Rebuild & install the Python extension into .venv (after editing Rust)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 4. Run the full Python test suite on CPU (102 tests: 65 Track-A/Joint + 37 Track-B/Joint/Search/Controls, ~26s)
+# 4. Run the full Python test suite on CPU (106 tests: 65 Track-A/Joint + 41 Track-B/Joint/Search/Controls/Phase6.3, ~28s)
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
 # 5. Stage-1 SFT pipeline (Milestone 3 Track A & Milestone 5.3 Track B)
@@ -64,7 +64,7 @@ TraceTT/
 │   ├── MILESTONE5_HANDOFF.md           # Milestone 5 Track-B Lean 4 implementation plan
 │   ├── MILESTONE6_HANDOFF.md           # Milestone 6 Joint RLVR, test-time search, lemma invention, & scaling plan
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations (with trigger conditions)
-│   ├── experiments/                    # Experiment & ablation reports (01–13b)
+│   ├── experiments/                    # Experiment & ablation reports (01–14)
 │   └── archive/                        # Historical v2–v10 specs & reference model_template.py (read-only)
 ├── lean/                               # Pure Lean 4 core Track-B MetaM server (zero Mathlib)
 │   ├── lean-toolchain                  # Pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`)
@@ -92,7 +92,7 @@ TraceTT/
 │   │   └── tests/
 │   │       ├── milestone1.rs           # Rust Track-A worked-example & invariant tests (10 tests)
 │   │       ├── soundness_and_dos.rs    # Negative soundness, isolation, & anti-DoS gate (10 tests)
-│   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 gate (6.2/6.3/6.6/6.7/6.9, soundness, WitPolicy, bench; 9 tests)
+│   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 gate (6.2/6.3/6.6/6.7/6.9, mid-branch LEARN, soundness, WitPolicy, bench; 10 tests)
 │   └── tracett-py/
 │       └── src/lib.rs                  # PyO3 Python bindings (`Session(backend="track_a"|"lean", wit_policy=...)`, GIL-released)
 ├── python/
@@ -104,11 +104,13 @@ TraceTT/
 │       ├── sft.py                      # Packed masked Stage-1 SFT trainer (fp16/CUDA/compile)
 │       ├── eval_bench.py               # KV-cached logit-masked rollout solver & benchmark
 │       ├── eval_track_b.py             # Experiment 09 Track-B full-set ID/OOD & Hybrid WIT ablation runner
-│       ├── lean_bench_transfer.py      # 30 curated Lean 4 Init.Core / Init.Data.Nat / Init.Data.List & Inv transfer theorems
+│       ├── lean_bench_transfer.py      # 30 core + 105 extended real Lean 4 Init/miniF2F/Inv transfer theorems (0-axiom audited)
+│       ├── souper_transfer.py          # 52 external LLVM InstCombine / Souper BV superoptimization targets
 │       ├── eval_phase54.py             # Experiment 10 Track-B GRPO head-to-head & Lean 4 transfer evaluator
 │       ├── joint_ab.py                 # Experiment 11 Joint Track A+B balanced shard builder & unified evaluator
 │       ├── eval_phase61.py             # Experiment 12 Joint Track A+B GRPO, zero-axiom, & k_fail=4 evaluator
 │       ├── eval_phase62b.py            # Experiment 13b Reviewer Controls (Unmasked decoding + Step-Matched Track-B SFT)
+│       ├── eval_phase63.py             # Experiment 14 Powered Transfer + v2 LEARN/EVAL/External-Transfer evaluator
 │       ├── search.py                   # Phase 6.2 GPU-batched test-time search (Best-of-N, BAN Escalation, Verifier BFS-Tree)
 │       ├── grpo.py                     # Stage-2 Sign-Aware Rollback GRPO + Track A/B/Joint curricula & forced-fail seeding
 │       ├── ablations.py                # Unified 4-ablation harness, Wilson CIs, & exact McNemar's tests
@@ -118,7 +120,7 @@ TraceTT/
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
     ├── diff_fuzz/                      # Python regression & diff_fuzz smoke tests
-    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B+Joint), Joint A+B, search, controls, ablations, & workbench (88 tests)
+    └── lm/                             # CPU unit tests for model/optim, datagen (A+B), SFT, GRPO (A+B+Joint), Joint A+B, search, controls, Phase 6.3, ablations, & workbench (91 tests)
 ```
 
 ---
@@ -484,7 +486,7 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
 
 ---
 
-## Milestone 6 — Joint RLVR, Test-Time Search, Lemma Invention, & Scaling *(In Progress — Phases 6.1–6.2b Complete)*
+## Milestone 6 — Joint RLVR, Test-Time Search, Lemma Invention, & Scaling *(In Progress — Phases 6.1–6.3 Complete)*
 
 ### Phase 6.1 — Joint Track A + Track B Stage-2 Sign-Aware GRPO *(Complete)*
 
@@ -509,7 +511,17 @@ Detailed tables, training curves, and repro commands live under [`docs/experimen
     * **`+7/30` (`+23.3%`, `14/30 → 21/30`, `b=8, c=1, p = 0.0391`, `0` axioms on `18/26` pure proofs)** is an **optimization-horizon effect** from training `3,920` steps vs. `1,600` steps.
     * **`+4/30` (`+13.3%`, `21/30 → 25/30`, `b=4, c=0, p = 0.125` at `n=30`)** is the **step-matched Joint A+B advantage** (with half as many Track-B epochs, better Track-B `val_loss` `0.0078` vs. `0.0082`, and zero regressions — to be powered decisively on Phase 6.3's `100+` Lean 4 benchmark).
 
-**Next (Phase 6.3):** Autonomous mid-branch `LEARN L1`/`L2` helper-lemma invention in Zone 2 (`Nat.add_comm`, `List.reverse_reverse`, `ood_double_unfold_nat`), Track-B `ff_seeded` fix for `reach_k4`, and expanded external benchmarks (`100+` Lean 4 theorems + `50+` LLVM/Souper BV targets).
+### Phase 6.3 — Mid-Branch `LEARN`, Witness-Driven `EVAL`, & External Benchmarks *(Complete)*
+
+- **Lean 4 `elim`/`subst`/`map`/`fold`/transparent `Iff` + `Prop`-Theorem `LEARN` ([`lean/TraceTT/Server.lean`](lean/TraceTT/Server.lean), [`lean/TraceTT/Prelude.lean`](lean/TraceTT/Prelude.lean)):** Full Spec 4.6–5.3 support verified in Rust + Python integration tests (`mid_branch_learn_zone2_and_back_persistence`, `test_mid_branch_learn_nat_comm_and_list_reverse_py`, `0` axioms, `100%` LL(2) mask-legal).
+- **Expanded External Benchmarks ([`lean_bench_transfer.py`](python/tracett_lm/lean_bench_transfer.py), [`souper_transfer.py`](python/tracett_lm/souper_transfer.py)):** `105` verified Lean 4 `Init`/`miniF2F`/`StateSpace.Inv` theorems (`0` axioms across all `89` pure `Init.*` proofs) + `52` LLVM InstCombine / Souper BV targets (`BV8`/`BV16`/`BV32`/`BV64`).
+- **[Experiment 14 — Phase 6.3 `v2` Joint SFT + GRPO & External Transfer](docs/experiments/14_phase63_learn_eval_and_external_transfer.md):**
+  - **Powered Step-Matched Transfer Check (`105` Lean theorems):** `sft_joint_ab_v1` (`3,920` steps) led `sft_track_b_stepmatched` (`3,920` steps) `49/105` vs. `42/105` (`14–2` on `Nat+List+Int+Inv`, held back only by `Bool` `3/10` vs. `8/10`); once `v2` restored Bool/Iff exposure, **`sft_joint_ab_v2` reached `52/105 (49.5%)`** — statistically beating `sft_track_b_stepmatched` (`b = 13, c = 3, p = 0.0213`, `0` axioms on all `44/89` pure proofs).
+  - **Witness-Driven `EVAL` Probing (`EVAL (L0 <wit>)` / `EVAL (L0 0)`) + RLVR Amplification:** Trained `sft_joint_ab_v2_plain_12l_256d.pt` (`4,608` steps, `val_loss=0.0190`) + `grpo_joint_ab_v2_plain_12l_256d.pt` (`60` steps, `1.85 GB` VRAM, `ff = 28` across `21/30` Lean steps, `262` live post-`BACK` recoveries). **Track-A Frozen OOD `180` jumped `17.8% → 26.7% → 43.3%` (`32/180 → 78/180`, `p = 3.54e-9` vs. `v1`, `b=30, c=0, p = 1.86e-9` vs. `sft_v2`)** — unlocking **`30/30` (`100%`)** on `ood_triple_const_fold` and **`28/30` (`93.3%`)** on `ood_shift_add_const_fold` in single-shot greedy `k=1` with zero template contamination (`58` solves via live `EVAL (L0 ...)` probing).
+  - **Track-B Frozen OOD `180` & `reach_k4` Recovery:** Unlocked **`ood_double_unfold_nat` (`0/30 → 30/30`)** and healed **`ood_list_len_concat_assoc` (`18/30 → 30/30`)**, lifting Track-B Frozen OOD `180` from `43.3% → 72.2%` (`sft_v2`, `130/180`, `p = 4.44e-16`) / `66.7%` (`grpo_v2`, `120/180`, `1.31% E_TERM`), and recovering **`reach_k4_100` from `61% → 85%` (`sft_v2`) / `83%` (`grpo_v2`, `p = 0.000195`)**.
+  - **External Benchmarks & `--no-mask` Spot-Check:** `grpo_joint_ab_v2` solves **`56/105 (53.3%)`** Lean `105` at `k=16` (and live zero-axiom mid-branch `LEARN` solves on `sft_v2`/`grpo_v2`), plus **`10/52 (19.2%)` greedy / `12/52 (23.1%)` `k=16`** on LLVM/Souper `52` — with **`10/52` (`b=0, c=0, p=1.000`)** bit-for-bit identical under raw unmasked decoding (`--no-mask`), while preserving **9/9** Spec (`0.00% E_TERM`), **`97.6%`** Track-A ID `500`, and **`80.0%`** Track-A Rung-1 `140`.
+
+**Next (Phase 6.4):** Matched `Plain` parameter scaling law (`3M → 10M → 28M` on `data/joint_ab_v1/`), reproducible figure suite (`scripts/make_figures.py` → `docs/figures/`), unified technical report (`docs/REPORT.md`), and concise executive `README.md` + `docs/ARCHITECTURE.md` split.
 
 > **Deferred Design Ideas & Future Ablations:** See [`docs/BACKLOG.md`](docs/BACKLOG.md) and [`docs/MILESTONE5_HANDOFF.md`](docs/MILESTONE5_HANDOFF.md).
 

@@ -544,3 +544,52 @@ fn lean_worker_pool_parallel_throughput_microbenchmark() {
         steps_per_sec
     );
 }
+
+#[test]
+fn mid_branch_learn_zone2_and_back_persistence() {
+    // Proves Nat.add_comm with autonomous mid-branch LEARN L0 (add_zero) and LEARN L1 (add_succ)
+    // in Zone 2, verifying BACK survival, 100% LL(2) logit_mask legality, and 0 tracked axioms.
+    let mut m = new_lean();
+    let add_zero_pf = "(lam Nat (elim (lam Nat (Eq _ (add ^0 N0) ^0)) ^0 refl (lam Nat (lam (Eq _ (add ^0 N0) ^0) (cong (lam Nat (succ ^0)) ^0)))))";
+    let add_succ_pf = "(lam Nat (lam Nat (elim (lam Nat (Eq _ (add ^0 (succ ^1)) (succ (add ^0 ^1)))) ^1 refl (lam Nat (lam (Eq _ (add ^0 (succ ^1)) (succ (add ^0 ^1))) (cong (lam Nat (succ ^0)) ^0))))))";
+
+    assert_masked_step(
+        &mut m,
+        "GOAL ?0 : (pi Nat (pi Nat (Eq _ (add ^1 ^0) (add ^0 ^1))))",
+        "OK",
+    );
+    assert!(reply_to_string(&m.step_str("INTRO")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("INTRO")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("IND $0")).starts_with("OK"));
+    assert_eq!(reply_to_string(&m.step_str("TRY ?3 := refl")), "FAIL E_UNIF");
+    assert_masked_step(
+        &mut m,
+        &format!("LEARN L0 : (pi Nat (Eq _ (add ^0 N0) ^0)) := {}", add_zero_pf),
+        "OK",
+    );
+    // Verify mid-branch LEARN landed in Zone 2 and survives BACK ?2!
+    assert_masked_step(&mut m, "BACK ?2", "BAN ?2 := IND $0 FAIL E_UNIF");
+    let snap_after_back = m.snapshot_text();
+    assert!(
+        snap_after_back.contains("<Z2>") && snap_after_back.contains("LEARN L0 :"),
+        "Mid-branch LEARN L0 must survive BACK in Zone 2: {}",
+        snap_after_back
+    );
+    assert!(reply_to_string(&m.step_str("IND $0")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("RW (L0 $1)")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("TRY ?5 := refl")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("RW $3")).starts_with("OK"));
+    assert_masked_step(
+        &mut m,
+        &format!(
+            "LEARN L1 : (pi Nat (pi Nat (Eq _ (add ^1 (succ ^0)) (succ (add ^1 ^0))))) := {}",
+            add_succ_pf
+        ),
+        "OK",
+    );
+    assert!(reply_to_string(&m.step_str("RW (L1 $1 $2)")).starts_with("OK"));
+    assert_masked_step(&mut m, "TRY ?7 := refl", "OK");
+    assert_masked_step(&mut m, "QED", "OK");
+    assert!(m.succeeded);
+    assert_eq!(m.tracked_axiom_count(), 0);
+}

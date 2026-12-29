@@ -300,3 +300,56 @@ def test_ind_eq_sig_pair_injectivity_nondep_and_dep_py() -> None:
         assert sess_dep_vac.step_str("INTRO").startswith("OK")
     assert sess_dep_vac.step_str("IND $3") == "FAIL E_UNSUP"
 
+
+def test_mid_branch_learn_nat_comm_and_list_reverse_py() -> None:
+    """Phase 6.3: Mid-branch LEARN L1/L2 in Zone 2, BACK persistence, map/fold/Iff, 0 axioms."""
+    # 1. List.reverse_reverse via fold-based revAux (L0) + mid-branch LEARN L1 after BACK
+    rev_aux_ty = "(-> (List Nat) (-> (List Nat) (List Nat)))"
+    rev_aux_def = "(lam (List Nat) (lam (List Nat) (fold (lam (List Nat) (lam Nat (cons ^0 ^1))) ^0 ^1)))"
+    rev_rev_aux_ty = "(pi (List Nat) (pi (List Nat) (Eq _ (L0 (L0 ^1 ^0) (nil Nat)) (L0 ^0 ^1))))"
+    rev_rev_aux_pf = (
+        "(lam (List Nat) (elim (lam (List Nat) (pi (List Nat) (Eq _ (L0 (L0 ^1 ^0) (nil Nat)) (L0 ^0 ^1)))) "
+        "^0 (lam (List Nat) refl) (lam Nat (lam (List Nat) (lam (pi (List Nat) (Eq _ (L0 (L0 ^1 ^0) (nil Nat)) (L0 ^0 ^1))) "
+        "(lam (List Nat) (^1 (cons ^3 ^0))))))))"
+    )
+    sess = tracett_core.Session(backend="lean", wit_policy="latest_1")
+    _step_masked(sess, f"LEARN L0 : {rev_aux_ty} := {rev_aux_def}", "OK")
+    _step_masked(sess, "GOAL ?0 : (pi (List Nat) (Eq _ (L0 (L0 ^0 (nil Nat)) (nil Nat)) ^0))", "OK")
+    assert sess.step_str("INTRO").startswith("OK")
+    assert sess.step_str("IND $0").startswith("OK")
+    assert sess.step_str("TRY ?2 := refl").startswith("OK")
+    assert sess.step_str("TRY ?3 := refl") == "FAIL E_UNIF"
+    _step_masked(sess, "BACK ?1", "BAN ?1 := IND $0 FAIL E_UNIF")
+    _step_masked(sess, f"LEARN L1 : {rev_rev_aux_ty} := {rev_rev_aux_pf}", "OK")
+    _step_masked(sess, "TRY ?1 := (L1 $0 (nil Nat))", "OK")
+    _step_masked(sess, "QED", "OK")
+    assert sess.succeeded is True
+    assert sess.tracked_axiom_count == 0
+    snap = sess.snapshot_text()
+    assert "<Z2>" in snap and "LEARN L1 :" in snap
+
+    # 2. List.map_concat & transparent Iff.comm
+    s2 = tracett_core.Session(backend="lean")
+    _step_masked(
+        s2,
+        "GOAL ?0 : (pi (-> Nat Nat) (pi (List Nat) (pi (List Nat) (Eq _ (map ^2 (concat ^1 ^0)) (concat (map ^2 ^1) (map ^2 ^0))))))",
+        "OK",
+    )
+    for _ in range(3):
+        assert s2.step_str("INTRO").startswith("OK")
+    assert s2.step_str("IND $1").startswith("OK")
+    assert s2.step_str("TRY ?4 := refl").startswith("OK")
+    assert s2.step_str("RW $5").startswith("OK")
+    _step_masked(s2, "TRY ?6 := refl", "OK")
+    _step_masked(s2, "QED", "OK")
+    assert s2.succeeded is True and s2.tracked_axiom_count == 0
+
+    s3 = tracett_core.Session(backend="lean")
+    _step_masked(s3, "GOAL ?0 : (pi Prop (pi Prop (-> (Iff ^1 ^0) (Iff ^0 ^1))))", "OK")
+    for _ in range(3):
+        assert s3.step_str("INTRO").startswith("OK")
+    _step_masked(s3, "TRY ?3 := (pair (snd $2) (fst $2))", "OK")
+    _step_masked(s3, "QED", "OK")
+    assert s3.succeeded is True and s3.tracked_axiom_count == 0
+
+

@@ -1706,10 +1706,10 @@ class TrackBGradualOODCurriculum:
         self.rung_seen: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._counter = 0
 
-        # Always exclude Spec Worked Examples and the 30 Lean Init transfer benchmark theorems!
+        # Always exclude Spec Worked Examples and ALL 105 Lean extended transfer benchmark theorems!
         try:
-            from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
-            for row in LEAN_INIT_TRANSFER_BENCHMARK:
+            from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
+            for row in LEAN_EXTENDED_TRANSFER_BENCHMARK:
                 self.eval_exclude_keys.add("\n".join(row["setup_cmds"]))
         except Exception:
             pass
@@ -1907,14 +1907,21 @@ def _build_forced_failure_prefix(
         for c in setup:
             if sess.step_str(c).startswith("FAIL"):
                 return []
-        # 1. Reachability invariants: inject 1..3 buggy inductive-step `CALL _ := O_SMT` -> `FAIL E_TEST WIT`
-        if "reach" in fam_l or "statespace" in fam_l or "inv" in fam_l:
-            prefix = []
+
+        # 1. Reachability invariants: inject 1..4 buggy inductive-step `CALL _ := O_SMT` -> `FAIL E_TEST/E_CONF WIT`
+        is_reach = (
+            "reach" in fam_l
+            or "statespace" in fam_l
+            or "inv" in fam_l
+            or any("(Inv " in c or "(StepRel " in c for c in setup)
+        )
+        if is_reach:
+            prefix: list[str] = []
             for _ in range(2):
                 if sess.step_str("INTRO").startswith("FAIL"):
                     return []
                 prefix.append("INTRO")
-            k_fail = rng.randint(1, 3)
+            k_fail = rng.choice([1, 2, 3, 4])
             base_b = rng.randint(30, 80)
             injected = 0
             for i in range(k_fail):
@@ -1924,12 +1931,12 @@ def _build_forced_failure_prefix(
                     f"(-> (L0 ^1 ^0) (Eq _ ^0 {fmt_int(bad_b)})))))"
                 )
                 rep = sess.step_str(cmd)
-                if rep.startswith("FAIL E_TEST WIT"):
+                if (rep.startswith("FAIL E_TEST") or rep.startswith("FAIL E_CONF")) and "WIT [" in rep:
                     prefix.append(cmd)
                     injected += 1
             return prefix if injected >= 1 and not sess.terminated else []
 
-        # 2. Nat/List induction with `L0`: inject premature `IND $0` -> `TRY refl` -> `RW $2` -> `BACK ?1`
+        # 2. Wrapped Nat/List induction with `L0`: premature `IND $0` -> `TRY refl` -> `RW $2` -> `BACK ?1`
         if any(c.startswith("LEARN L0") for c in setup):
             if sess.step_str("INTRO").startswith("FAIL") or sess.focus is None:
                 return []
@@ -1947,6 +1954,62 @@ def _build_forced_failure_prefix(
                     return []
             if saw_fail and saw_ban and sess.focus == h_dec and not sess.terminated:
                 return ["INTRO"] + cand
+            # Fall through to generic unwrapped strategy if `L0` shape differs (e.g. multi-arg L0)
+            sess = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
+            for c in setup:
+                if sess.step_str(c).startswith("FAIL"):
+                    return []
+
+        # 3. General unwrapped Track-B goals (Nat, List, Prop):
+        #    Peel outer `INTRO` binders cleanly, then attempt a realistic tactic/term failure + `BACK`
+        #    (producing a genuine `BAN ?h := ... FAIL E_UNIF/E_TYPE` or Zone-3 `FAIL E_UNIF`).
+        intros: list[str] = []
+        for _ in range(8):
+            probe = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
+            for c in setup + intros:
+                probe.step_str(c)
+            if probe.step_str("INTRO").startswith("OK"):
+                sess.step_str("INTRO")
+                intros.append("INTRO")
+            else:
+                break
+        if not intros or sess.focus is None or sess.terminated:
+            return []
+        h_cur = sess.focus
+        n_ctx = len(intros)
+
+        # (3a) Try wrong `IND $k` -> `TRY ?(h+1) := refl` (FAIL) -> `BACK ?h` (BAN ?h := IND $k FAIL ...)
+        cand_vars = list(range(n_ctx - 1, -1, -1))
+        for k in cand_vars:
+            sh = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
+            for c in setup + intros:
+                sh.step_str(c)
+            r_ind = sh.step_str(f"IND ${k}")
+            if not r_ind.startswith("OK [") or sh.focus is None:
+                continue
+            h_child = sh.focus
+            # Try a failing tactic on the spawned child (`TRY refl` or `RW $k`) so BACK records a real FAIL!
+            fail_cmd = None
+            for fc in (f"TRY ?{h_child} := refl", f"RW ${k}", f"TRY ?{h_child} := $0"):
+                r_fc = sh.step_str(fc)
+                if r_fc.startswith("FAIL "):
+                    fail_cmd = fc
+                    break
+            if fail_cmd is None:
+                continue
+            r_bk = sh.step_str(f"BACK ?{h_cur}")
+            if r_bk.startswith("BAN") and sh.focus == h_cur and not sh.terminated:
+                return intros + [f"IND ${k}", fail_cmd, f"BACK ?{h_cur}"]
+
+        # (3b) Fallback for direct `refl`-unsolvable or `prop_logic` goals:
+        #      emit 1 failing `TRY ?h := refl` / `TRY ?h := $0` so Zone 3 has an active `FAIL` to recover from
+        for fc in (f"TRY ?{h_cur} := refl", f"TRY ?{h_cur} := $0"):
+            sh = tracett_core.Session(backend="lean", wit_policy=wit_policy, max_turns=64)
+            for c in setup + intros:
+                sh.step_str(c)
+            r_fc = sh.step_str(fc)
+            if r_fc.startswith("FAIL ") and not sh.terminated:
+                return intros + [fc]
         return []
 
     return []
@@ -1973,7 +2036,7 @@ class JointABGradualOODCurriculum:
         self.forced_fail_prob = float(forced_fail_prob)
         self.wit_policy = str(wit_policy)
         excl = set(eval_exclude_keys or ())
-        # Always exclude ALL 9 Spec Worked Examples (Track A + Track B) and all 30 Lean Init theorems
+        # Always exclude ALL 9 Spec Worked Examples, ALL 105 Lean extended theorems, and ALL 52 Souper targets!
         try:
             from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
             for ex in SPEC_WORKED_EXAMPLES:
@@ -1981,8 +2044,14 @@ class JointABGradualOODCurriculum:
         except Exception:
             pass
         try:
-            from tracett_lm.lean_bench_transfer import LEAN_INIT_TRANSFER_BENCHMARK
-            for row in LEAN_INIT_TRANSFER_BENCHMARK:
+            from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
+            for row in LEAN_EXTENDED_TRANSFER_BENCHMARK:
+                excl.add("\n".join(row["setup_cmds"]))
+        except Exception:
+            pass
+        try:
+            from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
+            for row in SOUPER_TRANSFER_BENCHMARK:
                 excl.add("\n".join(row["setup_cmds"]))
         except Exception:
             pass

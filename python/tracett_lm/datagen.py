@@ -1462,23 +1462,23 @@ def _smt_fails_on_candidate(
     prefix_cmds: Sequence[str],
     test_cmds: Sequence[str],
     smt_cmd: str,
-) -> bool:
-    """Quickly verify that `smt_cmd` produces a real `FAIL E_CONF` in tracett_core."""
+) -> str | None:
+    """Verify `smt_cmd` produces `FAIL E_CONF` and return the reply string (or `None`)."""
     sess = tracett_core.Session()
     for c in setup_cmds:
         rep = sess.step_str(c)
         if rep.startswith("FAIL"):
-            return False
+            return None
     for c in prefix_cmds:
         rep = sess.step_str(c)
         if rep.startswith("FAIL"):
-            return False
+            return None
     for c in test_cmds:
         rep = sess.step_str(c)
         if rep.startswith("FAIL"):
-            return False
+            return None
     rep = sess.step_str(smt_cmd)
-    return rep.startswith("FAIL E_CONF")
+    return rep if rep.startswith("FAIL E_CONF") else None
 
 
 def _fuzz_fails_on_candidate(
@@ -1486,23 +1486,107 @@ def _fuzz_fails_on_candidate(
     prefix_cmds: Sequence[str],
     test_cmds: Sequence[str],
     fuzz_cmd: str,
-) -> bool:
-    """Quickly verify that `fuzz_cmd` produces a real `FAIL E_TEST` in tracett_core."""
+) -> str | None:
+    """Verify `fuzz_cmd` produces `FAIL E_TEST` and return the reply string (or `None`)."""
     sess = tracett_core.Session()
     for c in setup_cmds:
         rep = sess.step_str(c)
         if rep.startswith("FAIL"):
-            return False
+            return None
     for c in prefix_cmds:
         rep = sess.step_str(c)
         if rep.startswith("FAIL"):
-            return False
+            return None
     for c in test_cmds:
         rep = sess.step_str(c)
         if rep.startswith("FAIL"):
-            return False
+            return None
     rep = sess.step_str(fuzz_cmd)
-    return rep.startswith("FAIL E_TEST")
+    return rep if rep.startswith("FAIL E_TEST") else None
+
+
+def _extract_wit_input_from_reply(reply: str) -> str | None:
+    """Extract the `^0` witness literal from `FAIL ... WIT [ ^0 := <val> ; ]`."""
+    marker = "WIT [ ^0 := "
+    idx = reply.find(marker)
+    if idx < 0:
+        return None
+    rest = reply[idx + len(marker) :]
+    semi = rest.find(" ;")
+    if semi <= 0:
+        return None
+    val = rest[:semi].strip()
+    return val if val else None
+
+
+def _eval_cmd_succeeds(setup_cmds: Sequence[str], prior_cmds: Sequence[str], eval_cmd: str) -> str | None:
+    """Run `eval_cmd` on a fresh shadow session and return the `RES <val>` payload (or `None`)."""
+    sess = tracett_core.Session()
+    for c in list(setup_cmds) + list(prior_cmds):
+        sess.step_str(c)
+    toks = list(tracett_core.py_tokenize(eval_cmd))
+    for i, t in enumerate(toks):
+        if not sess.logit_mask(toks[:i])[t]:
+            return None
+    if not sess.logit_mask(toks)[TOK_NEWLINE]:
+        return None
+    rep = sess.step_str(eval_cmd)
+    if rep.startswith("RES "):
+        return rep[4:].strip()
+    return None
+
+
+def _build_chained_eval_cmds(spec: ProblemSpec, rng: random.Random) -> list[str]:
+    """Build domain-general 2-step chained EVAL or `EVAL (L0 (bv W N0))` constant-offset probes
+    strictly on existing ID templates (zero contamination of frozen OOD templates).
+    """
+    if spec.family != "unary_bithack" or spec.in_type not in ("BV8", "BV16", "BV32", "BV64"):
+        return list(spec.fold_eval_cmds)
+    bt = spec.in_type
+    zero_lit = f"(bv {bt} N0)"
+    # 1. Direct zero-probe on additive/XOR linear folds: `EVAL (L0 (bv W N0))` immediately
+    #    reveals the exact net constant offset for any number of folded constants!
+    if spec.template in (
+        "sub_add_const_fold",
+        "sub_neg_fold",
+        "mul_pow2_plus_c",
+        "double_xor",
+        "masked_xor_fold",
+        "affine_fold",
+    ):
+        probe_cmd = f"EVAL (L0 {zero_lit})"
+        if _eval_cmd_succeeds(spec.setup_cmds, [], probe_cmd) is not None:
+            if spec.template == "affine_fold" and spec.fold_eval_cmds and rng.random() < 0.5:
+                # 2-step chained EVAL: probe L0(0) and L0(1) to read both offset and slope!
+                probe1 = f"EVAL (L0 (bv {bt} N1))"
+                if _eval_cmd_succeeds(spec.setup_cmds, [probe_cmd], probe1) is not None:
+                    return [probe_cmd, probe1]
+            return [probe_cmd]
+    # 2. 2-step chained EVAL on nested binary constant expressions in `shift_mask_fold` / `align_down`
+    if spec.fold_eval_cmds and len(spec.fold_eval_cmds) == 1:
+        fcmd = spec.fold_eval_cmds[0]
+        # e.g. `EVAL (band (lshr (bv ...) (bv ...)) (bv ...))` -> decompose inner `(lshr ...)` first!
+        if fcmd.startswith("EVAL (band (lshr "):
+            inner_start = fcmd.index("(lshr ")
+            depth = 0
+            inner_end = -1
+            for i in range(inner_start, len(fcmd)):
+                if fcmd[i] == "(":
+                    depth += 1
+                elif fcmd[i] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        inner_end = i + 1
+                        break
+            if inner_end > inner_start:
+                inner_expr = fcmd[inner_start:inner_end]
+                step1 = f"EVAL {inner_expr}"
+                res1 = _eval_cmd_succeeds(spec.setup_cmds, [], step1)
+                if res1 is not None:
+                    step2 = fcmd[:inner_start] + res1 + fcmd[inner_end:]
+                    if _eval_cmd_succeeds(spec.setup_cmds, [step1], step2) is not None:
+                        return [step1, step2]
+    return list(spec.fold_eval_cmds)
 
 
 def build_gold_solver_cmds(spec: ProblemSpec, rng: random.Random | None = None) -> list[str]:
@@ -1553,6 +1637,8 @@ def build_trace(
     pass_fuzz_prob: float = 0.15,
     smt_mistake_prob: float = 0.50,
     use_fold_eval: bool = True,
+    wit_eval_prob: float = 0.0,
+    chained_eval_prob: float = 0.0,
 ) -> list[str]:
     """Build a complete verified command list (`LEARN`, `GOAL`, ..., `QED`)."""
     setup = spec.setup_cmds
@@ -1586,20 +1672,38 @@ def build_trace(
                 "TRY ?0 := (pair @0 (pair ?1 ?2))",
             ]
             use_smt_fail = rng.random() < smt_mistake_prob
-            if use_smt_fail and _smt_fails_on_candidate(setup, [], test_cmds, "CALL ?1 := O_SMT"):
+            fail_reply = (
+                _smt_fails_on_candidate(setup, [], test_cmds, "CALL ?1 := O_SMT")
+                if use_smt_fail
+                else None
+            )
+            fail_cmd = "CALL ?1 := O_SMT"
+            if fail_reply is None:
+                fail_reply = _fuzz_fails_on_candidate(setup, [], test_cmds, "CALL _ := O_FUZZ ?1")
+                fail_cmd = "CALL _ := O_FUZZ ?1"
+            if fail_reply is not None:
                 cmds.extend(test_cmds)
-                cmds.append("CALL ?1 := O_SMT")
-                cmds.append("BACK @0")
-                added += 1
-            elif _fuzz_fails_on_candidate(setup, [], test_cmds, "CALL _ := O_FUZZ ?1"):
-                cmds.extend(test_cmds)
-                cmds.append("CALL _ := O_FUZZ ?1")
+                cmds.append(fail_cmd)
+                # Phase 6.3: Witness-driven EVAL probing (`EVAL (L0 <wit>)` [+ `EVAL (run @0 <wit>)`]) before BACK @0!
+                if wit_eval_prob > 0.0 and rng.random() < wit_eval_prob:
+                    wit_val = _extract_wit_input_from_reply(fail_reply)
+                    if wit_val is not None:
+                        probe_l0 = f"EVAL (L0 {wit_val})"
+                        if _eval_cmd_succeeds(setup, cmds[len(setup) :], probe_l0) is not None:
+                            cmds.append(probe_l0)
+                            if rng.random() < 0.5:
+                                probe_run = f"EVAL (run @0 {wit_val})"
+                                if _eval_cmd_succeeds(setup, cmds[len(setup) :], probe_run) is not None:
+                                    cmds.append(probe_run)
                 cmds.append("BACK @0")
                 added += 1
 
-    # Deterministic EVAL constant-folding right before proposing gold STEP @0
+    # Deterministic EVAL constant-folding (or chained/zero-probe EVAL) right before proposing gold STEP @0
     if use_fold_eval and spec.fold_eval_cmds:
-        cmds.extend(spec.fold_eval_cmds)
+        if chained_eval_prob > 0.0 and rng.random() < chained_eval_prob:
+            cmds.extend(_build_chained_eval_cmds(spec, rng))
+        else:
+            cmds.extend(spec.fold_eval_cmds)
 
     cmds.append(f"STEP @0 : {code_ty} := {spec.gold_code}")
     if rng.random() < eval_prob * 0.5:
@@ -2360,6 +2464,8 @@ def _write_sft_shard(
     smt_mistake_prob: float = 0.50,
     use_fold_eval: bool = True,
     trace_format: str = "three_zone",
+    wit_eval_prob: float = 0.0,
+    chained_eval_prob: float = 0.0,
 ) -> dict:
     all_tokens: list[int] = []
     all_weights: list[float] = []
@@ -2375,6 +2481,8 @@ def _write_sft_shard(
             with_mistake=with_mistake,
             smt_mistake_prob=smt_mistake_prob,
             use_fold_eval=use_fold_eval,
+            wit_eval_prob=wit_eval_prob,
+            chained_eval_prob=chained_eval_prob,
         )
         segs = extract_sft_segments(
             cmds,
@@ -2432,6 +2540,8 @@ def generate_dataset(
     exclude_eval_paths: Sequence[str | Path] | None = None,
     n_ood_eval: int = 0,
     trace_format: str = "three_zone",
+    wit_eval_prob: float = 0.0,
+    chained_eval_prob: float = 0.0,
 ) -> dict:
     """Generate strictly disjoint `train.pt`, `val.pt`, and `eval_problems.jsonl`."""
     if trace_format not in TRACE_FORMATS:
@@ -2441,6 +2551,13 @@ def generate_dataset(
     rng = random.Random(seed)
 
     exclude_keys = _load_exclude_keys(exclude_eval_paths)
+    # Also exclude Souper external transfer targets whenever generating Track-A v2 shards
+    if wit_eval_prob > 0.0 or chained_eval_prob > 0.0:
+        from tracett_lm.souper_transfer import SOUPER_TRANSFER_BENCHMARK
+        for row in SOUPER_TRANSFER_BENCHMARK:
+            sc = row["setup_cmds"]
+            if len(sc) == 2:
+                exclude_keys.add((sc[0], sc[1]))
     train_specs, val_specs, eval_specs = _sample_unique_specs(
         n_train, n_val, n_eval, rng, exclude_keys=exclude_keys
     )
@@ -2466,6 +2583,8 @@ def generate_dataset(
         smt_mistake_prob=smt_mistake_prob,
         use_fold_eval=use_fold_eval,
         trace_format=trace_format,
+        wit_eval_prob=wit_eval_prob,
+        chained_eval_prob=chained_eval_prob,
     )
     val_meta = _write_sft_shard(
         out_path / "val.pt",
@@ -2478,6 +2597,8 @@ def generate_dataset(
         smt_mistake_prob=smt_mistake_prob,
         use_fold_eval=use_fold_eval,
         trace_format=trace_format,
+        wit_eval_prob=wit_eval_prob,
+        chained_eval_prob=chained_eval_prob,
     )
 
     eval_path = out_path / "eval_problems.jsonl"
@@ -2564,6 +2685,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=0.0,
         help="Loss weight assigned to rolled-back STEP/TRY commands (default: 0.0).",
     )
+    parser.add_argument(
+        "--wit-eval-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of mistake traces emitting witness-driven `EVAL (L0 <wit>)` before BACK @0.",
+    )
+    parser.add_argument(
+        "--chained-eval-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of constant-folding traces using 2-step chained / `EVAL (L0 0)` probes.",
+    )
     args = parser.parse_args(argv)
     summary = generate_dataset(
         out_dir=args.out_dir,
@@ -2578,6 +2711,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         exclude_eval_paths=args.exclude_eval or None,
         n_ood_eval=args.n_ood_eval,
         trace_format=args.trace_format,
+        wit_eval_prob=args.wit_eval_prob,
+        chained_eval_prob=args.chained_eval_prob,
     )
     print(json.dumps(summary, indent=2))
 

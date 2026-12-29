@@ -72,6 +72,25 @@ def test_joint_ab_curriculum_alternation_exclusions_and_forced_fail() -> None:
     assert len(tb_pref) >= 3 and tb_pref[0] == "INTRO" and tb_pref[1] == "INTRO"
     assert any(c.startswith("CALL _ := O_SMT") for c in tb_pref)
 
+    # Phase 6.3: Verify forced-failure seeding also fires on unwrapped Nat, List, and Prop Track-B templates!
+    tb_nat = sample_tb_rung1_problem(rng, 3, "tb_r1_unwrapped_nat_add_zero")
+    tb_nat_pref = _build_forced_failure_prefix(tb_nat, backend="lean", rng=rng, wit_policy="latest_1")
+    assert len(tb_nat_pref) >= 2, f"Expected forced-fail prefix on unwrapped Nat, got {tb_nat_pref}"
+
+    tb_list = sample_tb_rung1_problem(rng, 4, "tb_r1_unwrapped_list_concat_nil")
+    tb_list_pref = _build_forced_failure_prefix(tb_list, backend="lean", rng=rng, wit_policy="latest_1")
+    assert len(tb_list_pref) >= 2, f"Expected forced-fail prefix on unwrapped List, got {tb_list_pref}"
+
+    tb_prop = sample_tb_rung1_problem(rng, 5, "tb_r1_or_cases_elim")
+    tb_prop_pref = _build_forced_failure_prefix(tb_prop, backend="lean", rng=rng, wit_policy="latest_1")
+    assert len(tb_prop_pref) >= 3 and any(c.startswith("BACK") for c in tb_prop_pref), (
+        f"Expected BAN-producing forced-fail prefix on prop_logic, got {tb_prop_pref}"
+    )
+
+    # Verify Lean step batch actually achieves ff_seeded > 0 across sampled Track-B problems
+    lean_seeded = sum(1 for p in probs_b if p.get("seeded_forced_fail"))
+    assert lean_seeded >= 4, f"Expected >= 4/6 Lean problems seeded at forced_fail_prob=1.0, got {lean_seeded}"
+
 
 def test_joint_grpo_exact_on_policy_logprob_parity_both_backends_forced_fail() -> None:
     """Verify exact on-policy log-prob parity (max_diff < 1e-4) across BOTH Track A and Lean 4

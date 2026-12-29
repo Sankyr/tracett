@@ -19,6 +19,15 @@ namespace TraceTT
 theorem dne {P : Prop} (h : (P → False) → False) : P :=
   Classical.byContradiction h
 
+/-- Transparent v11 `Iff` = `And (P → Q) (Q → P)` (Spec Section 5.1) so `pair`/`fst`/`snd`/`IND`
+    work seamlessly without separate Iff destructors. -/
+abbrev iffProp (P Q : Prop) : Prop := And (P → Q) (Q → P)
+
+/-- Total `Bool` if-then-else with definitional `ite true t e ≡ t` and `ite false t e ≡ e`. -/
+def boolIte {α : Sort u} : Bool → α → α → α
+  | true, t, _ => t
+  | false, _, e => e
+
 -- ============================================================================
 -- 2. Bool Operations (Spec Section 4.7)
 -- ============================================================================

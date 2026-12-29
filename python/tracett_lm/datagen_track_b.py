@@ -48,6 +48,11 @@ TRACK_B_FAMILIES: tuple[str, ...] = (
     "reach_invariants",
 )
 
+TRACK_B_V2_FAMILIES: tuple[str, ...] = TRACK_B_FAMILIES + (
+    "nat_comm_via_lemma",
+    "list_map_fold_rev",
+)
+
 TRACK_B_OOD_TEMPLATES: tuple[str, ...] = (
     "ood_double_unfold_nat",
     "ood_nat_nested_add_zero",
@@ -1121,6 +1126,243 @@ def sample_track_b_ood_problem(rng: random.Random, template: str | None = None) 
     return TrackBProblemSpec(kind, kind, [l0, goal], gold, [])
 
 
+# ============================================================================
+# Phase 6.3 v2 Families: `nat_comm_via_lemma` & `list_map_fold_rev`
+# ============================================================================
+
+_TB_ADD_ZERO_PF = (
+    "(lam Nat (elim (lam Nat (Eq _ (add ^0 N0) ^0)) ^0 refl "
+    "(lam Nat (lam (Eq _ (add ^0 N0) ^0) (cong (lam Nat (succ ^0)) ^0)))))"
+)
+_TB_ADD_SUCC_PF = (
+    "(lam Nat (lam Nat (elim (lam Nat (Eq _ (add ^0 (succ ^1)) (succ (add ^0 ^1)))) ^1 refl "
+    "(lam Nat (lam (Eq _ (add ^0 (succ ^1)) (succ (add ^0 ^1))) (cong (lam Nat (succ ^0)) ^0))))))"
+)
+_TB_ADD_ASSOC_PF = (
+    "(lam Nat (lam Nat (lam Nat (elim (lam Nat (Eq _ (add (add ^0 ^2) ^1) (add ^0 (add ^2 ^1)))) ^2 refl "
+    "(lam Nat (lam (Eq _ (add (add ^0 ^2) ^1) (add ^0 (add ^2 ^1))) (cong (lam Nat (succ ^0)) ^0)))))))"
+)
+_TB_REV_AUX_TY = "(-> (List Nat) (-> (List Nat) (List Nat)))"
+_TB_REV_AUX_DEF = "(lam (List Nat) (lam (List Nat) (fold (lam (List Nat) (lam Nat (cons ^0 ^1))) ^0 ^1)))"
+_TB_REV_REV_AUX_TY = "(pi (List Nat) (pi (List Nat) (Eq _ (L0 (L0 ^1 ^0) (nil Nat)) (L0 ^0 ^1))))"
+_TB_REV_REV_AUX_PF = (
+    "(lam (List Nat) (elim (lam (List Nat) (pi (List Nat) (Eq _ (L0 (L0 ^1 ^0) (nil Nat)) (L0 ^0 ^1)))) "
+    "^0 (lam (List Nat) refl) (lam Nat (lam (List Nat) (lam (pi (List Nat) (Eq _ (L0 (L0 ^1 ^0) (nil Nat)) (L0 ^0 ^1))) "
+    "(lam (List Nat) (^1 (cons ^3 ^0))))))))"
+)
+
+
+def _gen_nat_comm_via_lemma(rng: random.Random) -> TrackBProblemSpec:
+    """Phase 6.3 family teaching autonomous mid-branch `LEARN L0`/`L1`/`L2` helper lemmas
+    and chained 2-lemma `UNFOLD L1` -> `UNFOLD L0` (strictly disjoint from `Init.Data.Nat.add_comm`,
+    `Init.Data.Nat.right_distrib`, and `ood_double_unfold_nat`).
+    """
+    kind = rng.choice([
+        "nat_add_comm_pad",
+        "nat_add_comm_wrapped_l0",
+        "nat_two_lemma_chain_unfold",
+        "nat_right_distrib_pad",
+    ])
+
+    if kind == "nat_add_comm_pad":
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        use_succ = rng.random() < 0.35
+        if use_succ:
+            d = rng.randint(1, 2)
+            lhs = _wrap_succ(f"(add (add ^1 ^0) {ks})", d)
+            rhs = _wrap_succ(f"(add (add ^0 ^1) {ks})", d)
+        else:
+            lhs = f"(add (add ^1 ^0) {ks})"
+            rhs = f"(add (add ^0 ^1) {ks})"
+        goal = f"GOAL ?0 : (pi Nat (pi Nat (Eq _ {lhs} {rhs})))"
+        l0_cmd = f"LEARN L0 : (pi Nat (Eq _ (add ^0 N0) ^0)) := {_TB_ADD_ZERO_PF}"
+        l1_cmd = f"LEARN L1 : (pi Nat (pi Nat (Eq _ (add ^1 (succ ^0)) (succ (add ^1 ^0))))) := {_TB_ADD_SUCC_PF}"
+        gold = [
+            "INTRO", "INTRO", "IND $0",
+            l0_cmd, "RW (L0 $1)", "TRY ?5 := refl",
+            "RW $3", l1_cmd, "RW (L1 $1 $2)", "TRY ?7 := refl",
+            "QED",
+        ]
+        mistake = [
+            "INTRO", "INTRO", "IND $0", "TRY ?3 := refl", "BACK ?2",
+            l0_cmd, l1_cmd, "IND $0",
+            "RW (L0 $1)", "TRY ?5 := refl",
+            "RW $3", "RW (L1 $1 $2)", "TRY ?7 := refl",
+            "QED",
+        ]
+        return TrackBProblemSpec("nat_comm_via_lemma", kind, [goal], gold, [mistake])
+
+    if kind == "nat_add_comm_wrapped_l0":
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        l0 = f"LEARN L0 : (-> Nat Nat) := (lam Nat (add ^0 {ks}))"
+        goal = "GOAL ?0 : (pi Nat (pi Nat (Eq _ (L0 (add ^1 ^0)) (L0 (add ^0 ^1)))))"
+        l1_cmd = f"LEARN L1 : (pi Nat (Eq _ (add ^0 N0) ^0)) := {_TB_ADD_ZERO_PF}"
+        l2_cmd = f"LEARN L2 : (pi Nat (pi Nat (Eq _ (add ^1 (succ ^0)) (succ (add ^1 ^0))))) := {_TB_ADD_SUCC_PF}"
+        gold = [
+            "INTRO", "INTRO", "UNFOLD L0", "IND $0",
+            l1_cmd, "RW (L1 $1)", "TRY ?6 := refl",
+            "RW $3", l2_cmd, "RW (L2 $1 $2)", "TRY ?8 := refl",
+            "QED",
+        ]
+        mistake = [
+            "INTRO", "INTRO", "UNFOLD L0", "IND $0", "TRY ?4 := refl", "BACK ?3",
+            l1_cmd, l2_cmd, "IND $0",
+            "RW (L1 $1)", "TRY ?6 := refl",
+            "RW $3", "RW (L2 $1 $2)", "TRY ?8 := refl",
+            "QED",
+        ]
+        return TrackBProblemSpec("nat_comm_via_lemma", kind, [l0, goal], gold, [mistake])
+
+    if kind == "nat_two_lemma_chain_unfold":
+        # Strictly disjoint from `ood_double_unfold_nat` (which uses L0 := add ^0 N0, L1 := add (L0 ^0) k)
+        submode = rng.choice(["mul_one_add", "mul_zero_add", "succ_add_zero"])
+        k2 = rng.randint(1, 1023)
+        k2s = fmt_nat(k2)
+        if submode == "mul_one_add":
+            l0 = "LEARN L0 : (-> Nat Nat) := (lam Nat (mul ^0 N1))"
+            l1 = f"LEARN L1 : (-> Nat Nat) := (lam Nat (add (L0 ^0) {k2s}))"
+            goal = f"GOAL ?0 : (pi Nat (Eq _ (L1 ^0) (add ^0 {k2s})))"
+        elif submode == "mul_zero_add":
+            k1 = rng.randint(1, 31)
+            k1s = fmt_nat(k1)
+            l0 = f"LEARN L0 : (-> Nat Nat) := (lam Nat (add (mul ^0 N0) {k1s}))"
+            l1 = f"LEARN L1 : (-> Nat Nat) := (lam Nat (add (L0 ^0) {k2s}))"
+            goal = f"GOAL ?0 : (pi Nat (Eq _ (L1 ^0) (add {k1s} {k2s})))"
+        else:
+            l0 = "LEARN L0 : (-> Nat Nat) := (lam Nat (succ (add ^0 N0)))"
+            l1 = f"LEARN L1 : (-> Nat Nat) := (lam Nat (add (L0 ^0) {k2s}))"
+            goal = f"GOAL ?0 : (pi Nat (Eq _ (L1 ^0) (succ (add ^0 {k2s}))))"
+        gold = [
+            "INTRO", "UNFOLD L1", "UNFOLD L0", "IND $0",
+            "TRY ?4 := refl", "RW $2", "TRY ?6 := refl", "QED",
+        ]
+        mistake = [
+            "INTRO", "IND $0", "TRY ?2 := refl", "RW $2", "BACK ?1",
+            "UNFOLD L1", "UNFOLD L0", "IND $0",
+            "TRY ?4 := refl", "RW $2", "TRY ?6 := refl", "QED",
+        ]
+        return TrackBProblemSpec("nat_comm_via_lemma", kind, [l0, l1, goal], gold, [mistake])
+
+    # nat_right_distrib_pad: k >= 1 inside 3rd arg (disjoint from Init.Data.Nat.right_distrib)
+    k = rng.randint(1, 1023)
+    ks = fmt_nat(k)
+    c_expr = f"(add ^0 {ks})"
+    c_ctx = f"(add $2 {ks})"
+    goal = (
+        f"GOAL ?0 : (pi Nat (pi Nat (pi Nat "
+        f"(Eq _ (mul (add ^2 ^1) {c_expr}) (add (mul ^2 {c_expr}) (mul ^1 {c_expr}))))))"
+    )
+    l0_cmd = f"LEARN L0 : (pi Nat (pi Nat (pi Nat (Eq _ (add (add ^2 ^1) ^0) (add ^2 (add ^1 ^0)))))) := {_TB_ADD_ASSOC_PF}"
+    gold = [
+        "INTRO", "INTRO", "INTRO", "IND $0",
+        "TRY ?4 := refl",
+        "RW $4",
+        l0_cmd,
+        f"RW (L0 {c_ctx} (mul $3 {c_ctx}) (mul $1 {c_ctx}))",
+        "TRY ?7 := refl",
+        "QED",
+    ]
+    mistake = [
+        "INTRO", "INTRO", "INTRO", "IND $1", "TRY ?4 := refl", "BACK ?3",
+        "IND $0", "TRY ?4 := refl", "RW $4", l0_cmd,
+        f"RW (L0 {c_ctx} (mul $3 {c_ctx}) (mul $1 {c_ctx}))", "TRY ?7 := refl", "QED",
+    ]
+    return TrackBProblemSpec("nat_comm_via_lemma", kind, [goal], gold, [mistake])
+
+
+def _gen_list_map_fold_rev(rng: random.Random) -> TrackBProblemSpec:
+    """Phase 6.3 family covering `map`, `fold`, `revAux` + mid-branch `LEARN L1`, and padded `Iff`/`Bool`
+    (strictly disjoint from all 105 `LEAN_EXTENDED_TRANSFER_BENCHMARK` theorems).
+    """
+    kind = rng.choice([
+        "list_len_map_pad",
+        "list_map_concat_pad",
+        "list_fold_concat_pad",
+        "list_rev_rev_via_lemma",
+        "prop_iff_bool_pad",
+    ])
+
+    if kind == "list_len_map_pad":
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        if rng.random() < 0.5:
+            goal = f"GOAL ?0 : (pi (-> Nat Nat) (pi (List Nat) (Eq _ (add (len (map ^1 ^0)) {ks}) (add (len ^0) {ks}))))"
+        else:
+            d = rng.randint(1, 2)
+            goal = f"GOAL ?0 : (pi (-> Nat Nat) (pi (List Nat) (Eq _ {_wrap_succ(f'(add (len (map ^1 ^0)) {ks})', d)} {_wrap_succ(f'(add (len ^0) {ks})', d)})))"
+        gold = ["INTRO", "INTRO", "IND $1", "TRY ?3 := refl", "RW $4", "TRY ?5 := refl", "QED"]
+        return TrackBProblemSpec("list_map_fold_rev", kind, [goal], gold, [])
+
+    if kind == "list_map_concat_pad":
+        c = rng.randint(0, 1023)
+        cs = fmt_nat(c)
+        goal = (
+            f"GOAL ?0 : (pi (-> Nat Nat) (pi (List Nat) (pi (List Nat) "
+            f"(Eq _ (map ^2 (concat ^1 (cons {cs} ^0))) (concat (map ^2 ^1) (map ^2 (cons {cs} ^0)))))))"
+        )
+        gold = ["INTRO", "INTRO", "INTRO", "IND $1", "TRY ?4 := refl", "RW $5", "TRY ?6 := refl", "QED"]
+        mistake = [
+            "INTRO", "INTRO", "INTRO", "IND $2", "TRY ?4 := refl", "BACK ?3",
+            "IND $1", "TRY ?4 := refl", "RW $5", "TRY ?6 := refl", "QED",
+        ]
+        return TrackBProblemSpec("list_map_fold_rev", kind, [goal], gold, [mistake])
+
+    if kind == "list_fold_concat_pad":
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        goal = (
+            f"GOAL ?0 : (pi (-> Nat (-> Nat Nat)) (pi (List Nat) (pi (List Nat) (pi Nat "
+            f"(Eq _ (add (fold ^3 ^0 (concat ^2 ^1)) {ks}) (add (fold ^3 (fold ^3 ^0 ^2) ^1) {ks}))))))"
+        )
+        gold = ["INTRO", "INTRO", "INTRO", "IND $1", "INTRO", "TRY ?6 := refl", "INTRO", "TRY ?7 := ($5 ($0 $6 $3))", "QED"]
+        return TrackBProblemSpec("list_map_fold_rev", kind, [goal], gold, [])
+
+    if kind == "list_rev_rev_via_lemma":
+        c = rng.randint(0, 1023)
+        cs = fmt_nat(c)
+        l0 = f"LEARN L0 : {_TB_REV_AUX_TY} := {_TB_REV_AUX_DEF}"
+        l1_cmd = f"LEARN L1 : {_TB_REV_REV_AUX_TY} := {_TB_REV_REV_AUX_PF}"
+        if rng.random() < 0.5:
+            goal = f"GOAL ?0 : (pi (List Nat) (Eq _ (cons {cs} (L0 (L0 ^0 (nil Nat)) (nil Nat))) (cons {cs} ^0)))"
+        else:
+            goal = (
+                f"GOAL ?0 : (pi (List Nat) (Eq _ "
+                f"(concat (L0 (L0 ^0 (nil Nat)) (nil Nat)) (cons {cs} (nil Nat))) "
+                f"(concat ^0 (cons {cs} (nil Nat)))))"
+            )
+        gold = ["INTRO", l1_cmd, "RW (L1 $0 (nil Nat))", "TRY ?2 := refl", "QED"]
+        mistake = [
+            "INTRO", "IND $0", "TRY ?2 := refl", "TRY ?3 := refl", "BACK ?1",
+            l1_cmd, "RW (L1 $0 (nil Nat))", "TRY ?2 := refl", "QED",
+        ]
+        return TrackBProblemSpec("list_map_fold_rev", kind, [l0, goal], gold, [mistake])
+
+    # prop_iff_bool_pad: padded Iff symmetry/transitivity or Bool 2-var identity with distractor
+    if rng.random() < 0.55:
+        n_vars = rng.randint(3, 5)
+        a_i, b_i = rng.sample(range(n_vars), 2)
+        c_i = next(i for i in range(n_vars) if i not in (a_i, b_i))
+        a, b, c = f"^{n_vars - 1 - a_i}", f"^{n_vars - 1 - b_i}", f"^{n_vars - 1 - c_i}"
+        prems = [c, f"(Iff {a} {b})"]
+        goal = f"GOAL ?0 : {_wrap_pi_props(n_vars, _wrap_arrows(prems, f'(Iff {b} {a})'))}"
+        n_intros = n_vars + 2
+        iff_ctx = n_vars + 1
+        gold = ["INTRO"] * n_intros + [f"TRY ?{n_intros} := (pair (snd ${iff_ctx}) (fst ${iff_ctx}))", "QED"]
+        return TrackBProblemSpec("list_map_fold_rev", kind, [goal], gold, [])
+    else:
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        op = rng.choice(["band", "bor"])
+        if op == "band":
+            goal = f"GOAL ?0 : (pi Bool (Eq _ (ite (band ^0 true) {ks} N0) (ite ^0 {ks} N0)))"
+        else:
+            goal = f"GOAL ?0 : (pi Bool (Eq _ (ite (bor ^0 false) {ks} N0) (ite ^0 {ks} N0)))"
+        gold = ["INTRO", "IND $0", "TRY ?2 := refl", "TRY ?3 := refl", "QED"]
+        return TrackBProblemSpec("list_map_fold_rev", kind, [goal], gold, [])
+
+
 def sample_track_b_problem(family: str, rng: random.Random) -> TrackBProblemSpec:
     if family == "prop_logic":
         return _gen_prop_logic(rng)
@@ -1130,6 +1372,10 @@ def sample_track_b_problem(family: str, rng: random.Random) -> TrackBProblemSpec
         return _gen_list_induction(rng)
     if family == "reach_invariants":
         return _gen_reach_invariants(rng)
+    if family == "nat_comm_via_lemma":
+        return _gen_nat_comm_via_lemma(rng)
+    if family == "list_map_fold_rev":
+        return _gen_list_map_fold_rev(rng)
     raise ValueError(f"Unknown Track-B family: {family!r}")
 
 
@@ -1150,22 +1396,44 @@ def build_track_b_trace(
 # Disjoint Dataset & Shard Generation (Parallelized over Warm Lean Worker Pool)
 # ============================================================================
 
+def _weighted_split_counts(total: int, weights: Sequence[float]) -> list[int]:
+    if total <= 0:
+        return [0] * len(weights)
+    w_sum = sum(weights)
+    raw = [total * w / w_sum for w in weights]
+    out = [int(x) for x in raw]
+    rem = total - sum(out)
+    order = sorted(range(len(weights)), key=lambda i: raw[i] - out[i], reverse=True)
+    for i in order[:rem]:
+        out[i] += 1
+    return out
+
+
 def _sample_unique_track_b_specs(
     n_train: int,
     n_val: int,
     n_eval: int,
     rng: random.Random,
+    *,
+    families: Sequence[str] = TRACK_B_FAMILIES,
+    family_weights: Sequence[float] | None = None,
+    exclude_keys: set[tuple[str, ...]] | None = None,
 ) -> tuple[list[TrackBProblemSpec], list[TrackBProblemSpec], list[TrackBProblemSpec]]:
-    tr_counts = _split_counts(n_train, len(TRACK_B_FAMILIES))
-    va_counts = _split_counts(n_val, len(TRACK_B_FAMILIES))
-    ev_counts = _split_counts(n_eval, len(TRACK_B_FAMILIES))
+    if family_weights is not None:
+        tr_counts = _weighted_split_counts(n_train, family_weights)
+        va_counts = _weighted_split_counts(n_val, family_weights)
+        ev_counts = _weighted_split_counts(n_eval, family_weights)
+    else:
+        tr_counts = _split_counts(n_train, len(families))
+        va_counts = _split_counts(n_val, len(families))
+        ev_counts = _split_counts(n_eval, len(families))
 
-    seen: set[tuple[str, ...]] = set()
+    seen: set[tuple[str, ...]] = set(exclude_keys or ())
     train_specs: list[TrackBProblemSpec] = []
     val_specs: list[TrackBProblemSpec] = []
     eval_specs: list[TrackBProblemSpec] = []
 
-    for fam, n_tr, n_va, n_ev in zip(TRACK_B_FAMILIES, tr_counts, va_counts, ev_counts):
+    for fam, n_tr, n_va, n_ev in zip(families, tr_counts, va_counts, ev_counts):
         needed = n_tr + n_va + n_ev
         fam_specs: list[TrackBProblemSpec] = []
         attempts = 0
@@ -1233,11 +1501,11 @@ def _write_track_b_shard(
     all_tokens: list[int] = []
     all_weights: list[float] = []
     offsets: list[int] = [0]
-    family_counts: dict[str, int] = {f: 0 for f in TRACK_B_FAMILIES}
+    family_counts: dict[str, int] = {}
     num_mistake_traces = 0
 
     for fam, has_mistake, segs in results:
-        family_counts[fam] += 1
+        family_counts[fam] = family_counts.get(fam, 0) + 1
         if has_mistake:
             num_mistake_traces += 1
         for seg_toks, seg_wts in segs:
@@ -1290,6 +1558,8 @@ def generate_track_b_dataset(
     trace_format: str = "three_zone",
     wit_policy: str = "all",
     workers: int = 4,
+    include_v2_families: bool = False,
+    exclude_eval_paths: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Generate strictly disjoint Track-B `train.pt`, `val.pt`, `eval_problems.jsonl`, and `ood_eval_problems.jsonl`."""
     if trace_format not in TRACE_FORMATS:
@@ -1298,13 +1568,38 @@ def generate_track_b_dataset(
     out_path.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
-    train_specs, val_specs, eval_specs = _sample_unique_track_b_specs(n_train, n_val, n_eval, rng)
+    exclude_keys: set[tuple[str, ...]] = set()
+    for p_str in exclude_eval_paths or ():
+        p = Path(p_str)
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    exclude_keys.add(tuple(json.loads(line)["setup_cmds"]))
+    # Always exclude all 105 extended Lean transfer theorems & Spec examples when generating v2
+    if include_v2_families:
+        from tracett_lm.lean_bench_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
+        from tracett_lm.workbench import SPEC_WORKED_EXAMPLES
+
+        for row in LEAN_EXTENDED_TRANSFER_BENCHMARK:
+            exclude_keys.add(tuple(row["setup_cmds"]))
+        for ex in SPEC_WORKED_EXAMPLES:
+            if ex.get("backend") == "lean":
+                exclude_keys.add(tuple(ex["setup_cmds"]))
+
+    families = TRACK_B_V2_FAMILIES if include_v2_families else TRACK_B_FAMILIES
+    # Keep new v2 families compact (16.7% total) so the 4 core families preserve full capacity!
+    fam_weights = (5.0, 5.0, 5.0, 5.0, 2.0, 2.0) if include_v2_families else None
+    train_specs, val_specs, eval_specs = _sample_unique_track_b_specs(
+        n_train, n_val, n_eval, rng, families=families, family_weights=fam_weights, exclude_keys=exclude_keys
+    )
     tr_keys = {s.problem_key for s in train_specs}
     va_keys = {s.problem_key for s in val_specs}
     ev_keys = {s.problem_key for s in eval_specs}
     assert tr_keys.isdisjoint(va_keys), "Track-B train/val overlap!"
     assert tr_keys.isdisjoint(ev_keys), "Track-B train/eval overlap!"
     assert va_keys.isdisjoint(ev_keys), "Track-B val/eval overlap!"
+    assert tr_keys.isdisjoint(exclude_keys), "Track-B train/excluded overlap!"
+    assert va_keys.isdisjoint(exclude_keys), "Track-B val/excluded overlap!"
 
     train_meta = _write_track_b_shard(
         out_path / "train.pt",
@@ -1343,7 +1638,7 @@ def generate_track_b_dataset(
             _verify_spec(s)
 
     eval_path = out_path / "eval_problems.jsonl"
-    eval_counts: dict[str, int] = {f: 0 for f in TRACK_B_FAMILIES}
+    eval_counts: dict[str, int] = {f: 0 for f in families}
     with eval_path.open("w", encoding="utf-8") as fh:
         for idx, spec in enumerate(eval_specs):
             row = {
@@ -1569,6 +1864,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--trace-format", type=str, default="three_zone", choices=list(TRACE_FORMATS))
     p.add_argument("--wit-policy", type=str, default="all")
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--include-v2-families", action="store_true")
+    p.add_argument("--exclude-eval", action="append", default=[])
     args = p.parse_args(argv)
     summary = generate_track_b_dataset(
         out_dir=args.out_dir,
@@ -1582,6 +1879,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         trace_format=args.trace_format,
         wit_policy=args.wit_policy,
         workers=args.workers,
+        include_v2_families=args.include_v2_families,
+        exclude_eval_paths=args.exclude_eval or None,
     )
     print(json.dumps(summary, indent=2))
 
