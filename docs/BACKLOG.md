@@ -225,3 +225,12 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
      2. *Turn-level learned halting / depth-router head (`h_turn → R` or geometric halt prob):* Predicts loop count once per turn from the snapshot's final token representation (trained via PonderNet / RL compute-penalized reward), preserving exact `per_loop` KV-cache parity and clean GPU batching (`B = 16..64`).
      3. *Per-token learned halting head (PonderNet / ACT):* Requires `shared_last` KV caching (to avoid missing higher-loop KV entries for early-halted tokens) and only pays off in wall-clock speed if `shared_last` matches `per_loop` accuracy in Experiment 18 and dynamic batching overhead stays low.
 
+4. **Mechanistic Loop-Convergence & Fixed-Point Probe (`r = 1..8`, Zero Training):**
+   - **Status:** Queued (fast eval-only diagnostic on `sft_joint_ab_v2_looped_10m.pt` & `grpo_joint_ab_v2_looped_10m.pt`)
+   - **Motivation:** Experiment 18 showed `looped_1p_4r_1c_384d` climbs monotonically on `Lean 105` across `R = 2 → 4 → 6 → 8` (`48 → 50 → 51 → 52/105`) and preserves accuracy under `shared_last` KV caching (`0` solve loss on SFT; `79/180` Track-A OOD and `11/52` Souper post-GRPO). That suggests fixed-point iterative refinement in a shared residual space rather than per-loop re-solving, which can be verified directly without retraining.
+   - **Probe Protocol (CPU or <1 min GPU):**
+     * Hook intermediate post-core hidden states $H^{(r)}$ and coda/LM-head readout distributions $p^{(r)}$ at every iteration $r \in \{1, \dots, 8\}$ on stratified slices: **(a) easy problems already solved at `R = 2`** vs. **(b) hard problems only unlocked at `R = 4, 6, 8`** (plus forced-1-token mask steps vs. free decision tokens like command head, `c_op`, constant, or `IND` binder).
+     * Measure per-loop residual step norm $\|H^{(r)} - H^{(r-1)}\|_2 / \|H^{(r-1)}\|_2$, cosine similarity $\cos(H^{(r)}, H^{(r-1)})$, readout divergence $\mathrm{KL}(p^{(r)} \| p^{(r-1)})$, and masked `argmax` flip rate at each `r`.
+     * **Diagnostic Payoff:** Directly separates fixed-point convergence (easy turns plateau near `r = 2` with $\Delta H \to 0$ while hard decision tokens keep shifting through `r = 6..8`) from oscillatory re-solving, and empirically calibrates the $\epsilon$ threshold for Item 3's zero-param $\mathrm{KL}(p^{(r)} \| p^{(r-1)}) < \epsilon$ early-exit halting rule.
+
+
