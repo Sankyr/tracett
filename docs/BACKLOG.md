@@ -5,8 +5,8 @@ Append-only log of protocol, architecture, training, and benchmark ideas—recor
 > **Milestone Roadmaps:** See [`docs/MILESTONE5_HANDOFF.md`](MILESTONE5_HANDOFF.md) (Track-B Lean 4 `MetaM` backend, complete), [`docs/MILESTONE6_HANDOFF.md`](MILESTONE6_HANDOFF.md) (Joint RLVR, search, mid-branch `LEARN`/witness `EVAL`, & `3M→28M` scaling, complete), and [`docs/REPORT.md`](REPORT.md) (unified Experiments 01–15 technical report).
 >
 > **Candidate Milestone 7 Tracks:**
-> - **Track A (Self-Improving Data Flywheel for `10M–28M`):** [§3](#3-self-improving-data-flywheel-for-10m28m-expert-iteration-longer-rl--corpus-scaling) + [§5.2](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3)
-> - **Track B (External Credibility & Public Leaderboard Anchors):** [§4](#4-combinatorial-puzzle-benchmarks-sudoku-extreme--maze-hard-arxiv251004871--trm) + [§5.1](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3) + [§6](#6-classical-enumerative--random-search-oracle-baselines-at-matched-budget-b--16-64-256)
+> - **Track A (Self-Improving Data Flywheel for `10M–28M`):** [§3](#3-self-improving-data-flywheel-for-10m28m-expert-iteration-longer-rl--corpus-scaling) *(strictly pure from-scratch `v3_self`; §5.2 frontier distillation dropped from M7 and deferred to revisit later)*
+> - **Track B (External Credibility & Public Leaderboard Anchors):** [§4](#4-combinatorial-puzzle-benchmarks-sudoku-extreme--maze-hard-arxiv251004871--trm) + [§5.1](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3) *(done: Exp 17)* + [§6](#6-classical-enumerative--random-search-oracle-baselines-at-matched-budget-b--16-64-256) *(done: Exp 16)*
 > - **Track C (Learned Value-Guided Tree Search / `BAN`-Sharing MCTS):** [§7](#7-learned-value-guided-tree-search-fixing-arm-c--ban-sharing-verifier-mcts)
 > - **Track D (Real-World Compiler & Zero-Axiom Proof-Carrying Kernel):** [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track)
 
@@ -70,8 +70,8 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ### Candidate High-Leverage Experiments (at `9.71M` and `28.4M`)
 
-1. **Expert Iteration (STaR / ReST) & Corpus Scaling (`18.6M → 60–100M` tokens) *(Highest leverage)***
-   - Run Arm B (`BAN` Escalation) and Arm A (`Best-of-N`) on disjoint curriculum/frontier generators (strictly excluding frozen eval/OOD/external benchmarks), harvest kernel-verified `QED` trajectories (especially `EVAL`-probing folds and zero-axiom mid-branch `LEARN` proofs), optionally augment with verified frontier-teacher traces (§5.2), deduplicate/serialize in 3-zone format, and retrain `9.71M` + `28.4M` Stage-1 SFT + Stage-2 GRPO.
+1. **Expert Iteration (STaR / ReST) & Corpus Scaling (`18.6M → 60–100M` tokens) *(Highest leverage, 100% pure from-scratch `v3_self`)***
+   - Run Arm D / Arm B (`BAN` Escalation) and our own non-neural `python/tracett_lm/baselines/classical.py` solvers on disjoint curriculum/frontier generators (strictly excluding frozen eval/OOD/external benchmarks via `firewall.py`), harvest kernel-verified `QED` trajectories (especially `EVAL`-probing folds and zero-axiom mid-branch `LEARN` proofs), deduplicate/serialize in 3-zone format, and retrain `9.71M` / `~10.7M` / `28.4M` Stage-1 SFT + Stage-2 GRPO with zero LLM distillation.
 2. **Longer Balanced Stage-2 GRPO (`150–250` steps)**
    - Extend beyond `60` steps with periodic retention replay on `ood_list_triple_concat_nil`-adjacent and `bithack`-adjacent ID/R1 families (plus multi-`BAN` `1–4` seeding) to convert `B = 256` search mass into `k = 1` greedy solves without regressing sibling families.
 3. **Close Remaining Zero-Support Training Gaps (Domain-General, Zero Benchmark Contamination)**
@@ -104,8 +104,12 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 5. Frontier & Open-Weight LLM Upper-Bound Benchmark + Kernel-Verified Distillation (`v3`)
 
-- **Status:** Queued (post-Milestone 6 benchmark & data-bootstrapping track; zero spec/vocab changes required)
-- **Trigger to revisit:** Now that Phase 6.4 ([Experiment 15](experiments/15_scaling_sweep.md)) has locked in our local `3M / 9.71M / 28.4M` ceilings (`91/180` Track-A OOD, `58/105` Lean 105 with `2/8` `miniF2F.Algebra`, `12/52` Souper 52; unions `103/180`, `64/105`, `16/52`), both to establish a realistic large-LLM ceiling on TraceTT's external suites and to bootstrap harder verified training corpora (`v3`) for local `10M–28M` models.
+- **Status:**
+  - **§5.1 (Local Open-Weight `Qwen 3.5` Benchmark): Completed** in Milestone 7 Phase 7.1 ([Experiment 17](experiments/17_llm_upper_bound.md), `checkpoints/exp17_llm_upper_bound.json`). On the exact same single RTX 2070 SUPER, `9.71M` TraceTT beat `927×`-larger `Qwen3.5-9B` across `Lean 105` (`49` greedy / `55` Arm B vs. `25/105`, `p <= 7.17e-4`), `Track-A OOD 60` (`25–31` vs. `0/60`, `p <= 5.96e-8`), `Track-B OOD 60` (`41` vs. `0/60`, `p = 9.10e-13`), and `Souper 52` (`9–12` vs. `4/52`) at `5×–48×` lower latency and `16×` less VRAM, with `3-Zone` beating `Flat-CoT` even on `9B` (`7/20` vs. `1/20` Lean, `p = 0.03125`, `1.23×` fewer prompt tokens). *(Optional future §5.1 follow-up: grammar-constrained `mask.rs` decoding for `Qwen3.5-9B` or benchmarking a frontier API model.)*
+  - **§5.2 (Kernel-Verified Frontier Distillation / `v3_distill`): Dropped from Milestone 7 — Deferred to Revisit Later.**
+- **Why §5.2 was dropped for Milestone 7 & trigger to revisit:**
+  - Experiment 17 proved local `4B–9B` open-weight LLMs (`0/60` on Track-A/B OOD, `1–4/52` on Souper, `21–25/105` on Lean `105`, `0` live `EVAL`/`LEARN` calls) are too weak to serve as a useful teacher, while the few theorems `9B` uniquely solved (`5/8` `miniF2F.Algebra` via `O_SMT`, `And.left/right/comm`, `Iff.mpr`) are cleanly covered by Phase 7.3's procedural generators + non-neural `classical.py` bootstrapping without compromising TraceTT's **100% from-scratch, zero-LLM-distillation** claim.
+  - **Revisit §5.2 only after `v3_self` saturates**, if evaluating a substantially stronger frontier API model (e.g., Claude / Gemini / GPT-class) or a grammar-constrained teacher as a standalone isolated comparison arm (`v3_distill`, never blended into `v3_self`).
 - **Motivation:**
   - An untrained frontier or open-weight general LLM (`7B–70B+` / frontier API) prompted with [`docs/tracett_v11_spec.md`](tracett_v11_spec.md) and hooked up to the live `tracett_core.Session` 3-zone loop brings deep pretraining priors for Hacker's Delight bit-hacks, LLVM InstCombine identities, Lean 4 `Init` proof decompositions, and counterexample (`WIT` / `EVAL`) reasoning — without having native 252-byte tokenization or `mask.rs` logit masking.
   - Measuring general LLMs on the exact same kernel loop and matched kernel-step budgets (`B ∈ {16, 64, 256}`) directly benchmarks TraceTT's native local `10M–28M` models (`20–40` kernel steps/sec in `0.7–1.8 GB` VRAM, `$0` marginal cost, `0%` `E_TERM` under `mask.rs`) against `300×–10,000×` larger models on the accuracy vs. cost/latency/VRAM Pareto frontier.
@@ -127,8 +131,8 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 6. Classical Enumerative & Random-Search Oracle Baselines at Matched Budget (`B ∈ {16, 64, 256}`)
 
-- **Status:** Queued (post-Milestone 6 external-anchor baseline; zero GPU training required)
-- **Trigger to revisit:** Before external publication / paper submission (or alongside Section 5) to establish a non-neural lower/classical anchor on the exact same `tracett_core.Session` verifier budgets (`B ∈ {16, 64, 256}`) used in Experiments 13, 14b, and 15.
+- **Status:** **Completed** in Milestone 7 Phase 7.1 ([Experiment 16](experiments/16_classical_baselines.md), `checkpoints/exp16_classical_baselines.json`).
+  - **Key Takeaways Carried Forward:** Uniform mask-legal random search scored `0/52` Souper, `0/180` Track-A OOD, `7/105` Lean `105`. Neural `9.71M` Arm B crushed Classical OE+CEGIS `10s` (`8.21M` ASTs) on compositional `Track-A OOD 180` (`91` vs. `55`, `p = 7.01e-5`) and solved `1/1` complex `c_let` (`Souper.cw.branchless_abs_bv32`, `0/1` classical), while Classical OE swept shallow `cost <= 2` `Souper 52` (`47/52` in `1.18s`) and Classical Rule BFS reached `71/105` (`33.5s`, `0` pure axioms) on `Lean 105` with `19` neural-only theorems (`90/105 = 85.7%` neuro-symbolic union). This motivates (a) using `classical.py` on disjoint train generators in Phase 7.3 `v3_self`, (b) stratifying Phase 7.4's `500+` real Souper benchmark toward `cost >= 3` / `c_let` targets, and (c) adding a 2-stage classical-first hybrid router in Phase 7.4.
 - **Motivation:**
   - In neuro-symbolic synthesis and theorem proving, a key reviewer question is: *how much of the `B = 256` solve rate comes from the trained `10M–28M` neural policy + `EVAL`/`LEARN`/`BAN` escalation vs. blind enumerative search or random sampling constrained by `mask.rs` and filtered by Z3 / Lean 4?*
   - Running classical non-neural baselines inside the identical `tracett_core.Session` step-counting harness yields an exact, apples-to-apples **neural-guidance lift per oracle call** on `Track-A Frozen OOD 180`, `Souper 52`, `Track-B Frozen OOD 180`, and `Lean Extended 105`.
