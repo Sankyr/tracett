@@ -213,3 +213,15 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
      * Greedy `k = 1` across Spec 9, Track-A ID `500` / Rung-1 `140` / OOD `180` / Deep `k_fail = 4` (`200`) / Souper `52`, and Track-B ID `500` / OOD `180` / `reach_k4` `100` / Lean `105` (strict `0`-axiom audit + live `LEARN` & `EVAL` rates).
      * **Inference-Time Depth Scaling (`R = 2 → 4 → 6 → 8`):** Test adaptive depth allocation (low `R` on clean turns, higher `R` on post-`BAN` / OOD turns) alongside compute-matched **Arm B (`BAN` Escalation)** at `B ∈ {16, 64, 256}` — comparing accuracy at matched *parameters* (`~10M`), matched *kernel steps* (`B`), and matched *wall-clock / FLOPs* (`ms/tok`).
    - *(Note: Pair with Section 3's corpus diversity upgrades — `cost == 0` identities, `Int` `O_SMT` algebra, richer multi-lemma proofs — if testing absolute ceiling lifts beyond the `data/joint_ab_v2/` corpus plateau.)*
+
+3. **Conditional Follow-On — Adaptive Halting Head (Turn-Level vs. Per-Token PonderNet/ACT):**
+   - **Status:** Conditional Backlog (trigger strictly after [Experiment 18](experiments/18_looped_depth_ablation.md) results)
+   - **Trigger to revisit:** Only if Experiment 18 demonstrates a clear depth-vs-accuracy lift (`R = 4` or `R = 6, 8` beats `R = 2` on OOD / Lean `105` / Souper `52`), so that saving loops on easy turns/tokens translates directly into a wall-clock Pareto improvement over `9.71M` / `28.4M` `Plain`.
+   - **Why it may be beneficial in TraceTT:**
+     * *Skewed token/turn difficulty:* Most tokens in a TraceTT command are deterministic syntax/types (many forced to a single legal token by `syntax/mask.rs`), while only a few decision points (command head, core `c_op`, constant, induction variable, hard turn-0 OOD specs) benefit from extra serial iterations (`R = 6, 8`).
+     * *Beyond `BAN`-only heuristics:* Turn-level `BAN` escalation (`R_clean = 2, R_post_ban = 6/8`) cannot allocate extra depth on hard turn-0 OOD problems before the first failure.
+   - **Staged Designs to Ablate (cheapest first):**
+     1. *Zero-param convergence / `mask.rs` early exit (baseline before adding parameters):* Skip extra core loops on `mask.rs` forced-1-token steps, or halt once consecutive loop logit divergence $\mathrm{KL}(p^{(r)} \| p^{(r-1)}) < \epsilon$ (Huginn-style) or once the Experiment 19 Process Value Head `V(snapshot)` / turn-0 entropy indicates an easy vs. uncertain state.
+     2. *Turn-level learned halting / depth-router head (`h_turn → R` or geometric halt prob):* Predicts loop count once per turn from the snapshot's final token representation (trained via PonderNet / RL compute-penalized reward), preserving exact `per_loop` KV-cache parity and clean GPU batching (`B = 16..64`).
+     3. *Per-token learned halting head (PonderNet / ACT):* Requires `shared_last` KV caching (to avoid missing higher-loop KV entries for early-halted tokens) and only pays off in wall-clock speed if `shared_last` matches `per_loop` accuracy in Experiment 18 and dynamic batching overhead stays low.
+
