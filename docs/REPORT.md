@@ -124,6 +124,7 @@ Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into
 | **14b** | [`14b_v2_search_and_k4.md`](experiments/14b_v2_search_and_k4.md) | `exp14b_v2_search_and_k4.json` | `v2` Arm B breaks `50%` Track-A OOD (`91/180`, `p=0.0391` vs. Best-of-N) & `57/105` Lean |
 | **15** | [`15_scaling_sweep.md`](experiments/15_scaling_sweep.md) | `exp15_scaling_and_search.json` | `3M→9.71M→28.4M` scaling, `28.4M` GRPO `98.6%/96.2%/99.0%` records, `58/105` Lean + `miniF2F` |
 | **15b** | [`15b_failure_audit_and_mask_hardening.md`](experiments/15b_failure_audit_and_mask_hardening.md) | `exp15b_mask_hardening.json` | 6-mode audit, `mask.rs` hardening, & `Lean 105` refresh: `28.4M` greedy `34→47/105` (`p=0.00235`), `0.00%` Souper `E_TERM`, hardened Arm B `56/105` (`28M`) / `55/105` (`10M`) > Arm C `45/105` (`p=0.00342`) |
+| **16** | [`16_classical_baselines.md`](experiments/16_classical_baselines.md) | `exp16_classical_baselines.json` | Classical & random baselines: Random `0/52`, `0/180`, `7/105`; neural Arm B beats OE `10s` on Track-A OOD (`91 vs 55, p=7e-5`) & `2×` at `B=16` on TB OOD (`120 vs 60`); OE dominates shallow Souper (`47/52`); `90/105` Lean union |
 
 ### Quick Reproduction
 
