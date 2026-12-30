@@ -8,12 +8,26 @@ from tracett_lm.baselines.classical import (
     run_classical_track_b_bfs,
     run_random_mask_search,
 )
+from tracett_lm.baselines.llm_harness import (
+    ChatTurnResponse,
+    OllamaChatClient,
+    OpenAICompatChatClient,
+    evaluate_llm_suite,
+    extract_single_command,
+    solve_problem_with_llm,
+)
 
 __all__ = [
+    "ChatTurnResponse",
     "DEFAULT_WALLCLOCK_LIMITS",
+    "OllamaChatClient",
+    "OpenAICompatChatClient",
     "classify_track_a_cost_tier",
+    "evaluate_llm_suite",
+    "extract_single_command",
     "run_classical_track_a_budgeted",
     "run_classical_track_a_oe_wallclock",
     "run_classical_track_b_bfs",
     "run_random_mask_search",
+    "solve_problem_with_llm",
 ]

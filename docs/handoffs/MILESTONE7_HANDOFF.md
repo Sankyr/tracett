@@ -10,7 +10,7 @@
 
 ## 1. Current Repository State & Settled Empirical Decisions (Do Not Re-Litigate)
 
-- **Workspace:** `/home/samek/projects/TraceTT` (Milestone 6 complete + post-M6 repository refactor, shared runtime extraction, M5–6 Workbench upgrade, and `Experiment 15b` `mask.rs` hardening complete, all **148 tests green**: `32` Rust + `116` CPU Python; Milestone 2 Track-A differential fuzzing gate `100K` ground + `20K` quantified passed with `0` discrepancies).
+- **Workspace:** `/home/samek/projects/TraceTT` (Milestone 6 complete + post-M6 repository refactor, shared runtime extraction, M5–6 Workbench upgrade, `Experiment 15b` `mask.rs` hardening, and **Phase 7.1 `Experiments 16 & 17` complete**, all **156 tests green**: `32` Rust + `124` CPU Python; Milestone 2 Track-A differential fuzzing gate `100K` ground + `20K` quantified passed with `0` discrepancies).
 - **Hardware & Environment:** Single local **NVIDIA RTX 2070 SUPER (8 GB VRAM)** on WSL2 Ubuntu 26.04, `.venv` (PyTorch CUDA + Triton + PyO3/`maturin` + `pytest`), Rust toolchain (`~/.cargo/bin`), Z3 FFI (`libz3.so`), and pure Lean 4 core (`leanprover/lean4:v4.37.1`, zero Mathlib, `lean/.lake/build/bin/tracett-lean`, `13,080` tactic steps/sec across 4 warm workers in `1.24 GB` RSS).
 
 ### Settled Empirical Laws from Experiments 01–15
@@ -61,7 +61,11 @@ Milestone 7 is structured into **two clean, explicitly sequenced arcs** covering
 
 ---
 
-### Phase 7.1 — External Credibility Anchors *(Zero New Training — Experiments 16 & 17)*
+### Phase 7.1 — External Credibility Anchors *(COMPLETED — Experiments 16 & 17)*
+**Status: COMPLETE** (`checkpoints/exp16_classical_baselines.json` + [`docs/experiments/16_classical_baselines.md`](../experiments/16_classical_baselines.md); `checkpoints/exp17_llm_upper_bound.json` + [`docs/experiments/17_llm_upper_bound.md`](../experiments/17_llm_upper_bound.md)).
+- **`Exp 16` (Classical & Uniform Mask-Random):** Random mask `0/52` Souper, `0/180` Track-A OOD, `7/105` Lean `105`; neural `9.71M` Arm B crushes Classical OE+CEGIS `10s` (`8.21M` cands) on compositional `Track-A OOD 180` (`91` vs. `55`, `p = 7.01e-5`) and achieves `2×` sample efficiency on `Track-B OOD 180` at `B = 16` (`120` vs. `60`, `p = 1.74e-18`); Classical OE dominates shallow `Souper 52` (`47/52` in `1.18s`), while neural solves `1/1` complex `c_let` (`Souper.cw.branchless_abs_bv32`, `0/1` classical); Classical BFS reaches `71/105` on `Lean 105` (`0` pure ax), with `19` neural-only solves (`90/105` union, `StateSpace.Inv` `8/8` vs. `3/8`).
+- **`Exp 17` (Local `Qwen3.5-4B` & `Qwen3.5-9B` `Q4_K_M` on RTX 2070 SUPER):** `9.71M` TraceTT beats `927×`-larger `Qwen3.5-9B` on `Lean 105` (`49/105` greedy / `55/105` Arm B vs. `25/105`, `p = 7.17e-4` / `5.21e-5`), `Track-A OOD 60` (`25/60` greedy / `31/60` Arm B vs. `0/60`, `p = 5.96e-8` / `9.31e-10`), `Track-B OOD 60` (`41/60` Arm B vs. `0/60`, `p = 9.10e-13`), and `Souper 52` (`9/52` greedy / `12/52` Arm B vs. `4/52`, `p = 0.0574`) at `5×–48×` lower latency and `16×` less VRAM (`0` pure-axiom violations; `67/105` Lean union). Large-LLM `3-Zone vs. Flat-CoT` ablation (`n = 40`) proved `3-Zone` beats `Flat-CoT` even on `9B` (`7/20` vs. `1/20` Lean, `p = 0.03125`; `32.6%` vs. `41.7%` `E_TERM`; `1.23×` fewer prompt tokens). Thinking mode (`think=True`) tied `9B` `nothink` on `Lean 14` (`6/14`, `62.7 s/p`) and collapsed `4B` (`0/14`, `83%–100% E_TERM` from `2048`-token thinking overruns).
+
 **Goal:** Establish rigorous non-neural lower bounds and large-LLM upper bounds on the **exact same `tracett_core.Session` verifier budgets (`B ∈ {16, 64, 256}`)** *and* **matched wall-clock time** before mutating models or data—quantifying both *neural guidance lift per oracle call* and the *accuracy vs. params/VRAM/latency/cost Pareto frontier*.
 
 1. **Classical Non-Neural & Random-Search Oracle Baselines (`Experiment 16`, CPU-only — Backlog §6, Critique §1):**
