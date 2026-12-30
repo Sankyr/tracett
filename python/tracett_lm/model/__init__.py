@@ -9,7 +9,23 @@ from tracett_lm.model.decode import (
     pack_bool_mask,
     sample_masked_token,
 )
+from tracett_lm.model.jepa import (
+    ActionConditionedJEPA,
+    EMATargetAdapter,
+    JEPAConfig,
+    jepa_transition_loss,
+    pool_command_embeddings,
+    vicreg_loss,
+)
 from tracett_lm.model.optim import FastMuon, split_muon_and_adamw_params, wsd_lr_scale
+from tracett_lm.model.value_head import (
+    ProcessValueHead,
+    SnapshotAdapter,
+    ValueHeadConfig,
+    extract_backbone_final_hidden,
+    load_value_head,
+    save_value_head,
+)
 from tracett_lm.model.transformer import (
     KVCache,
     KVCacheLayer,

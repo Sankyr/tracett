@@ -10,7 +10,7 @@
 
 ## 1. Current Repository State & Settled Empirical Decisions (Do Not Re-Litigate)
 
-- **Workspace:** `/home/samek/projects/TraceTT` (Milestone 6 complete + post-M6 repository refactor, shared runtime extraction, M5–6 Workbench upgrade, `Experiment 15b` `mask.rs` hardening, and **Phase 7.1 `Experiments 16 & 17` complete**, all **156 tests green**: `32` Rust + `124` CPU Python; Milestone 2 Track-A differential fuzzing gate `100K` ground + `20K` quantified passed with `0` discrepancies).
+- **Workspace:** `/home/samek/projects/TraceTT` (Milestone 6 complete + post-M6 repository refactor, shared runtime extraction, M5–6 Workbench upgrade, `Experiment 15b` `mask.rs` hardening, **Phase 7.1 `Experiments 16 & 17`**, and **Phase 7.2 `Experiments 18 & 19` complete**, all **167 tests green**: `32` Rust + `135` CPU Python; Milestone 2 Track-A differential fuzzing gate `100K` ground + `20K` quantified passed with `0` discrepancies).
 - **Hardware & Environment:** Single local **NVIDIA RTX 2070 SUPER (8 GB VRAM)** on WSL2 Ubuntu 26.04, `.venv` (PyTorch CUDA + Triton + PyO3/`maturin` + `pytest`), Rust toolchain (`~/.cargo/bin`), Z3 FFI (`libz3.so`), and pure Lean 4 core (`leanprover/lean4:v4.37.1`, zero Mathlib, `lean/.lake/build/bin/tracett-lean`, `13,080` tactic steps/sec across 4 warm workers in `1.24 GB` RSS).
 
 ### Settled Empirical Laws from Experiments 01–15
@@ -94,7 +94,11 @@ Milestone 7 is structured into **two clean, explicitly sequenced arcs** covering
 
 ---
 
-### Phase 7.2 — Architecture & Search Breakthrough: Looped-Depth `~10.7M` & Stationary Value-Guided `BAN`-MCTS (`Experiments 18 & 19`)
+### Phase 7.2 — Architecture & Search Breakthrough: Looped-Depth `~10.87M` & Stationary Value-Guided `BAN`-MCTS *(COMPLETED — Experiments 18 & 19)*
+**Status: COMPLETE** (`checkpoints/exp18_looped_depth.json` + [`docs/experiments/18_looped_depth_ablation.md`](../experiments/18_looped_depth_ablation.md); `checkpoints/exp19_value_ban_mcts.json` + [`docs/experiments/19_value_ban_mcts.md`](../experiments/19_value_ban_mcts.md)).
+- **`Exp 18` (`looped_1p_4r_1c_384d`, `10.87M` unique params):** Per-loop activation checkpointing + `torch.compile` held SFT to **`1.84 GB` VRAM** (`30,132 tok/s`) and 60-step multi-`BAN` GRPO to **`3.29 GB` VRAM**. Mask-invariant Stage-1 SFT jumped to **`72/180` Track-A OOD (`p = 0.000182` vs `9.71M Plain`)** and **`133/180` Track-B OOD (all-time record, `p = 0.000244` vs `28.4M`)**. Post-GRPO extrapolated monotonically across `R = 2 → 4 → 6 → 8` on `Lean 105` (`48 → 50 → 51 → 52/105`, `44/89` pure `0`-ax), `shared_last` KV cache cut eval VRAM `2.0×–5.3×` (`0.38–0.58 GB` greedy, `79/180` Track-A OOD, `11/52` Souper) with zero accuracy loss, and adaptive `R = 2 → 6` Arm B (`B = 256`) set a new post-hardening **`58/105` (`50/89` pure `0`-ax)** record (`66/105` 3-model union).
+- **`Exp 19` (`ProcessValueHead` `66.7K` + `ActionConditionedJEPA` + `Arm D` Stationary `BAN`-PUCT):** Verified **`0 / 932,230` stale Zone-2 cache reads** across `5,459` stationary restarts. `Arm D` beat `Arm C` on all 3 benchmarks (`90 vs 83/180, p = 0.0391` Track-A OOD; `54 vs 49/105, p = 0.0625` Lean `105`; `12 vs 11/52` Souper), matched `Arm B` (`90 vs 91`, `54 vs 55`, `12 vs 12`) at `1.35×–1.61×` lower wall-clock on Souper & Lean, and Transition-JEPA beat `BCE-only` with zero regressions on both external transfer benchmarks (`+3/-0` Lean `105`, `+2/-0` Souper `52` reaching `12/52` at `B = 64`, `-13%` Track-A OOD ECE).
+
 **Goal:** Decouple serial reasoning depth from unique parameter count (`~10.7M` weight-tied recurrent depth) to overcome `28.4M`'s fixed-data overfitting, and replace Arm C's raw log-prob ranking with a **learned Process Value Head `V(snapshot)` + stationary multi-restart Zone-2 `BAN` PUCT (`Arm D`)**.
 
 1. **`~10.7M` Looped / Recurrent-Depth Transformer Ablation (`Experiment 18` — Backlog §7b, Critique §3):**

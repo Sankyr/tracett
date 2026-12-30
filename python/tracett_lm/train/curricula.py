@@ -16,10 +16,16 @@ from tracett_lm.data.track_a import (
     sample_ood_problem,
     sample_problem,
 )
-from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
 from tracett_lm.session import make_session, replay_session
 from tracett_lm.tokens import fmt_nat_tok as fmt_nat
 from tracett_lm.train.rollouts import EpisodeRollout
+
+
+def load_all_eval_exclusion_keys(*args: Any, **kwargs: Any) -> set[str]:
+    """Lazy import wrapper avoiding circular import when running `python -m tracett_lm.train.grpo`."""
+    from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys as _fn
+
+    return _fn(*args, **kwargs)
 
 
 # ============================================================================

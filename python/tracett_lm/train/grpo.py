@@ -529,6 +529,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wit-policy", type=str, default="all")
     p.add_argument("--forced-fail-prob", type=float, default=0.0, help="Probability of pre-seeding 1..max_forced_bans forced failures per sampled problem.")
     p.add_argument("--max-forced-bans", type=int, default=4, help="Max consecutive Zone-2 BAN tombstones injected by forced-failure seeding.")
+    p.add_argument("--grad-checkpoint", action="store_true", help="Enable per-loop activation checkpointing on looped models during GRPO updates.")
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
     p.add_argument("--hard-prob", type=float, default=0.70)
@@ -547,6 +548,8 @@ def main() -> None:
         else None
     )
     model, _ = load_checkpoint(args.sft_checkpoint, device=args.device)
+    if args.grad_checkpoint:
+        model.set_gradient_checkpointing(True)
     summary = train_grpo(
         model,
         num_steps=args.steps,

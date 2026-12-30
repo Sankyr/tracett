@@ -1,6 +1,7 @@
 """Test-time compute scaling and verifier-guided search algorithms (Arms A, B, C)."""
 
 from tracett_lm.search.ban_escalation import run_arm_b_ban_escalation
+from tracett_lm.search.ban_mcts import MCTSNode, StationaryBANTree, run_arm_d_ban_mcts
 from tracett_lm.search.best_of_n import run_arm_a_best_of_n
 from tracett_lm.search.bfs_tree import run_arm_c_bfs_tree
 from tracett_lm.search.decode import (

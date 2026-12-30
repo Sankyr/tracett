@@ -133,11 +133,13 @@ Merging Track-A BV superoptimization traces and Track-B Lean 4 proof traces into
 | **15b** | [`15b_failure_audit_and_mask_hardening.md`](experiments/15b_failure_audit_and_mask_hardening.md) | `exp15b_mask_hardening.json` | 6-mode audit, `mask.rs` hardening, & `Lean 105` refresh: `28.4M` greedy `34→47/105` (`p=0.00235`), `0.00%` Souper `E_TERM`, hardened Arm B `56/105` (`28M`) / `55/105` (`10M`) > Arm C `45/105` (`p=0.00342`) |
 | **16** | [`16_classical_baselines.md`](experiments/16_classical_baselines.md) | `exp16_classical_baselines.json` | Classical & random baselines: Random `0/52`, `0/180`, `7/105`; neural Arm B beats OE `10s` on Track-A OOD (`91 vs 55, p=7e-5`) & `2×` at `B=16` on TB OOD (`120 vs 60`); OE dominates shallow Souper (`47/52`); `90/105` Lean union |
 | **17** | [`17_llm_upper_bound.md`](experiments/17_llm_upper_bound.md) | `exp17_llm_upper_bound.json` | Local `Qwen3.5-4B/9B` Pareto benchmark: `9.71M` TraceTT beats `927×`-larger `9B` on Lean `105` (`49 vs 25, p=7.2e-4`), TA OOD (`25 vs 0, p=6e-8`), TB OOD (`41 vs 0, p=9e-13`) at `5–48×` lower latency & `16×` less VRAM; 3-Zone beats Flat-CoT even on `9B` (`7 vs 1/20` Lean, `p=0.03125`, `-23%` prompt toks) |
+| **18** | [`18_looped_depth_ablation.md`](experiments/18_looped_depth_ablation.md) | `exp18_looped_depth.json` | `10.87M` Looped (`looped_1p_4r_1c_384d`): `1.84 GB` SFT / `3.29 GB` GRPO VRAM; SFT OOD leap (`72 vs 48/180, p=1.8e-4` TA OOD; `133/180` TB OOD record, `p=2.4e-4`); monotonic `R=2→8` Lean extrapolation (`48→52/105`); adaptive `R=2→6` Arm B sets **`58/105` (`50/89` pure `0`-ax)** record; `shared_last` KV cuts VRAM `2.0×–5.3×` with `0` loss |
+| **19** | [`19_value_ban_mcts.md`](experiments/19_value_ban_mcts.md) | `exp19_value_ban_mcts.json` | `ProcessValueHead` (`66.7K`) + Transition-JEPA ablation + `Arm D` Stationary `BAN`-PUCT (`0/932,230` stale reads across `5,459` restarts): fixes `Arm C` on Track-A OOD (`90 vs 83/180, p=0.0391`) & Lean `105` (`54 vs 49/105, p=0.0625`, `1.61×` faster than Arm B); JEPA beats BCE-only on Lean (`+3/-0`) & Souper (`12/52` at `B=64`) |
 
 ### Quick Reproduction
 
 ```bash
-# Build Lean 4 server + verify all Rust (32) & CPU Python (124) unit/integration tests
+# Build Lean 4 server + verify all Rust (32) & CPU Python (135) unit/integration tests
 (cd lean && lake build)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v

@@ -66,6 +66,9 @@ def run_arm_b_ban_escalation(
     batch_problems: int = 24,
     device: str | torch.device = "cuda",
     seed: int = 42,
+    num_loops: int | None = None,
+    num_loops_post_ban: int | None = None,
+    kv_cache_mode: str | None = None,
 ) -> dict[str, Any]:
     """Run batched Cross-Attempt `BAN` Escalation search up to `max(budgets)` kernel steps."""
     device_obj = torch.device(device)
@@ -137,16 +140,45 @@ def run_arm_b_ban_escalation(
                         t_eff = base_t
                     step_temps.append(t_eff)
 
-                cmds, _, _ = batched_decode_one_turn(
-                    model,
-                    sessions,
-                    prompts,
-                    step_temps,
-                    top_p=top_p,
-                    max_cmd_tokens=max_cmd_tokens,
-                    device_obj=device_obj,
-                    cpu_gen=cpu_gen,
-                )
+                if (
+                    raw_model.is_looped
+                    and num_loops is not None
+                    and num_loops_post_ban is not None
+                    and num_loops_post_ban != num_loops
+                ):
+                    cmds = [[] for _ in active]
+                    by_r: dict[int, list[int]] = {}
+                    for i, p_toks in enumerate(prompts):
+                        r_use = num_loops_post_ban if BAN_ID in p_toks else num_loops
+                        by_r.setdefault(r_use, []).append(i)
+                    for r_use, idxs in by_r.items():
+                        sub_cmds, _, _ = batched_decode_one_turn(
+                            model,
+                            [sessions[i] for i in idxs],
+                            [prompts[i] for i in idxs],
+                            [step_temps[i] for i in idxs],
+                            top_p=top_p,
+                            max_cmd_tokens=max_cmd_tokens,
+                            device_obj=device_obj,
+                            cpu_gen=cpu_gen,
+                            num_loops=r_use,
+                            kv_cache_mode=kv_cache_mode,
+                        )
+                        for i, c in zip(idxs, sub_cmds):
+                            cmds[i] = c
+                else:
+                    cmds, _, _ = batched_decode_one_turn(
+                        model,
+                        sessions,
+                        prompts,
+                        step_temps,
+                        top_p=top_p,
+                        max_cmd_tokens=max_cmd_tokens,
+                        device_obj=device_obj,
+                        cpu_gen=cpu_gen,
+                        num_loops=num_loops if raw_model.is_looped else None,
+                        kv_cache_mode=kv_cache_mode if raw_model.is_looped else None,
+                    )
 
                 # Execute sampled commands (parallelized across warm Lean pool if Lean)
                 def _step_tr(pair: tuple[dict[str, Any], list[int]]) -> None:

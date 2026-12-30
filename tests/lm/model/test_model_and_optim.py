@@ -325,3 +325,145 @@ def test_wsd_lr_scale() -> None:
     )
     assert math.isclose(wsd_lr_scale(100, total_steps, warmup_steps), 0.0)
     assert math.isclose(wsd_lr_scale(120, total_steps, warmup_steps), 0.0)
+
+
+def test_looped_1p_4r_1c_384d_preset_params_and_roundtrip() -> None:
+    cfg = ModelConfig.preset("looped_1p_4r_1c_384d")
+    assert cfg.use_mudd is False
+    assert cfg.use_xsa is False
+    assert cfg.n_prelude_layers == 1
+    assert cfg.n_core_layers == 4
+    assert cfg.n_coda_layers == 1
+    assert cfg.num_loops == 4
+    assert ModelConfig(**asdict(cfg)) == cfg
+
+    model = TraceTTLM(cfg)
+    n_params = model.count_parameters()
+    assert 10_400_000 <= n_params <= 11_100_000, f"Unexpected looped param count: {n_params:,}"
+    assert model.is_looped is True
+    assert model.effective_layers() == 18
+    assert model.effective_layers(2) == 10
+    assert model.effective_layers(6) == 26
+    assert model.effective_layers(8) == 34
+
+    # Verify parameter partitioning includes loop_inj_proj in Muon and loop_inj_norm in AdamW nodecay
+    muon_params, adamw_decay, adamw_nodecay = split_muon_and_adamw_params(model)
+    assert model.loop_inj_proj is not None and model.loop_inj_norm is not None
+    assert id(model.loop_inj_proj.weight) in {id(p) for p in muon_params}
+    assert id(model.loop_inj_norm.weight) in {id(p) for p in adamw_nodecay}
+    assert len(adamw_decay) == 0
+
+
+def test_looped_forward_backward_grad_checkpoint_parity_and_doc_mask() -> None:
+    torch.manual_seed(72)
+    cfg = ModelConfig.preset("looped_tiny_test")
+    m_plain = TraceTTLM(cfg)
+    m_ckpt = TraceTTLM(cfg)
+    m_ckpt.load_state_dict(m_plain.state_dict())
+    m_ckpt.set_gradient_checkpointing(True)
+
+    tokens = torch.randint(0, cfg.vocab_size, (2, 16), dtype=torch.long)
+    targets = torch.randint(0, cfg.vocab_size, (2, 16), dtype=torch.long)
+    pos, mask = build_doc_positions_and_mask(tokens, bos_id=1)
+
+    for R in (2, 4):
+        m_plain.zero_grad(set_to_none=True)
+        m_ckpt.zero_grad(set_to_none=True)
+        logits_a = m_plain(tokens, position_ids=pos, attn_mask=mask, num_loops=R)
+        logits_b = m_ckpt(tokens, position_ids=pos, attn_mask=mask, num_loops=R)
+        assert (logits_a - logits_b).abs().max().item() < 1e-5
+
+        F.cross_entropy(logits_a.reshape(-1, cfg.vocab_size), targets.reshape(-1)).backward()
+        F.cross_entropy(logits_b.reshape(-1, cfg.vocab_size), targets.reshape(-1)).backward()
+        for (na, pa), (_, pb) in zip(m_plain.named_parameters(), m_ckpt.named_parameters(), strict=True):
+            assert pa.grad is not None and pb.grad is not None, f"Missing grad for {na}"
+            diff = (pa.grad - pb.grad).abs().max().item()
+            assert diff < 1e-5, f"Grad checkpoint mismatch on {na} (R={R}): max_diff={diff}"
+
+    # Verify strict packed-document causal isolation across loops
+    m_plain.eval()
+    seq_a = torch.tensor(
+        [[1, 10, 20, 30, 40, 50, 1, 70, 80, 90, 100, 110]], dtype=torch.long
+    )
+    seq_b = seq_a.clone()
+    seq_b[:, 7:] = torch.tensor([[200, 201, 202, 203, 204]], dtype=torch.long)
+    pa, ma = build_doc_positions_and_mask(seq_a, bos_id=1)
+    pb, mb = build_doc_positions_and_mask(seq_b, bos_id=1)
+    with torch.no_grad():
+        la = m_plain(seq_a, position_ids=pa, attn_mask=ma, num_loops=4)
+        lb = m_plain(seq_b, position_ids=pb, attn_mask=mb, num_loops=4)
+    assert (la[:, :6, :] - lb[:, :6, :]).abs().max().item() == 0.0
+    assert (la[:, 7:, :] - lb[:, 7:, :]).abs().max().item() > 0.0
+
+
+@pytest.mark.parametrize("num_loops", [2, 4, 6])
+def test_looped_kv_cache_per_loop_exact_parity_and_shared_last_smoke(num_loops: int) -> None:
+    """Verify exact per_loop KV-cache parity (max_diff < 1e-4) and shared_last cache shapes."""
+    torch.manual_seed(17)
+    cfg = ModelConfig.preset("looped_tiny_test")
+    model = TraceTTLM(cfg)
+    model.eval()
+
+    B, T_total, T_prefill = 2, 16, 9
+    tokens = torch.randint(0, cfg.vocab_size, (B, T_total), dtype=torch.long)
+
+    with torch.no_grad():
+        full_logits = model(tokens, num_loops=num_loops)
+
+        # 1. per_loop KV cache: exact 1-token and chunk parity
+        pre_logits, cache = model(
+            tokens[:, :T_prefill], use_cache=True, num_loops=num_loops, kv_cache_mode="per_loop"
+        )
+        assert len(cache) == model.effective_layers(num_loops)
+        assert (pre_logits - full_logits[:, :T_prefill, :]).abs().max().item() < 1e-4
+
+        step_list = [pre_logits]
+        for t in range(T_prefill, T_total):
+            sl, cache = model(
+                tokens[:, t : t + 1],
+                kv_cache=cache,
+                use_cache=True,
+                num_loops=num_loops,
+                kv_cache_mode="per_loop",
+            )
+            step_list.append(sl)
+        cached_logits = torch.cat(step_list, dim=1)
+        max_diff = (cached_logits - full_logits).abs().max().item()
+        assert max_diff < 1e-4, f"Looped per_loop KV parity failed (R={num_loops}): {max_diff}"
+
+        # Chunk continuation parity
+        _, chunk_cache = model(
+            tokens[:, :T_prefill], use_cache=True, num_loops=num_loops, kv_cache_mode="per_loop"
+        )
+        chunk_logits, chunk_cache = model(
+            tokens[:, T_prefill:],
+            kv_cache=chunk_cache,
+            use_cache=True,
+            num_loops=num_loops,
+            kv_cache_mode="per_loop",
+        )
+        assert (chunk_logits - full_logits[:, T_prefill:, :]).abs().max().item() < 1e-4
+
+        # 2. shared_last KV cache: constant O(n_prelude + n_core + n_coda) layers
+        s_pre, s_cache = model(
+            tokens[:, :T_prefill], use_cache=True, num_loops=num_loops, kv_cache_mode="shared_last"
+        )
+        expected_shared = cfg.n_prelude_layers + cfg.n_core_layers + cfg.n_coda_layers
+        assert len(s_cache) == expected_shared
+        assert (s_pre - full_logits[:, :T_prefill, :]).abs().max().item() < 1e-4
+        s_step, s_cache = model(
+            tokens[:, T_prefill : T_prefill + 1],
+            kv_cache=s_cache,
+            use_cache=True,
+            num_loops=num_loops,
+            kv_cache_mode="shared_last",
+        )
+        assert s_step.shape == (B, 1, cfg.vocab_size) and torch.isfinite(s_step).all()
+
+    # Exact parity for shared_last at R=1
+    with torch.no_grad():
+        full_r1 = model(tokens, num_loops=1)
+        p1, c1 = model(tokens[:, :T_prefill], use_cache=True, num_loops=1, kv_cache_mode="shared_last")
+        s1, _ = model(tokens[:, T_prefill:], kv_cache=c1, use_cache=True, num_loops=1, kv_cache_mode="shared_last")
+        assert (torch.cat([p1, s1], dim=1) - full_r1).abs().max().item() < 1e-4
+

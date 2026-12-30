@@ -150,6 +150,8 @@ def batched_decode_one_turn(
     zone3_empties: Sequence[bool] | None = None,
     already_trimmed: bool = False,
     return_packed_masks: bool = False,
+    num_loops: int | None = None,
+    kv_cache_mode: str | None = None,
 ) -> (
     tuple[list[list[int]], list[list[float]], list[bool]]
     | tuple[list[list[int]], list[list[float]], list[bool], list[list[bytes | None]]]
@@ -209,6 +211,8 @@ def batched_decode_one_turn(
             position_ids=pos_ids,
             attn_mask=prefill_mask,
             use_cache=True,
+            num_loops=num_loops,
+            kv_cache_mode=kv_cache_mode,
         )
     next_logits_cpu = logits[:, -1, :].float().cpu()
 
@@ -293,6 +297,8 @@ def batched_decode_one_turn(
                 attn_mask=step_mask,
                 kv_cache=kv_cache,
                 use_cache=True,
+                num_loops=num_loops,
+                kv_cache_mode=kv_cache_mode,
             )
         next_logits_cpu = step_logits[:, -1, :].float().cpu()
 

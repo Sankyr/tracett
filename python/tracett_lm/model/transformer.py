@@ -13,6 +13,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 KVCacheLayer = tuple[torch.Tensor, torch.Tensor]
 KVCache = list[KVCacheLayer]
@@ -33,6 +34,12 @@ class ModelConfig:
     use_mudd: bool = True
     use_xsa: bool = True
     chunk_matrices: bool = False
+    # Recurrent-depth (Looped) transformer configuration (n_core_layers == 0 -> standard non-looped)
+    n_prelude_layers: int = 0
+    n_core_layers: int = 0
+    n_coda_layers: int = 0
+    num_loops: int = 1
+    kv_cache_mode: str = "per_loop"
 
     @classmethod
     def preset(cls, name: str) -> ModelConfig:
@@ -64,6 +71,38 @@ class ModelConfig:
                 head_dim=None,
                 d_ff=1024,
                 max_seq_len=4096,
+            ),
+            "looped_1p_4r_1c_384d": cls(
+                vocab_size=256,
+                d_model=384,
+                n_layers=6,
+                n_heads=6,
+                head_dim=None,
+                d_ff=1024,
+                max_seq_len=4096,
+                use_mudd=False,
+                use_xsa=False,
+                n_prelude_layers=1,
+                n_core_layers=4,
+                n_coda_layers=1,
+                num_loops=4,
+                kv_cache_mode="per_loop",
+            ),
+            "looped_tiny_test": cls(
+                vocab_size=256,
+                d_model=64,
+                n_layers=4,
+                n_heads=4,
+                head_dim=None,
+                d_ff=128,
+                max_seq_len=512,
+                use_mudd=False,
+                use_xsa=False,
+                n_prelude_layers=1,
+                n_core_layers=2,
+                n_coda_layers=1,
+                num_loops=2,
+                kv_cache_mode="per_loop",
             ),
             "8l_320d": cls(
                 vocab_size=256,
@@ -577,6 +616,7 @@ class TraceTTLM(nn.Module):
         self.config = config
         self.d_model = config.d_model
         self.use_mudd = config.use_mudd
+        self.gradient_checkpointing: bool = False
 
         head_dim = (
             config.head_dim
@@ -589,32 +629,110 @@ class TraceTTLM(nn.Module):
             theta=config.theta,
         )
 
-        self.transformer_blocks = nn.ModuleList(
-            TransformerBlock(
-                d_model=config.d_model,
-                n_heads=config.n_heads,
-                head_dim=config.head_dim,
-                d_ff=config.d_ff,
-                rotary_emb=self.rotary_emb,
-                n_layers=config.n_layers,
-                layer_idx=i,
-                use_xsa=config.use_xsa,
-                use_mudd=config.use_mudd,
-                chunk_matrices=config.chunk_matrices,
+        if config.n_core_layers > 0:
+            if config.use_mudd:
+                raise ValueError(
+                    "Looped recurrent-depth TraceTTLM requires use_mudd=False (Plain blocks)"
+                )
+            if config.num_loops < 1:
+                raise ValueError(f"num_loops must be >= 1, got {config.num_loops}")
+            if config.kv_cache_mode not in ("per_loop", "shared_last"):
+                raise ValueError(
+                    f"Unsupported kv_cache_mode: {config.kv_cache_mode!r}"
+                )
+            eff_layers = (
+                config.n_prelude_layers
+                + config.n_core_layers * config.num_loops
+                + config.n_coda_layers
             )
-            for i in range(config.n_layers)
-        )
+            self.transformer_blocks = nn.ModuleList()
+            self.prelude_blocks = nn.ModuleList(
+                TransformerBlock(
+                    d_model=config.d_model,
+                    n_heads=config.n_heads,
+                    head_dim=config.head_dim,
+                    d_ff=config.d_ff,
+                    rotary_emb=self.rotary_emb,
+                    n_layers=eff_layers,
+                    layer_idx=i,
+                    use_xsa=config.use_xsa,
+                    use_mudd=False,
+                    chunk_matrices=config.chunk_matrices,
+                )
+                for i in range(config.n_prelude_layers)
+            )
+            self.core_blocks = nn.ModuleList(
+                TransformerBlock(
+                    d_model=config.d_model,
+                    n_heads=config.n_heads,
+                    head_dim=config.head_dim,
+                    d_ff=config.d_ff,
+                    rotary_emb=self.rotary_emb,
+                    n_layers=eff_layers,
+                    layer_idx=i,
+                    use_xsa=config.use_xsa,
+                    use_mudd=False,
+                    chunk_matrices=config.chunk_matrices,
+                )
+                for i in range(config.n_core_layers)
+            )
+            self.coda_blocks = nn.ModuleList(
+                TransformerBlock(
+                    d_model=config.d_model,
+                    n_heads=config.n_heads,
+                    head_dim=config.head_dim,
+                    d_ff=config.d_ff,
+                    rotary_emb=self.rotary_emb,
+                    n_layers=eff_layers,
+                    layer_idx=i,
+                    use_xsa=config.use_xsa,
+                    use_mudd=False,
+                    chunk_matrices=config.chunk_matrices,
+                )
+                for i in range(config.n_coda_layers)
+            )
+            self.loop_inj_proj: nn.Linear | None = nn.Linear(
+                config.d_model, config.d_model, bias=False
+            )
+            nn.init.normal_(
+                self.loop_inj_proj.weight,
+                mean=0.0,
+                std=0.5 / math.sqrt(config.d_model),
+            )
+            self.loop_inj_norm: RMSNorm | None = RMSNorm(config.d_model)
+            self.final_mudd = None
+        else:
+            self.transformer_blocks = nn.ModuleList(
+                TransformerBlock(
+                    d_model=config.d_model,
+                    n_heads=config.n_heads,
+                    head_dim=config.head_dim,
+                    d_ff=config.d_ff,
+                    rotary_emb=self.rotary_emb,
+                    n_layers=config.n_layers,
+                    layer_idx=i,
+                    use_xsa=config.use_xsa,
+                    use_mudd=config.use_mudd,
+                    chunk_matrices=config.chunk_matrices,
+                )
+                for i in range(config.n_layers)
+            )
+            self.prelude_blocks = nn.ModuleList()
+            self.core_blocks = nn.ModuleList()
+            self.coda_blocks = nn.ModuleList()
+            self.loop_inj_proj = None
+            self.loop_inj_norm = None
 
-        self.final_mudd: MUDDConnection | None = (
-            MUDDConnection(
-                config.d_model,
-                num_prev=2 * config.n_layers + 1,
-                num_ways=1,
-                constrain_residual=False,
+            self.final_mudd: MUDDConnection | None = (
+                MUDDConnection(
+                    config.d_model,
+                    num_prev=2 * config.n_layers + 1,
+                    num_ways=1,
+                    constrain_residual=False,
+                )
+                if config.use_mudd
+                else None
             )
-            if config.use_mudd
-            else None
-        )
 
         self.final_norm = RMSNorm(config.d_model)
         self.w_embed = nn.Embedding(config.vocab_size, config.d_model)
@@ -622,9 +740,191 @@ class TraceTTLM(nn.Module):
         std = 0.4 / (config.d_model**0.5)
         nn.init.normal_(self.w_embed.weight, mean=0.0, std=std)
 
+    @property
+    def is_looped(self) -> bool:
+        """Return True iff this model uses a weight-shared recurrent core."""
+        return self.config.n_core_layers > 0
+
+    def effective_layers(self, num_loops: int | None = None) -> int:
+        """Return effective forward depth (accounting for core loop count ``R``)."""
+        if not self.is_looped:
+            return len(self.transformer_blocks)
+        r = self.config.num_loops if num_loops is None else int(num_loops)
+        return self.config.n_prelude_layers + self.config.n_core_layers * r + self.config.n_coda_layers
+
+    def set_gradient_checkpointing(self, enabled: bool = True) -> None:
+        """Toggle per-loop activation checkpointing for recurrent-depth training."""
+        self.gradient_checkpointing = bool(enabled)
+
     def count_parameters(self) -> int:
         """Return total number of unique parameters (tied embeddings counted once)."""
         return sum(p.numel() for p in self.parameters())
+
+    def _run_core_iteration(
+        self,
+        H: torch.Tensor,
+        x0: torch.Tensor,
+        inject: bool,
+        position_ids: torch.Tensor | None,
+        attn_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if inject:
+            assert self.loop_inj_proj is not None and self.loop_inj_norm is not None
+            H = self.loop_inj_norm(H + self.loop_inj_proj(x0))
+        c_xs: list[torch.Tensor] = [H]
+        for blk in self.core_blocks:
+            c_xs = blk(
+                c_xs,
+                position_ids=position_ids,
+                attn_mask=attn_mask,
+                past_kv=None,
+                use_cache=False,
+            )  # type: ignore[assignment]
+        return c_xs[-1]
+
+    def _forward_hidden_looped(
+        self,
+        tokens: torch.Tensor,
+        position_ids: torch.Tensor | None,
+        attn_mask: torch.Tensor | None,
+        kv_cache: KVCache | None,
+        use_cache: bool,
+        num_loops: int | None,
+        kv_cache_mode: str | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, KVCache]:
+        R = self.config.num_loops if num_loops is None else int(num_loops)
+        if R < 1:
+            raise ValueError(f"num_loops must be >= 1, got {R}")
+        mode = self.config.kv_cache_mode if kv_cache_mode is None else kv_cache_mode
+        if mode not in ("per_loop", "shared_last"):
+            raise ValueError(f"Unsupported kv_cache_mode: {mode!r}")
+
+        n_p = len(self.prelude_blocks)
+        n_c = len(self.core_blocks)
+        n_d = len(self.coda_blocks)
+        expected_cache_len = n_p + (R * n_c if mode == "per_loop" else n_c) + n_d
+
+        if kv_cache is not None:
+            if len(kv_cache) != expected_cache_len:
+                raise ValueError(
+                    f"kv_cache length ({len(kv_cache)}) != expected ({expected_cache_len}) "
+                    f"for mode={mode!r}, R={R}"
+                )
+            T_past = kv_cache[0][0].shape[2] if len(kv_cache) > 0 else 0
+            T_new = tokens.shape[1]
+            if position_ids is None:
+                if T_past + T_new > self.rotary_emb.max_seq_len:
+                    raise ValueError(
+                        f"Total sequence length {T_past + T_new} exceeds "
+                        f"max_seq_len {self.rotary_emb.max_seq_len}"
+                    )
+                position_ids = torch.arange(T_past, T_past + T_new, device=tokens.device)
+
+        H = self.w_embed(tokens) * math.sqrt(self.d_model)
+        new_cache: KVCache | None = [] if use_cache else None
+
+        # 1. Prelude blocks
+        p_xs: list[torch.Tensor] = [H]
+        for i, blk in enumerate(self.prelude_blocks):
+            past_kv = kv_cache[i] if kv_cache is not None else None
+            if use_cache:
+                p_xs, pkv = blk(
+                    p_xs,
+                    position_ids=position_ids,
+                    attn_mask=attn_mask,
+                    past_kv=past_kv,
+                    use_cache=True,
+                )  # type: ignore[misc]
+                assert new_cache is not None
+                new_cache.append(pkv)
+            else:
+                p_xs = blk(
+                    p_xs,
+                    position_ids=position_ids,
+                    attn_mask=attn_mask,
+                    past_kv=None,
+                    use_cache=False,
+                )  # type: ignore[assignment]
+        x0 = p_xs[-1]
+        H = x0
+
+        # 2. Recurrent weight-shared core (R iterations with input injection on r >= 1)
+        if not use_cache:
+            use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+            for r in range(R):
+                inject = r > 0
+                if use_ckpt:
+                    H = _grad_checkpoint(
+                        self._run_core_iteration,
+                        H,
+                        x0,
+                        inject,
+                        position_ids,
+                        attn_mask,
+                        use_reentrant=False,
+                    )
+                else:
+                    H = self._run_core_iteration(H, x0, inject, position_ids, attn_mask)
+        else:
+            assert new_cache is not None
+            for r in range(R):
+                if r > 0:
+                    assert self.loop_inj_proj is not None and self.loop_inj_norm is not None
+                    H = self.loop_inj_norm(H + self.loop_inj_proj(x0))
+                c_xs: list[torch.Tensor] = [H]
+                for j, blk in enumerate(self.core_blocks):
+                    if mode == "per_loop":
+                        past_kv = kv_cache[n_p + r * n_c + j] if kv_cache is not None else None
+                        c_xs, pkv = blk(
+                            c_xs,
+                            position_ids=position_ids,
+                            attn_mask=attn_mask,
+                            past_kv=past_kv,
+                            use_cache=True,
+                        )  # type: ignore[misc]
+                        new_cache.append(pkv)
+                    else:  # shared_last
+                        past_kv = kv_cache[n_p + j] if kv_cache is not None else None
+                        c_xs, pkv = blk(
+                            c_xs,
+                            position_ids=position_ids,
+                            attn_mask=attn_mask,
+                            past_kv=past_kv,
+                            use_cache=True,
+                        )  # type: ignore[misc]
+                        if r == R - 1:
+                            new_cache.append(pkv)
+                H = c_xs[-1]
+
+        # 3. Coda blocks
+        coda_offset = n_p + (R * n_c if mode == "per_loop" else n_c)
+        d_xs: list[torch.Tensor] = [H]
+        for j, blk in enumerate(self.coda_blocks):
+            past_kv = kv_cache[coda_offset + j] if kv_cache is not None else None
+            if use_cache:
+                d_xs, pkv = blk(
+                    d_xs,
+                    position_ids=position_ids,
+                    attn_mask=attn_mask,
+                    past_kv=past_kv,
+                    use_cache=True,
+                )  # type: ignore[misc]
+                assert new_cache is not None
+                new_cache.append(pkv)
+            else:
+                d_xs = blk(
+                    d_xs,
+                    position_ids=position_ids,
+                    attn_mask=attn_mask,
+                    past_kv=None,
+                    use_cache=False,
+                )  # type: ignore[assignment]
+
+        hidden = self.final_norm(d_xs[-1])
+        if use_cache:
+            assert new_cache is not None
+            return hidden, new_cache
+        return hidden
 
     def forward_hidden(
         self,
@@ -633,6 +933,8 @@ class TraceTTLM(nn.Module):
         attn_mask: torch.Tensor | None = None,
         kv_cache: KVCache | None = None,
         use_cache: bool = False,
+        num_loops: int | None = None,
+        kv_cache_mode: str | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, KVCache]:
         """Run the transformer backbone and return final normalized hidden states ``(B, T, d_model)``.
 
@@ -640,6 +942,17 @@ class TraceTTLM(nn.Module):
         auxiliary heads (e.g., Phase 7.2 Process Value Head ``V(snapshot)``) to share
         the exact same backbone representations without changing checkpoint weights.
         """
+        if self.is_looped:
+            return self._forward_hidden_looped(
+                tokens,
+                position_ids=position_ids,
+                attn_mask=attn_mask,
+                kv_cache=kv_cache,
+                use_cache=use_cache,
+                num_loops=num_loops,
+                kv_cache_mode=kv_cache_mode,
+            )
+
         if kv_cache is not None:
             if len(kv_cache) != len(self.transformer_blocks):
                 raise ValueError(
@@ -701,6 +1014,8 @@ class TraceTTLM(nn.Module):
         kv_cache: KVCache | None = None,
         use_cache: bool = False,
         return_hidden: bool = False,
+        num_loops: int | None = None,
+        kv_cache_mode: str | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Run a forward pass over token IDs.
 
@@ -712,6 +1027,8 @@ class TraceTTLM(nn.Module):
             use_cache: If ``True``, returns ``(logits, new_kv_cache)`` (or ``(logits, new_kv_cache, hidden)``
                 when ``return_hidden=True``).
             return_hidden: If ``True``, also returns final normalized hidden states ``(B, T, d_model)``.
+            num_loops: Optional runtime override for recurrent-depth loop count ``R`` (looped models only).
+            kv_cache_mode: Optional runtime override ``"per_loop"`` or ``"shared_last"`` (looped models only).
         """
         if use_cache:
             hidden, new_cache = self.forward_hidden(
@@ -720,6 +1037,8 @@ class TraceTTLM(nn.Module):
                 attn_mask=attn_mask,
                 kv_cache=kv_cache,
                 use_cache=True,
+                num_loops=num_loops,
+                kv_cache_mode=kv_cache_mode,
             )  # type: ignore[misc]
             logits = F.linear(hidden, self.w_embed.weight)
             if return_hidden:
@@ -732,6 +1051,8 @@ class TraceTTLM(nn.Module):
             attn_mask=attn_mask,
             kv_cache=kv_cache,
             use_cache=False,
+            num_loops=num_loops,
+            kv_cache_mode=kv_cache_mode,
         )
         assert isinstance(hidden, torch.Tensor)
         logits = F.linear(hidden, self.w_embed.weight)

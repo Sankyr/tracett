@@ -26,6 +26,7 @@ import dataclasses
 import heapq
 import math
 from pathlib import Path
+import random
 from typing import Any
 
 import torch
@@ -265,6 +266,9 @@ def train_sft(
     use_compile: bool = False,
     amp_dtype: torch.dtype | None = None,
     bos_id: int = BOS_ID,
+    loop_choices: tuple[int, ...] | None = None,
+    loop_probs: tuple[float, ...] | None = None,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Train ``TraceTTLM`` with Stage-1 masked SFT using FastMuon + AdamW + WSD schedule."""
     if len(train_loader) == 0:
@@ -401,6 +405,8 @@ def train_sft(
 
     train_model.train()
     stop_early = False
+    loop_rng = random.Random(seed + 1337)
+    cur_step_loops: int | None = None
 
     for epoch in range(1, epochs + 1):
         if stop_early or global_step >= total_steps:
@@ -419,6 +425,12 @@ def train_sft(
             if micro_in_window == 0:
                 remaining_batches = batches_per_epoch - batch_idx
                 window_size = min(grad_accum_steps, remaining_batches)
+                if loop_choices and raw_model.is_looped:
+                    cur_step_loops = int(
+                        loop_rng.choices(loop_choices, weights=loop_probs, k=1)[0]
+                    )
+                else:
+                    cur_step_loops = None
 
             tokens = tokens.to(device, non_blocking=(device_type == "cuda"))
             weights = weights.to(device, non_blocking=(device_type == "cuda"))
@@ -428,7 +440,15 @@ def train_sft(
 
             with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
                 position_ids, attn_mask = build_doc_positions_and_mask(inputs, bos_id=bos_id)
-                logits = train_model(inputs, position_ids=position_ids, attn_mask=attn_mask)
+                if cur_step_loops is not None:
+                    logits = train_model(
+                        inputs,
+                        position_ids=position_ids,
+                        attn_mask=attn_mask,
+                        num_loops=cur_step_loops,
+                    )
+                else:
+                    logits = train_model(inputs, position_ids=position_ids, attn_mask=attn_mask)
                 loss, _, _ = masked_cross_entropy(logits, targets, target_weights)
                 scaled_loss = loss / window_size
 
@@ -538,8 +558,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--arch",
         type=str,
         default="12l_256d",
-        choices=("8l_160d", "12l_256d", "16l_384d", "8l_320d", "tiny_test"),
+        choices=(
+            "8l_160d",
+            "12l_256d",
+            "16l_384d",
+            "looped_1p_4r_1c_384d",
+            "looped_tiny_test",
+            "8l_320d",
+            "tiny_test",
+        ),
         help="ModelConfig preset name",
+    )
+    parser.add_argument("--grad-checkpoint", action="store_true", help="Enable per-loop activation checkpointing")
+    parser.add_argument("--num-loops", type=int, default=None, help="Override default num_loops for looped presets")
+    parser.add_argument(
+        "--loop-choices",
+        type=str,
+        default=None,
+        help="Comma-separated training loop counts for randomized recurrent depth (e.g. '2,3,4')",
+    )
+    parser.add_argument(
+        "--loop-probs",
+        type=str,
+        default=None,
+        help="Comma-separated sampling weights for --loop-choices (e.g. '0.2,0.2,0.6')",
     )
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -605,12 +647,28 @@ def main(argv: list[str] | None = None) -> None:
         cfg.use_mudd = False
     if args.no_xsa:
         cfg.use_xsa = False
+    if args.num_loops is not None:
+        cfg.num_loops = int(args.num_loops)
     if cfg.max_seq_len < args.block_size:
         cfg.max_seq_len = args.block_size
 
     model = TraceTTLM(cfg)
+    if args.grad_checkpoint:
+        model.set_gradient_checkpointing(True)
+    loop_choices = (
+        tuple(int(x.strip()) for x in args.loop_choices.split(",") if x.strip())
+        if args.loop_choices
+        else None
+    )
+    loop_probs = (
+        tuple(float(x.strip()) for x in args.loop_probs.split(",") if x.strip())
+        if args.loop_probs
+        else None
+    )
     print(
-        f"Model {args.arch}: {model.count_parameters():,} params | "
+        f"Model {args.arch}: {model.count_parameters():,} params "
+        f"(eff_layers={model.effective_layers()}, grad_ckpt={model.gradient_checkpointing}, "
+        f"loop_choices={loop_choices}) | "
         f"train blocks={len(train_ds)} (eff={train_ds.packing_efficiency:.1%}) | "
         f"val blocks={len(val_ds) if val_ds is not None else 0}",
         flush=True,
@@ -635,6 +693,9 @@ def main(argv: list[str] | None = None) -> None:
         checkpoint_path=args.out,
         device=args.device,
         use_compile=args.compile,
+        loop_choices=loop_choices,
+        loop_probs=loop_probs,
+        seed=args.seed,
     )
     print(
         f"Training complete: step={summary['final_step']} "
