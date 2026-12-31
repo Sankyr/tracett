@@ -268,6 +268,7 @@ def train_grpo(
     wit_policy: str = "all",
     forced_fail_prob: float = 0.0,
     max_forced_bans: int = 4,
+    dup_ban_penalty: float = 0.12,
 ) -> dict[str, Any]:
     """Run Stage-2 Sign-Aware (or Naive) GRPO self-play starting from `model`."""
     device_obj = torch.device(device)
@@ -335,7 +336,7 @@ def train_grpo(
         if isinstance(curriculum, JointABGradualOODCurriculum):
             step_backend, batch_probs = curriculum.sample_batch_for_step(step, problems_per_step)
             step_max_turns = min(max_turns, 14) if step_backend == "track_a" else max(max_turns, 18)
-            step_max_cmd_tokens = max_cmd_tokens if step_backend == "track_a" else min(max_cmd_tokens, 96)
+            step_max_cmd_tokens = max_cmd_tokens
         else:
             step_backend = backend
             step_max_turns = max_turns
@@ -373,6 +374,7 @@ def train_grpo(
             smt_timeout_ms=smt_timeout_ms,
             backend=step_backend,
             wit_policy=wit_policy,
+            dup_ban_penalty=dup_ban_penalty,
         )
         if isinstance(curriculum, JointABGradualOODCurriculum):
             curriculum.update_frontier(batch_probs, groups, backend=step_backend)
@@ -529,6 +531,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wit-policy", type=str, default="all")
     p.add_argument("--forced-fail-prob", type=float, default=0.0, help="Probability of pre-seeding 1..max_forced_bans forced failures per sampled problem.")
     p.add_argument("--max-forced-bans", type=int, default=4, help="Max consecutive Zone-2 BAN tombstones injected by forced-failure seeding.")
+    p.add_argument("--dup-ban-penalty", type=float, default=0.12, help="Explicit anti-repetition penalty per duplicate BAN in GRPO episode rewards.")
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable per-loop activation checkpointing on looped models during GRPO updates.")
     p.add_argument("--strip-wit", action="store_true")
     p.add_argument("--flat-cot", action="store_true")
@@ -580,6 +583,7 @@ def main() -> None:
         wit_policy=args.wit_policy,
         forced_fail_prob=args.forced_fail_prob,
         max_forced_bans=args.max_forced_bans,
+        dup_ban_penalty=args.dup_ban_penalty,
     )
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

@@ -12,7 +12,7 @@
 ```
 
 > **Deep Dives:**
-> - **Full Technical Report (Experiments 01–15, 13b, 14b):** [`docs/REPORT.md`](docs/REPORT.md)
+> - **Full Technical Report (Experiments 01–20):** [`docs/REPORT.md`](docs/REPORT.md)
 > - **Codebase Walkthrough & Compiler/ML Glossary:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 > - **Frozen Language & Protocol Specification (v11):** [`docs/tracett_v11_spec.md`](docs/tracett_v11_spec.md)
 > - **Individual Experiment Reports:** [`docs/experiments/`](docs/experiments/) | **Future Ideas:** [`docs/BACKLOG.md`](docs/BACKLOG.md)
@@ -21,18 +21,17 @@
 
 ## Flagship Results (Single RTX 2070 SUPER, `wit_policy="latest_1"`)
 
-| Benchmark (`n`) | `3M` SFT (`8l_160d`) | `9.71M` Joint `v2` SFT | **`9.71M` Joint `v2` GRPO** (`B=256` Arm B) | **`28.4M` Joint `v2` GRPO** (`B=256` Arm B) | Key Verification / Statistical Highlight |
+| Benchmark (`n`) | `9.71M` Plain `v2` GRPO (`B=256` Arm B) | `28.4M` Plain `v2` GRPO (`B=256` Arm B) | `10.87M` Looped `v2` GRPO (`B=256` Arm B) | **`10.87M` Looped `v3_self` GRPO (`B=256` Arm B)** | Key Verification / Statistical Highlight |
 |---|---:|---:|---:|---:|---|
-| **All 9 Spec Worked Examples (`6.1`–`6.9`)** | `9/9` | `9/9` | **`9/9` (`0.00% E_TERM`)** | **`9/9` (`0.00% E_TERM`)** | Single model solves 4 Rust Track-A + 5 Lean 4 Track-B specs |
-| **Track-A Frozen ID (`500`, greedy)** | `97.0%` | `97.4%` | `97.6%` (`0.00% E_TERM`) | **`98.6%` (`493/500`, `0.00%`)** | All-time project record; `0/500` unmasked discordant pairs |
-| **Track-A Disjoint Rung-1 (`140`, greedy)** | `55.7%` | `67.1%` | **`80.0%` (`112/140`)** | `79.3%` (`111/140`) | Monotonic SFT scaling `55.7% → 67.1% → 76.4%` (`p = 0.0023`) |
-| **Track-A Frozen OOD (`180`)** | `31.1%` | `26.7%` | `43.3%` (**`50.6%` Arm B**) | `38.3%` (`48.9%` Arm B) | Arm B beats Best-of-N (`p = 0.0391`) & BFS-Tree (`p = 0.0215`); union **`57.2%`** |
-| **Track-A Deep `k_fail = 4` (`200`, greedy)** | — | — | `97.0%–98.0%` | **`99.0%` (`198/200`)** | **`0/400` repeated banned attempts** across both seeds (`0.00% E_TERM`) |
-| **Track-B Frozen ID (`500`, greedy)** | `94.2%` | `95.0%` | `94.8%` | **`96.2%` (`481/500`)** | All-time project record (`0.50% E_TERM`) |
-| **Track-B Frozen OOD (`180`)** | `64.4%` | **`72.2%`** | `66.7%` | `66.7%` (**`67.2%` Arm B**) | `30/30` on `ood_double_unfold_nat` & `ood_list_len_concat_assoc` |
-| **Real Lean 4 Extended (`105`, `0` pure ax)** | `40.0%` | `49.5%` | `45.7%` (`54.3%` Arm B) | `32.4%` (**`55.2%` Arm B**) | **`58/105`** Arm B record (`0` pure axioms, `12` `LEARN` + `2/8` `miniF2F`); union **`61.0%`** |
-| **LLVM / Souper BV (`52`)** | `19.2%` | `17.3%` | `19.2%` (**`23.1%` Arm B**) | `17.3%` (**`23.1%` Arm B**) | `10/52` bit-for-bit identical unmasked (`p = 1.00`); union **`30.8%`** |
-| **Peak Eval VRAM / Rollout Latency** | `0.26 GB` / `1.55 ms/tok` | `0.42 GB` / `2.29 ms/tok` | `0.42 GB` (`1.01 GB` Arm B) | `0.78 GB` (`1.81 GB` Arm B) | Arm B runs `1.7×–2.7×` leaner than Best-of-N at `B = 256` |
+| **Track-A Frozen ID (`500`, greedy)** | `97.6%` (`488`) | `98.6%` (`493`) | `97.0%` (`485`) | **`99.0%` (`495/500`)** ★ | All-time record (`+13/-3`, `p = 0.0213` vs. `v2` Looped; `0.00% E_TERM`) |
+| **Track-A Disjoint Rung-1 (`140`, greedy)** | `80.0%` (`112`) | `79.3%` (`111`) | `75.0%` (`105`) | **`90.0%` (`126/140`)** ★ | `+22/-1` (`p = 5.72e-06`) vs. `v2` Looped; `+33/-0` vs. `v3` SFT |
+| **Track-A Frozen OOD (`180`)** | `43.3%` (`50.6%`) | `38.3%` (`48.9%`) | `43.9%` (`47.2%`) | **`85.6%` greedy / `90.0%` Arm B (`162/180`)** ★ | `162/162` live `EVAL`; crushes `28M v2` (`p=1.38e-16`) & Classical OE (`p=3.59e-43`) |
+| **LLVM / Souper BV (`52`)** | `19.2%` (`23.1%`) | `17.3%` (`23.1%`) | `21.2%` (`23.1%`) | **`40.4%` greedy / `53.8%` Arm B (`28/52`)** ★ | `souper_identity_algebra` `0/12 → 11/12`; `2.33×` over `v2` (`p=0.00040`); `43/52` hybrid union |
+| **Track-A Deep `k_fail = 4` (`200`, greedy)** | `97.5%` | **`99.0%` (`198`)** | — | **`97.0%` (`194/200`)** | `SFT→GRPO`: `172 → 194` (`+22/-0`, `p = 4.77e-07`, `0.0%` banned repeats) |
+| **Track-B Frozen ID (`500`, greedy)** | `94.8%` | **`96.2%` (`481`)** | — | `94.0%` (`470/500`) | `5/5` (`100%`) on Lean 4 Spec Worked Examples |
+| **Track-B Frozen OOD (`180`, greedy)** | `66.7%` | `66.7%` (`67.2%`) | **`73.9%` (`133`)** | `66.7%` (`120/180`) | `30/30` on `double_unfold_nat`, `len_concat_assoc`, `nested_add_zero`, `reach_3branch` |
+| **Real Lean 4 Extended (`105`, `0` pure ax)** | `46.7%` (`52.4%`) | `44.8%` (`53.3%`) | `47.6%` (`55.2%`) | **`60.0%` greedy / `65.7%` Arm B (`69/105`, `70/105` fallback bank)** ★ | **`58/89` pure `0`-ax**, beats `28M v2` (`p=0.0044`) & `Qwen3.5-9B` (`25/105`, `p=7e-8`), ties Classical BFS (`71/105`, `p=0.87`, **`89/105` union**) |
+| **Peak Eval VRAM (`Arm B`, `B=256`)** | `0.70–1.39 GB` | `1.59–2.97 GB` | `0.39–0.58 GB` | **`0.35–0.48 GB`** ★ | Weight-tied `looped_1p_4r_1c_384d` + `shared_last` KV cache (`4×` leaner than `28M`) |
 
 ### Key Visual Findings
 
@@ -53,6 +52,7 @@
 3. **`Plain` RoPE + QK-Norm + SwiGLU beats `MUDD + XSA` ([Exp 08](docs/experiments/08_mudd_xsa_ablation.md)):** Higher Rung-1 OOD (`+6.5 pp`, `p = 0.023`), `1.62×` faster training, and `2.7×` lower training VRAM (`2.33 GB` vs. `6.28 GB`).
 4. **Sign-Aware Rollback GRPO + Witness `EVAL` + Native `BAN` Escalation compound ([Exp 02](docs/experiments/02_milestone4_core_ablations.md), [Exp 14](docs/experiments/14_phase63_learn_eval_and_external_transfer.md), [Exp 14b](docs/experiments/14b_v2_search_and_k4.md)):** Prevents naive-RL `BACK` collapse, more than doubles Track-A OOD greedy accuracy (`17.8% → 43.3%`, `p = 3.54e-9`), and lets `BAN` Escalation statistically beat `Best-of-N` (`p = 0.0391`) and `BFS-Tree` (`p = 0.0215`) at matched `B = 256` compute.
 5. **Verified symbolic mastery without mask dependency ([Exp 13b](docs/experiments/13b_reviewer_controls.md)):** Raw 256-way unmasked decoding yields **`0/1,149` discordant pairs** across Spec 9 + ID + Rung-1 (`10/52` identical on Souper), while step-matched `v2` Joint SFT beats a `3,920`-step Track-B specialist on Lean `105` (`52/105` vs. `42/105`, `p = 0.0213`, `0` pure axioms).
+6. **Pure from-scratch verified flywheel + weight-tied recurrent depth (`looped_1p_4r_1c_384d`) delivers a step-change at `10.87M` ([Exp 18](docs/experiments/18_looped_depth_ablation.md), [Exp 20](docs/experiments/20_v3_flywheel_and_lemmas.md)):** Scaling `data/joint_ab_v3_self/` to `60.53M` verified tokens (`0` external LLM distillation) + `180`-step Multi-`BAN` GRPO with explicit `dup_ban_penalty = 0.12` jumps a single `10.87M` checkpoint (`0.35–0.48 GB` eval VRAM) to **99.0% Track-A ID**, **90.0% Track-A OOD (`162/180`)**, **53.8% LLVM/Souper (`28/52`)**, and **65.7% Lean `105` (`69/105`, `70/105` fallback bank, `0` pure axioms — tying Classical Rule BFS `71/105` and beating `828×`-larger `Qwen3.5-9B` `25/105`)**.
 
 ---
 

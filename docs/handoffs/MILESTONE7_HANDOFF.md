@@ -134,8 +134,18 @@ Milestone 7 is structured into **two clean, explicitly sequenced arcs** covering
 
 ---
 
-### Phase 7.3 — The Verified `v3_self` Self-Improving Data Flywheel & Persistent Lemma Bank (`Experiment 20`)
+### Phase 7.3 — The Verified `v3_self` Self-Improving Data Flywheel & Persistent Lemma Bank (`Experiment 20`) — **COMPLETE (`Exp 20`)**
 **Goal:** Break `28.4M`'s `0.65` tokens/param data wall (`18.6M → 60–100M` verified tokens), close the remaining zero-support training gaps, and turn ephemeral Zone-2 `LEARN` into a **compounding cross-episode verified lemma bank**—staying **strictly 100% from-scratch (`v3_self`, zero LLM distillation)**.
+
+> **Phase 7.3 Results Summary (`2026-12-31`, [`docs/experiments/20_v3_flywheel_and_lemmas.md`](../experiments/20_v3_flywheel_and_lemmas.md), `checkpoints/exp20_v3_flywheel_and_lemmas.json`):**
+> - **Pure From-Scratch `v3_self` Dataset (`data/joint_ab_v3_self/`):** `60,533,471` train tokens (`+1.29M` val, `3.25×` `v2`, `TB mass = 47.18%`, `zero_llm_distillation = true`), combining expanded `v3` procedural shards (`75k` Track-A + `36k` Track-B) with `331` firewall-clean, `0`-axiom frontier solves harvested strictly from our own `Arm B`, `Arm D` (`restart_budget=48` on Lean, no JEPA pre-ranking), and non-neural `classical.py` solvers (`0` firewall leaks, `35` pure-axiom candidates purged).
+> - **All-Time Single-Model Records (`10.87M` `looped_1p_4r_1c_384d`, `best_val_loss=0.0186`, `180`-step Multi-`BAN` GRPO w/ `dup_ban_penalty=0.12`, `0.35–0.48 GB` eval VRAM):**
+>   - **Track-A ID `500`:** **`495/500 (99.0%)`** (`p = 0.0213` vs. `v2` Looped; `+15/-0` vs. `v3` SFT).
+>   - **Track-A Rung-1 `140`:** **`126/140 (90.0%)`** (`+22/-1`, `p = 5.72e-6`).
+>   - **Track-A OOD `180`:** **`154/180 (85.6%)`** greedy → **`162/180 (90.0%)`** `Arm B` (`+82/-5`, `p = 5.08e-19` vs. `v2`; `+142/-0`, `p = 3.59e-43` vs. Classical OE `B=256`).
+>   - **LLVM / Souper `52`:** **`21/52 (40.4%)`** greedy (`SFT: 22/52`) → **`28/52 (53.8%)`** `Arm B` (`souper_identity_algebra` `0/12 → 11/12`, `2.33×` vs. `v2`, `p = 0.000403`; `43/52` hybrid union with Classical OE).
+>   - **Lean Extended `105` (`0` pure axioms):** **`63/105 (60.0%, 54/89 pure)`** greedy → **`69/105 (65.7%, 58/89 pure)`** `Arm B` (**`70/105 = 66.7%`** with fallback-gated Lemma Bank; beats `28M v2` `p = 0.00443` & `Qwen3.5-9B` `p = 6.97e-8`; ties Classical Rule BFS `71/105`, `p = 0.8714`, **`89/105 = 84.8%` union**).
+> - **Persistent `0`-Axiom Lemma Bank (`data/lemma_bank_v3.jsonl`):** AST-overlap **Recall@4 = `87.5%`** (passed the `80%` gate → skipped Goal→Lemma `LLM-JEPA`) and unlocked `comp_list_map_concat_len` (`0` axioms), while proving unconditional full-proof-term Zone-1 injection distracts `10M` greedy decoding (`63 → 23/105`, `p < 1e-12`) — locking in fallback-gated retrieval and motivating compact type-only Zone-1 lemma headers in a future v12 spec. Ready for **Phase 7.4**!
 
 > **Decisions Post-Exp 16, 17, 18, & 19:**
 > - **Zero LLM distillation (`v3_distill` dropped):** Deferred in [`docs/BACKLOG.md`](../BACKLOG.md) §5.2. `Exp 17` showed local `4B–9B` LLMs score `0/60` on Track-A/B OOD and emit `0` live `EVAL`/`LEARN` calls, whereas `Exp 16` showed our **100% non-neural [`classical.py`](../../python/tracett_lm/baselines/classical.py)** solvers (Track-A OE + Lean rule BFS) cleanly solve shallow `cost == 0` identities, `Not (Eq ...)`, `And`/`Iff`, and `ite`+fold to bootstrap disjoint training generators while preserving the strict zero-LLM-distillation claim.

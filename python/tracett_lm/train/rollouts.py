@@ -375,7 +375,13 @@ class _EpisodeTracker:
                     return idx
         return None
 
-    def finalize(self, *, max_turns: int, backend: str = "track_a") -> EpisodeRollout:
+    def finalize(
+        self,
+        *,
+        max_turns: int,
+        backend: str = "track_a",
+        dup_ban_penalty: float = 0.12,
+    ) -> EpisodeRollout:
         succeeded = bool(self.session.succeeded)
         ep = EpisodeRollout(
             problem_id=self.problem_id,
@@ -395,7 +401,9 @@ class _EpisodeTracker:
             tracked_axiom_count=int(self.session.tracked_axiom_count),
             final_snapshot=self.session.snapshot_text(),
         )
-        ep.reward = compute_episode_reward(ep, max_turns=max_turns, backend=backend)
+        ep.reward = compute_episode_reward(
+            ep, max_turns=max_turns, backend=backend, dup_ban_penalty=dup_ban_penalty
+        )
         return ep
 
 
@@ -404,27 +412,37 @@ def compute_episode_reward(
     *,
     max_turns: int = 24,
     backend: str = "track_a",
+    dup_ban_penalty: float = 0.12,
 ) -> float:
     """Domain-aware verifiable reward (Spec Section 7).
 
     - Track A (`backend="track_a"`): Zero O_SMT penalty on opaque BV leaf goals (sole v1.0 prover).
-    - Track B (`backend="lean"`): Zero O_SMT penalty on state-space invariant families
-      (`reach_invariants`, `ood_reach_*`, `tb_r1_reach_*`, `StateSpace.*`); heavy penalty
-      on tracked `O_SMT` axioms in pure inductive/propositional families so the policy learns
-      genuine `IND`/`RW`/`UNFOLD`/`TRY` Lean kernel proofs instead of oracle shortcuts.
+    - Track B (`backend="lean"`): Zero O_SMT penalty on state-space invariant & Int-algebra families
+      (`reach_invariants`, `ood_reach_*`, `tb_r1_reach_*`, `StateSpace.*`, `int_algebra_smt`,
+      `miniF2F.Algebra`); heavy penalty on tracked `O_SMT` axioms in pure inductive/propositional
+      families so the policy learns genuine `IND`/`RW`/`UNFOLD`/`TRY` Lean kernel proofs.
     - Clean solves always earn >= recovered solves (preventing fake-mistake hacking),
-      while failed episodes penalize repeated identical BANs and unforced BACK thrashing.
+      while repeated identical BANs receive an explicit anti-repetition penalty (`dup_ban_penalty`).
     """
+    dup_pen = max(0.0, float(dup_ban_penalty))
     if ep.succeeded:
         if backend == "lean" and ep.tracked_axiom_count > 0:
             fam_l = ep.family.lower()
-            allow_smt = ("reach" in fam_l) or ("statespace" in fam_l) or ("inv" in fam_l)
+            allow_smt = (
+                ("reach" in fam_l)
+                or ("statespace" in fam_l)
+                or ("inv" in fam_l)
+                or ("algebra" in fam_l)
+                or ("int_smt" in fam_l)
+                or ("minif2f" in fam_l)
+            )
             if not allow_smt:
                 return max(0.0, 0.15 - 0.10 * float(ep.tracked_axiom_count))
         brevity = 0.10 * max(0.0, 1.0 - max(0, len(ep.turns) - 4) / float(max(1, max_turns)))
-        return 1.0 + brevity
-    # Failed episode shaping: penalize repeating banned proposals & unforced rollbacks
-    penalty = 0.05 * min(ep.dup_ban_count, 4) + 0.02 * min(ep.unforced_back_count, 4)
+        solve_dup_pen = min(0.15, (dup_pen / 3.0) * float(min(ep.dup_ban_count, 4)))
+        return 1.0 + brevity - solve_dup_pen
+    # Failed episode shaping: explicit penalty on repeating banned proposals & unforced rollbacks
+    penalty = dup_pen * float(min(ep.dup_ban_count, 6)) + 0.02 * float(min(ep.unforced_back_count, 4))
     return -penalty
 
 
@@ -469,6 +487,7 @@ def collect_batched_rollouts(
     smt_timeout_ms: int = 3000,
     backend: str = "track_a",
     wit_policy: str = "all",
+    dup_ban_penalty: float = 0.12,
 ) -> list[list[EpisodeRollout]]:
     """Collect `group_size` rollouts per problem using batched left-padded KV-cache decoding.
 
@@ -611,7 +630,9 @@ def collect_batched_rollouts(
     idx = 0
     for _ in problems:
         group = [
-            trackers[idx + g].finalize(max_turns=max_turns, backend=backend)
+            trackers[idx + g].finalize(
+                max_turns=max_turns, backend=backend, dup_ban_penalty=dup_ban_penalty
+            )
             for g in range(group_size)
         ]
         idx += group_size

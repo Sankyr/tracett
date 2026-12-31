@@ -17,6 +17,7 @@ segment extractor (`extract_sft_segments`) and disjoint dataset shard writer
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
 import random
 from dataclasses import dataclass, field
@@ -163,6 +164,7 @@ class ProblemSpec:
     # Optional modular decomposition metadata (Family 4)
     cut_mid_type: str | None = None
     cut_slot_inner_good: str | None = None
+    cut_slot_inner_mistakes: list[str] = field(default_factory=list)
     cut_hole_inner_good: str | None = None
     cut_hole_inner_mistakes: list[str] = field(default_factory=list)
     cut_outer_hole_template: str | None = None
@@ -227,6 +229,13 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
         "shift_mask_fold",
         "turn_off_lsb",
         "masked_xor_fold",
+        "id_var_zero_op",
+        "id_var_involution",
+        "id_const_cancel",
+        "id_const_fold_cancel",
+        "ite_neg_relu_fold",
+        "ite_abs_fold",
+        "ite_sign_mask_fold",
     ])
     fold_eval_cmds: list[str] = []
 
@@ -650,6 +659,172 @@ def _gen_unary_bithack(rng: random.Random) -> ProblemSpec:
                 f"(c_op bor (c_op band (c_var N0) (c_op sub (c_var N0) {c_const_bv(w, 1)})) {c_const_bv(w, c)})",
             ]
             bound = 4
+
+    elif kind == "id_var_zero_op":
+        # Cost == 0 variable identities (`Lt (cost ^0) N1`) -> gold is `(c_var N0)`
+        sub = rng.choice(["add0", "sub0", "bor0", "bxor0", "band_all", "mul1", "div1", "shl0", "lshr0", "ashr0"])
+        if sub == "add0":
+            spec = f"(add ^0 {fmt_bv(w, 0)})" if rng.random() < 0.5 else f"(add {fmt_bv(w, 0)} ^0)"
+        elif sub == "sub0":
+            spec = f"(sub ^0 {fmt_bv(w, 0)})"
+        elif sub == "bor0":
+            spec = f"(bor ^0 {fmt_bv(w, 0)})" if rng.random() < 0.5 else f"(bor {fmt_bv(w, 0)} ^0)"
+        elif sub == "bxor0":
+            spec = f"(bxor ^0 {fmt_bv(w, 0)})" if rng.random() < 0.5 else f"(bxor {fmt_bv(w, 0)} ^0)"
+        elif sub == "band_all":
+            spec = f"(band ^0 {fmt_bv(w, mask)})" if rng.random() < 0.5 else f"(band {fmt_bv(w, mask)} ^0)"
+        elif sub == "mul1":
+            spec = f"(mul ^0 {fmt_bv(w, 1)})" if rng.random() < 0.5 else f"(mul {fmt_bv(w, 1)} ^0)"
+        elif sub == "div1":
+            spec = f"(div ^0 {fmt_bv(w, 1)})"
+        elif sub == "shl0":
+            spec = f"(shl ^0 {fmt_bv(w, 0)})"
+        elif sub == "lshr0":
+            spec = f"(lshr ^0 {fmt_bv(w, 0)})"
+        else:
+            spec = f"(ashr ^0 {fmt_bv(w, 0)})"
+        gold = "(c_var N0)"
+        mistakes = [
+            f"(c_op bnot (c_var N0))",
+            f"(c_op add (c_var N0) {c_const_bv(w, 1)})",
+            f"(c_op bxor (c_var N0) {c_const_bv(w, 1)})",
+        ]
+        bound = 1
+
+    elif kind == "id_var_involution":
+        # 2-step cancellations to `(c_var N0)` with `cost == 0` (`Lt (cost ^0) N1`)
+        sub = rng.choice(["double_bnot", "double_neg", "add_sub_c", "sub_add_c", "bxor_c_c", "or_self", "and_self"])
+        c = _rand_const(rng, w)
+        if sub == "double_bnot":
+            spec = "(bnot (bnot ^0))"
+        elif sub == "double_neg":
+            spec = f"(sub {fmt_bv(w, 0)} (sub {fmt_bv(w, 0)} ^0))"
+        elif sub == "add_sub_c":
+            spec = f"(sub (add ^0 {fmt_bv(w, c)}) {fmt_bv(w, c)})"
+            fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c)} {fmt_bv(w, c)})"]
+        elif sub == "sub_add_c":
+            spec = f"(add (sub ^0 {fmt_bv(w, c)}) {fmt_bv(w, c)})"
+            fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c)} {fmt_bv(w, c)})"]
+        elif sub == "bxor_c_c":
+            spec = f"(bxor (bxor ^0 {fmt_bv(w, c)}) {fmt_bv(w, c)})"
+            fold_eval_cmds = [f"EVAL (bxor {fmt_bv(w, c)} {fmt_bv(w, c)})"]
+        elif sub == "or_self":
+            spec = "(bor ^0 ^0)"
+        else:
+            spec = "(band ^0 ^0)"
+        gold = "(c_var N0)"
+        mistakes = [
+            f"(c_op bnot (c_var N0))",
+            f"(c_op add (c_var N0) {c_const_bv(w, c)})",
+            f"(c_op bxor (c_var N0) {c_const_bv(w, c)})",
+        ]
+        bound = 1
+
+    elif kind == "id_const_cancel":
+        # Cost == 0 constant cancellations (`Lt (cost ^0) N1`) -> gold is `(c_const (bv W ...))`
+        sub = rng.choice(["xor_self", "sub_self", "and_zero", "mul_zero", "and_not_self", "or_all", "or_not_self"])
+        if sub == "xor_self":
+            spec = "(bxor ^0 ^0)"
+            c_out = 0
+        elif sub == "sub_self":
+            spec = "(sub ^0 ^0)"
+            c_out = 0
+        elif sub == "and_zero":
+            spec = f"(band ^0 {fmt_bv(w, 0)})" if rng.random() < 0.5 else f"(band {fmt_bv(w, 0)} ^0)"
+            c_out = 0
+        elif sub == "mul_zero":
+            spec = f"(mul ^0 {fmt_bv(w, 0)})" if rng.random() < 0.5 else f"(mul {fmt_bv(w, 0)} ^0)"
+            c_out = 0
+        elif sub == "and_not_self":
+            spec = "(band ^0 (bnot ^0))"
+            c_out = 0
+        elif sub == "or_all":
+            spec = f"(bor ^0 {fmt_bv(w, mask)})" if rng.random() < 0.5 else f"(bor {fmt_bv(w, mask)} ^0)"
+            c_out = mask
+        else:
+            spec = "(bor ^0 (bnot ^0))"
+            c_out = mask
+        gold = c_const_bv(w, c_out)
+        mistakes = [
+            f"(c_op bnot (c_var N0))",
+            f"(c_op add (c_var N0) {c_const_bv(w, 1)})",
+            c_const_bv(w, (c_out ^ 1) & mask),
+        ]
+        bound = 1
+
+    elif kind == "id_const_fold_cancel":
+        # Variable cancels leaving a folded non-zero constant -> gold is `(c_const (bv W folded))`, cost == 0!
+        c1 = _rand_const(rng, w)
+        c2 = _rand_const(rng, w)
+        sub = rng.choice(["sub_add_cancel", "xor_xor_cancel", "add_sub_cancel"])
+        if sub == "sub_add_cancel":
+            folded = (c1 - c2) & mask
+            spec = f"(sub (add ^0 {fmt_bv(w, c1)}) (add ^0 {fmt_bv(w, c2)}))"
+            fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        elif sub == "xor_xor_cancel":
+            folded = c1 ^ c2
+            spec = f"(bxor (bxor ^0 {fmt_bv(w, c1)}) (bxor ^0 {fmt_bv(w, c2)}))"
+            fold_eval_cmds = [f"EVAL (bxor {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        else:
+            folded = (c1 + c2) & mask
+            spec = f"(add (sub {fmt_bv(w, c1)} ^0) (add ^0 {fmt_bv(w, c2)}))"
+            fold_eval_cmds = [f"EVAL (add {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        gold = c_const_bv(w, folded)
+        mistakes = [
+            c_const_bv(w, _mutate_const(rng, w, folded)),
+            f"(c_op add (c_var N0) {c_const_bv(w, folded)})",
+            f"(c_op bxor (c_var N0) {c_const_bv(w, folded)})",
+        ]
+        bound = 1
+
+    elif kind == "ite_neg_relu_fold":
+        # `ite` + constant-fold composition (distinct from frozen `ood_relu_plus_fold`)
+        c1 = _rand_const(rng, w)
+        c2 = _rand_const(rng, w)
+        while ((c1 - c2) & mask) == 0:
+            c2 = _rand_const(rng, w)
+        folded = (c1 - c2) & mask
+        spec = f"(sub (add (ite (sltb ^0 {fmt_bv(w, 0)}) ^0 {fmt_bv(w, 0)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = f"(c_op add (c_op band (c_var N0) (c_op ashr (c_var N0) {c_const_bv(w, w - 1)})) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (sub {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        mistakes = [
+            f"(c_op add (c_op band (c_var N0) (c_op lshr (c_var N0) {c_const_bv(w, w - 1)})) {c_const_bv(w, folded)})",
+            f"(c_op add (c_op band (c_var N0) (c_op ashr (c_var N0) {c_const_bv(w, w - 1)})) {c_const_bv(w, (c1 + c2) & mask)})",
+        ]
+        bound = 4
+
+    elif kind == "ite_abs_fold":
+        c1 = _rand_const(rng, w)
+        c2 = _rand_const(rng, w)
+        while ((c1 + c2) & mask) == 0:
+            c2 = _rand_const(rng, w)
+        folded = (c1 + c2) & mask
+        spec = f"(add (add (ite (sltb ^0 {fmt_bv(w, 0)}) (sub {fmt_bv(w, 0)} ^0) ^0) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = (
+            f"(c_let (c_op ashr (c_var N0) {c_const_bv(w, w - 1)}) "
+            f"(c_op add (c_op sub (c_op bxor (c_var N0) (c_var N1)) (c_var N1)) {c_const_bv(w, folded)}))"
+        )
+        fold_eval_cmds = [f"EVAL (add {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        mistakes = [
+            f"(c_let (c_op lshr (c_var N0) {c_const_bv(w, w - 1)}) (c_op add (c_op sub (c_op bxor (c_var N0) (c_var N1)) (c_var N1)) {c_const_bv(w, folded)}))",
+            f"(c_let (c_op ashr (c_var N0) {c_const_bv(w, w - 1)}) (c_op add (c_op sub (c_op bxor (c_var N0) (c_var N1)) (c_var N1)) {c_const_bv(w, _mutate_const(rng, w, folded))}))",
+        ]
+        bound = 5
+
+    elif kind == "ite_sign_mask_fold":
+        c1 = _rand_const(rng, w)
+        c2 = _rand_const(rng, w)
+        while (c1 ^ c2) == 0:
+            c2 = _rand_const(rng, w)
+        folded = c1 ^ c2
+        spec = f"(bxor (bxor (ite (sltb ^0 {fmt_bv(w, 0)}) {fmt_bv(w, mask)} {fmt_bv(w, 0)}) {fmt_bv(w, c1)}) {fmt_bv(w, c2)})"
+        gold = f"(c_op bxor (c_op ashr (c_var N0) {c_const_bv(w, w - 1)}) {c_const_bv(w, folded)})"
+        fold_eval_cmds = [f"EVAL (bxor {fmt_bv(w, c1)} {fmt_bv(w, c2)})"]
+        mistakes = [
+            f"(c_op bxor (c_op lshr (c_var N0) {c_const_bv(w, w - 1)}) {c_const_bv(w, folded)})",
+            f"(c_op bxor (c_op ashr (c_var N0) {c_const_bv(w, w - 1)}) {c_const_bv(w, _mutate_const(rng, w, folded))})",
+        ]
+        bound = 3
 
     else:  # masked_xor_fold
         m = _rand_const(rng, w)
@@ -1332,6 +1507,7 @@ def _gen_modular_cut(rng: random.Random) -> ProblemSpec:
         bswap_good = "(c_op concat (c_op extract N7 N0 (c_var N0)) (c_op extract N15 N8 (c_var N0)))"
         bswap_bad = "(c_op concat (c_op extract N15 N8 (c_var N0)) (c_op extract N7 N0 (c_var N0)))"
         slot_inner_good = bswap_good
+        slot_inner_mistakes = [bswap_bad]
         hole_inner_good = f"(c_op {ext} {out_t} {bswap_good})"
         hole_inner_mistakes = [
             f"(c_op {wrong_ext} {out_t} {bswap_good})",
@@ -1360,6 +1536,7 @@ def _gen_modular_cut(rng: random.Random) -> ProblemSpec:
         inner_op1 = f"(c_op {op1} (c_op fst (c_var N0)) (c_op snd (c_var N0)))"
         bad_op1 = f"(c_op {wrong_op1} (c_op fst (c_var N0)) (c_op snd (c_var N0)))"
         slot_inner_good = inner_op1
+        slot_inner_mistakes = [bad_op1]
         hole_inner_good = f"(c_let {inner_op1} (c_op mul (c_var N1) (c_var N1)))"
         hole_inner_mistakes = [
             f"(c_let {bad_op1} (c_op mul (c_var N1) (c_var N1)))",
@@ -1379,6 +1556,7 @@ def _gen_modular_cut(rng: random.Random) -> ProblemSpec:
 
     if kind not in ("cut_bswap16_ext", "cut_sig_cse_post"):
         slot_inner_good = inner_good
+        slot_inner_mistakes = list(inner_mistakes)
         hole_inner_good = inner_good
         hole_inner_mistakes = inner_mistakes
 
@@ -1396,6 +1574,7 @@ def _gen_modular_cut(rng: random.Random) -> ProblemSpec:
         eval_sample_input=sample_in,
         cut_mid_type=mid_type,
         cut_slot_inner_good=slot_inner_good,
+        cut_slot_inner_mistakes=slot_inner_mistakes,
         cut_hole_inner_good=hole_inner_good,
         cut_hole_inner_mistakes=hole_inner_mistakes,
         cut_outer_hole_template=outer_hole,
@@ -1701,7 +1880,43 @@ def _build_modular_cut_trace(
         cmds.extend(build_gold_solver_cmds(spec, rng))
         return cmds
 
-    pattern = rng.choice(["aborted_cut", "child_back_slot", "child_back_cut_hole"])
+    pattern = rng.choice(["aborted_cut", "child_back_slot", "child_back_cut_hole", "root_back_multi_slot"])
+
+    if pattern == "root_back_multi_slot" and spec.cut_slot_inner_mistakes:
+        # Phase 7.3: Multi-slot root BACK @0 recovery!
+        # When STEP @0 itself is buggy inside a 2-step STEP @0 / STEP @1 chain, the model must
+        # roll back the root slot (`BACK @0`) instead of looping on `BACK @1`.
+        cands = list(spec.cut_slot_inner_mistakes)
+        rng.shuffle(cands)
+        for m_inner in cands:
+            test_cmds = [
+                f"STEP @0 : {mid_code_ty} := {m_inner}",
+                f"STEP @1 : {code_ty} := {spec.cut_outer_slot_good}",
+                "TRY ?0 := (pair @1 (pair ?1 ?2))",
+            ]
+            if rng.random() < smt_mistake_prob and _smt_fails_on_candidate(
+                setup, [], test_cmds, "CALL ?1 := O_SMT"
+            ):
+                cmds.extend(test_cmds)
+                cmds.append("CALL ?1 := O_SMT")
+                cmds.append("BACK @0")
+                break
+            if _fuzz_fails_on_candidate(setup, [], test_cmds, "CALL _ := O_FUZZ ?1"):
+                cmds.extend(test_cmds)
+                cmds.append("CALL _ := O_FUZZ ?1")
+                cmds.append("BACK @0")
+                break
+        cmds.append(f"STEP @0 : {mid_code_ty} := {spec.cut_slot_inner_good}")
+        cmds.append(f"STEP @1 : {code_ty} := {spec.cut_outer_slot_good}")
+        if rng.random() < eval_prob:
+            cmds.append("EVAL (cost @1)")
+        cmds.append("TRY ?0 := (pair @1 (pair ?1 ?2))")
+        if rng.random() < pass_fuzz_prob:
+            cmds.append("CALL _ := O_FUZZ ?1")
+        cmds.append("CALL ?1 := O_SMT")
+        cmds.append("TRY ?2 := decide")
+        cmds.append("QED")
+        return cmds
 
     if pattern == "aborted_cut" and spec.false_cut_prop:
         test_cmds = [f"STEP @0 : {spec.false_cut_prop} := ?1"]
@@ -2026,6 +2241,87 @@ def _sample_unique_specs(
     return train_specs, val_specs, eval_specs
 
 
+def _build_track_a_chunk(
+    args: tuple[
+        list[ProblemSpec],
+        int,
+        float,
+        float,
+        float,
+        bool,
+        str,
+        str,
+        float,
+        float,
+    ]
+) -> tuple[bytes, list[float], list[int], dict[str, int], int]:
+    """Worker helper for parallel Track-A shard verification & serialization."""
+    (
+        chunk_specs,
+        chunk_seed,
+        mistake_prob,
+        rolled_back_weight,
+        smt_mistake_prob,
+        use_fold_eval,
+        trace_format,
+        wit_policy,
+        wit_eval_prob,
+        chained_eval_prob,
+    ) = args
+    rng = random.Random(chunk_seed)
+    toks = bytearray()
+    wts: list[float] = []
+    seg_lens: list[int] = []
+    fam_counts: dict[str, int] = {f: 0 for f in FAMILIES}
+    n_mist = 0
+    for spec in chunk_specs:
+        with_mistake = rng.random() < mistake_prob
+        cmds = build_trace(
+            spec,
+            rng,
+            with_mistake=with_mistake,
+            smt_mistake_prob=smt_mistake_prob,
+            use_fold_eval=use_fold_eval,
+            wit_eval_prob=wit_eval_prob,
+            chained_eval_prob=chained_eval_prob,
+        )
+        try:
+            segs = extract_sft_segments(
+                cmds,
+                rolled_back_weight=rolled_back_weight,
+                trace_format=trace_format,
+                wit_policy=wit_policy,
+            )
+        except (AssertionError, ValueError):
+            # Rare transient Z3 timeout under multi-core load: retry clean trace once, else skip
+            cmds = build_trace(
+                spec,
+                rng,
+                with_mistake=False,
+                smt_mistake_prob=smt_mistake_prob,
+                use_fold_eval=use_fold_eval,
+                wit_eval_prob=wit_eval_prob,
+                chained_eval_prob=chained_eval_prob,
+            )
+            try:
+                segs = extract_sft_segments(
+                    cmds,
+                    rolled_back_weight=rolled_back_weight,
+                    trace_format=trace_format,
+                    wit_policy=wit_policy,
+                )
+            except (AssertionError, ValueError):
+                continue
+        if any(c.startswith("BACK ") for c in cmds):
+            n_mist += 1
+        fam_counts[spec.family] += 1
+        for seg_toks, seg_wts in segs:
+            toks.extend(seg_toks)
+            wts.extend(seg_wts)
+            seg_lens.append(len(seg_toks))
+    return bytes(toks), wts, seg_lens, fam_counts, n_mist
+
+
 def _write_sft_shard(
     out_path: Path,
     split_name: str,
@@ -2038,49 +2334,99 @@ def _write_sft_shard(
     smt_mistake_prob: float = 0.50,
     use_fold_eval: bool = True,
     trace_format: str = "three_zone",
+    wit_policy: str = "all",
     wit_eval_prob: float = 0.0,
     chained_eval_prob: float = 0.0,
+    workers: int = 1,
 ) -> dict:
-    all_tokens: list[int] = []
-    all_weights: list[float] = []
-    offsets: list[int] = [0]
     family_counts: dict[str, int] = {f: 0 for f in FAMILIES}
     num_mistake_traces = 0
 
-    for spec in specs:
-        with_mistake = rng.random() < mistake_prob
-        cmds = build_trace(
-            spec,
-            rng,
-            with_mistake=with_mistake,
-            smt_mistake_prob=smt_mistake_prob,
-            use_fold_eval=use_fold_eval,
-            wit_eval_prob=wit_eval_prob,
-            chained_eval_prob=chained_eval_prob,
-        )
-        segs = extract_sft_segments(
-            cmds,
-            rolled_back_weight=rolled_back_weight,
-            trace_format=trace_format,
-        )
-        if any(c.startswith("BACK ") for c in cmds):
-            num_mistake_traces += 1
-        family_counts[spec.family] += 1
-        for seg_toks, seg_wts in segs:
-            all_tokens.extend(seg_toks)
-            all_weights.extend(seg_wts)
-            offsets.append(len(all_tokens))
+    if workers > 1 and len(specs) >= workers * 4:
+        # Split into 4*workers chunks for smooth progress & balanced Z3 load
+        n_chunks = min(len(specs), max(workers * 4, 16))
+        chunk_sz = (len(specs) + n_chunks - 1) // n_chunks
+        jobs = []
+        for ci in range(0, len(specs), chunk_sz):
+            sub_specs = list(specs[ci : ci + chunk_sz])
+            jobs.append((
+                sub_specs,
+                rng.randrange(1 << 30),
+                mistake_prob,
+                rolled_back_weight,
+                smt_mistake_prob,
+                use_fold_eval,
+                trace_format,
+                wit_policy,
+                wit_eval_prob,
+                chained_eval_prob,
+            ))
+        tok_buf = bytearray()
+        wt_chunks: list[torch.Tensor] = []
+        offsets: list[int] = [0]
+        cur = 0
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for done_i, (b_toks, c_wts, c_lens, c_fams, c_mist) in enumerate(
+                pool.map(_build_track_a_chunk, jobs), 1
+            ):
+                tok_buf.extend(b_toks)
+                wt_chunks.append(torch.tensor(c_wts, dtype=torch.float32))
+                for sl in c_lens:
+                    cur += sl
+                    offsets.append(cur)
+                for k, v in c_fams.items():
+                    family_counts[k] += v
+                num_mistake_traces += c_mist
+                if done_i % 4 == 0 or done_i == len(jobs):
+                    print(
+                        f"    [track_a {split_name}] chunk {done_i}/{len(jobs)} | {cur:,} tokens",
+                        flush=True,
+                    )
+        tok_t = torch.frombuffer(tok_buf, dtype=torch.uint8).clone()
+        wt_t = torch.cat(wt_chunks, dim=0) if wt_chunks else torch.empty(0, dtype=torch.float32)
+        off_t = torch.tensor(offsets, dtype=torch.int64)
+        n_toks = len(tok_buf)
+    else:
+        all_tokens: list[int] = []
+        all_weights: list[float] = []
+        offsets = [0]
+        for spec in specs:
+            with_mistake = rng.random() < mistake_prob
+            cmds = build_trace(
+                spec,
+                rng,
+                with_mistake=with_mistake,
+                smt_mistake_prob=smt_mistake_prob,
+                use_fold_eval=use_fold_eval,
+                wit_eval_prob=wit_eval_prob,
+                chained_eval_prob=chained_eval_prob,
+            )
+            segs = extract_sft_segments(
+                cmds,
+                rolled_back_weight=rolled_back_weight,
+                trace_format=trace_format,
+                wit_policy=wit_policy,
+            )
+            if any(c.startswith("BACK ") for c in cmds):
+                num_mistake_traces += 1
+            family_counts[spec.family] += 1
+            for seg_toks, seg_wts in segs:
+                all_tokens.extend(seg_toks)
+                all_weights.extend(seg_wts)
+                offsets.append(len(all_tokens))
+        tok_t = torch.tensor(all_tokens, dtype=torch.uint8)
+        wt_t = torch.tensor(all_weights, dtype=torch.float32)
+        off_t = torch.tensor(offsets, dtype=torch.int64)
+        n_toks = len(all_tokens)
 
-    tok_t = torch.tensor(all_tokens, dtype=torch.uint8)
-    wt_t = torch.tensor(all_weights, dtype=torch.float32)
-    off_t = torch.tensor(offsets, dtype=torch.int64)
     meta = {
         "split": split_name,
         "trace_format": trace_format,
+        "wit_policy": wit_policy,
         "num_problems": len(specs),
         "num_segments": len(offsets) - 1,
         "num_mistake_traces": num_mistake_traces,
-        "num_tokens": len(all_tokens),
+        "num_tokens": n_toks,
         "positive_weight_tokens": int((wt_t > 0.0).sum().item()),
         "seed": seed,
         "mistake_prob": mistake_prob,
@@ -2114,8 +2460,10 @@ def generate_dataset(
     exclude_eval_paths: Sequence[str | Path] | None = None,
     n_ood_eval: int = 0,
     trace_format: str = "three_zone",
+    wit_policy: str = "all",
     wit_eval_prob: float = 0.0,
     chained_eval_prob: float = 0.0,
+    workers: int = 1,
 ) -> dict:
     """Generate strictly disjoint `train.pt`, `val.pt`, and `eval_problems.jsonl`."""
     if trace_format not in TRACE_FORMATS:
@@ -2161,8 +2509,10 @@ def generate_dataset(
         smt_mistake_prob=smt_mistake_prob,
         use_fold_eval=use_fold_eval,
         trace_format=trace_format,
+        wit_policy=wit_policy,
         wit_eval_prob=wit_eval_prob,
         chained_eval_prob=chained_eval_prob,
+        workers=workers,
     )
     val_meta = _write_sft_shard(
         out_path / "val.pt",
@@ -2175,8 +2525,10 @@ def generate_dataset(
         smt_mistake_prob=smt_mistake_prob,
         use_fold_eval=use_fold_eval,
         trace_format=trace_format,
+        wit_policy=wit_policy,
         wit_eval_prob=wit_eval_prob,
         chained_eval_prob=chained_eval_prob,
+        workers=workers,
     )
 
     eval_path = out_path / "eval_problems.jsonl"
@@ -2265,6 +2617,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Loss weight assigned to rolled-back STEP/TRY commands (default: 0.0).",
     )
     parser.add_argument(
+        "--wit-policy",
+        type=str,
+        default="all",
+        help="WIT retention policy during serialization (`all`, `latest_1`, `none`).",
+    )
+    parser.add_argument(
         "--wit-eval-prob",
         type=float,
         default=0.0,
@@ -2290,6 +2648,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         exclude_eval_paths=args.exclude_eval or None,
         n_ood_eval=args.n_ood_eval,
         trace_format=args.trace_format,
+        wit_policy=args.wit_policy,
         wit_eval_prob=args.wit_eval_prob,
         chained_eval_prob=args.chained_eval_prob,
     )

@@ -54,6 +54,10 @@ TRACK_B_V2_FAMILIES: tuple[str, ...] = TRACK_B_FAMILIES + (
     "list_map_fold_rev",
 )
 
+TRACK_B_V3_FAMILIES: tuple[str, ...] = TRACK_B_V2_FAMILIES + (
+    "int_algebra_smt",
+)
+
 TRACK_B_OOD_TEMPLATES: tuple[str, ...] = (
     "ood_double_unfold_nat",
     "ood_nat_nested_add_zero",
@@ -103,6 +107,14 @@ class TrackBProblemSpec:
 # Helpers for De Bruijn Shifting inside Surface Strings
 # ============================================================================
 
+def _fmt_hole(h: int) -> str:
+    return f"?{h}" if h < 16 else f"?+{fmt_nat(h)}"
+
+
+def _fmt_ctx(c: int) -> str:
+    return f"${c}" if c < 16 else f"$+{fmt_nat(c)}"
+
+
 def _wrap_pi_props(n_props: int, body: str) -> str:
     cur = body
     for _ in range(n_props):
@@ -133,6 +145,8 @@ def _gen_prop_logic(rng: random.Random) -> TrackBProblemSpec:
         "contrapositive_chain",
         "or_not_elim",
         "dne_contrapositive",
+        "prop_4var_cases",
+        "and_elim_proj_clean",
     ])
 
     # Optionally build a compound Prop atom from extra quantified vars to guarantee huge uniqueness
@@ -385,6 +399,127 @@ def _gen_prop_logic(rng: random.Random) -> TrackBProblemSpec:
         ]
         return TrackBProblemSpec("prop_logic", kind, [goal_cmd], gold, [])
 
+    if kind == "prop_4var_cases":
+        # 4-variable Prop case splits (distinct from frozen `ood_prop_four_var_cases`)
+        if rng.random() < 0.50:
+            # ∀ P0..P3, permuted[(-> A D), (-> B D), (-> C D), (Or (Or A B) C)] -> D
+            n_vars = 4
+            a_i, b_i, c_i, d_i = rng.sample(range(n_vars), 4)
+            a, b, c, d = (_var(i, n_vars) for i in (a_i, b_i, c_i, d_i))
+            tagged = [
+                ("fa", f"(-> {a} {d})"),
+                ("fb", f"(-> {b} {d})"),
+                ("fc", f"(-> {c} {d})"),
+                ("or3", f"(Or (Or {a} {b}) {c})"),
+            ]
+            rng.shuffle(tagged)
+            pos = {tag: n_vars + i for i, (tag, _) in enumerate(tagged)}
+            goal_cmd = f"GOAL ?0 : {_wrap_pi_props(n_vars, _wrap_arrows([p for _, p in tagged], d))}"
+            n_intros = n_vars + 4
+            h0 = n_intros
+            # IND $or3 -> ?(h0+1) [$n: Or A B], ?(h0+2) [$n: C]
+            # IND $n on ?(h0+1) -> ?(h0+3) [$(n+1): A], ?(h0+4) [$(n+1): B]
+            gold = ["INTRO"] * n_intros + [
+                f"IND {_fmt_ctx(pos['or3'])}",
+                f"IND {_fmt_ctx(n_intros)}",
+                f"TRY {_fmt_hole(h0 + 3)} := ({_fmt_ctx(pos['fa'])} {_fmt_ctx(n_intros + 1)})",
+                f"TRY {_fmt_hole(h0 + 4)} := ({_fmt_ctx(pos['fb'])} {_fmt_ctx(n_intros + 1)})",
+                f"TRY {_fmt_hole(h0 + 2)} := ({_fmt_ctx(pos['fc'])} {_fmt_ctx(n_intros)})",
+                "QED",
+            ]
+            return TrackBProblemSpec("prop_logic", kind, [goal_cmd], gold, [])
+        else:
+            # ∀ P0..P(m-1), (And (Or A B) (Or C D)) -> (Or (And A C) (Or (And A D) (Or (And B C) (And B D))))
+            n_vars = rng.randint(4, 5)
+            a_i, b_i, c_i, d_i = rng.sample(range(n_vars), 4)
+            a, b, c, d = (_var(i, n_vars) for i in (a_i, b_i, c_i, d_i))
+            prems = [f"(And (Or {a} {b}) (Or {c} {d}))"]
+            concl = f"(Or (And {a} {c}) (Or (And {a} {d}) (Or (And {b} {c}) (And {b} {d}))))"
+            goal_cmd = f"GOAL ?0 : {_wrap_pi_props(n_vars, _wrap_arrows(prems, concl))}"
+            n_intros = n_vars + 1
+            h0 = n_intros
+            # IND $(n-1) -> ?(h0+1) [$n: Or A B, $(n+1): Or C D]
+            # IND $n -> ?(h0+2) [$(n+2): A], ?(h0+3) [$(n+2): B]
+            # On ?(h0+2): IND $(n+1) -> ?(h0+4) [$(n+3): C], ?(h0+5) [$(n+3): D]
+            # On ?(h0+3): IND $(n+1) -> ?(h0+6) [$(n+3): C], ?(h0+7) [$(n+3): D]
+            gold = ["INTRO"] * n_intros + [
+                f"IND {_fmt_ctx(n_intros - 1)}",
+                f"IND {_fmt_ctx(n_intros)}",
+                f"IND {_fmt_ctx(n_intros + 1)}",
+                f"TRY {_fmt_hole(h0 + 4)} := (inl (pair {_fmt_ctx(n_intros + 2)} {_fmt_ctx(n_intros + 3)}))",
+                f"TRY {_fmt_hole(h0 + 5)} := (inr (inl (pair {_fmt_ctx(n_intros + 2)} {_fmt_ctx(n_intros + 3)})))",
+                f"IND {_fmt_ctx(n_intros + 1)}",
+                f"TRY {_fmt_hole(h0 + 6)} := (inr (inr (inl (pair {_fmt_ctx(n_intros + 2)} {_fmt_ctx(n_intros + 3)}))))",
+                f"TRY {_fmt_hole(h0 + 7)} := (inr (inr (inr (pair {_fmt_ctx(n_intros + 2)} {_fmt_ctx(n_intros + 3)}))))",
+                "QED",
+            ]
+            return TrackBProblemSpec("prop_logic", kind, [goal_cmd], gold, [])
+
+    if kind == "and_elim_proj_clean":
+        # Safe `And` / `Iff` elimination via `IND` using introduced binders directly (no invalid `fst`/`snd` after `IND`!)
+        sub = rng.choice(["and3_rev", "and_comm_pad", "iff_mp_ind", "iff_mpr_ind"])
+        if sub == "and3_rev":
+            n_vars = rng.randint(3, 5)
+            a_i, b_i, c_i = rng.sample(range(n_vars), 3)
+            a, b, c = _var(a_i, n_vars), _var(b_i, n_vars), _var(c_i, n_vars)
+            n_dum = rng.randint(0, 1)
+            prems = ([_var(rng.randrange(n_vars), n_vars)] if n_dum else []) + [f"(And (And {a} {b}) {c})"]
+            goal_cmd = f"GOAL ?0 : {_wrap_pi_props(n_vars, _wrap_arrows(prems, f'(And {c} (And {b} {a}))'))}"
+            n_intros = n_vars + len(prems)
+            h0 = n_intros
+            # IND $(n-1) -> ?(h0+1) [$n: And A B, $(n+1): C]
+            # IND $n -> ?(h0+2) [$(n+2): A, $(n+3): B]
+            gold = ["INTRO"] * n_intros + [
+                f"IND ${n_intros - 1}",
+                f"IND ${n_intros}",
+                f"TRY ?{h0 + 2} := (pair ${n_intros + 1} (pair ${n_intros + 3} ${n_intros + 2}))",
+                "QED",
+            ]
+            return TrackBProblemSpec("prop_logic", kind, [goal_cmd], gold, [])
+        if sub == "and_comm_pad":
+            n_vars = rng.randint(2, 5)
+            a_i, b_i = rng.sample(range(n_vars), 2)
+            a, b = _var(a_i, n_vars), _var(b_i, n_vars)
+            n_dum = rng.randint(0, 2)
+            dum = [_var(rng.randrange(n_vars), n_vars) for _ in range(n_dum)]
+            pos_and = rng.randint(0, n_dum)
+            prems = dum[:pos_and] + [f"(And {a} {b})"] + dum[pos_and:]
+            goal_cmd = f"GOAL ?0 : {_wrap_pi_props(n_vars, _wrap_arrows(prems, f'(And {b} {a})'))}"
+            n_intros = n_vars + len(prems)
+            and_ctx = n_vars + pos_and
+            h0 = n_intros
+            gold = ["INTRO"] * n_intros + [
+                f"IND ${and_ctx}",
+                f"TRY ?{h0 + 1} := (pair ${n_intros + 1} ${n_intros})",
+                "QED",
+            ]
+            return TrackBProblemSpec("prop_logic", kind, [goal_cmd], gold, [])
+        # iff_mp_ind / iff_mpr_ind: `(Iff A B) -> A -> B` or `(Iff A B) -> B -> A` solved via `IND $iff_ctx`
+        n_vars = rng.randint(2, 5)
+        a_i, b_i = rng.sample(range(n_vars), 2)
+        a, b = _var(a_i, n_vars), _var(b_i, n_vars)
+        n_dum = rng.randint(0, 1)
+        dum = [_var(rng.randrange(n_vars), n_vars) for _ in range(n_dum)]
+        if sub == "iff_mp_ind":
+            prems = dum + [f"(Iff {a} {b})", a]
+            concl = b
+            fn_offset = 0
+        else:
+            prems = dum + [f"(Iff {a} {b})", b]
+            concl = a
+            fn_offset = 1
+        goal_cmd = f"GOAL ?0 : {_wrap_pi_props(n_vars, _wrap_arrows(prems, concl))}"
+        n_intros = n_vars + len(prems)
+        iff_ctx = n_intros - 2
+        arg_ctx = n_intros - 1
+        h0 = n_intros
+        gold = ["INTRO"] * n_intros + [
+            f"IND ${iff_ctx}",
+            f"TRY ?{h0 + 1} := (${n_intros + fn_offset} ${arg_ctx})",
+            "QED",
+        ]
+        return TrackBProblemSpec("prop_logic", kind, [goal_cmd], gold, [])
+
     # dne_contrapositive: ∀ P0..P(m-1), permuted[(-> (Not B) (Not A)), A] -> B (classical `dne`!)
     n_vars = rng.randint(2, 5)
     a_i, b_i = rng.sample(range(n_vars), 2)
@@ -425,6 +560,8 @@ def _gen_nat_induction(rng: random.Random) -> TrackBProblemSpec:
         "add_assoc_3var",
         "succ_injectivity",
         "nat_discrim_add",
+        "not_eq_nat_discrim",
+        "add_succ_right_direct",
     ])
 
     if kind == "wrapped_add_zero":
@@ -626,6 +763,67 @@ def _gen_nat_induction(rng: random.Random) -> TrackBProblemSpec:
         cmds.append("QED")
         return TrackBProblemSpec("nat_induction", kind, [goal], cmds, [])
 
+    if kind == "not_eq_nat_discrim":
+        # Phase 7.3: Peeling `Not (Eq ...)` via `INTRO` before `IND $h` (zero_ne_succ / succ_ne_zero class)
+        n_extra = rng.randint(0, 2)
+        d = rng.randint(1, 3)
+        zero_left = rng.random() < 0.5
+        k = rng.randint(0, 31)
+        x_expr = "^0" if k == 0 else f"(add ^0 {fmt_nat(k)})"
+        lhs = "N0" if zero_left else _wrap_succ(x_expr, d)
+        rhs = _wrap_succ(x_expr, d) if zero_left else "N0"
+        body = f"(Not (Eq _ {lhs} {rhs}))"
+        # Wrap with 1 main Nat + n_extra outer Nat binders (e.g., extra context depth 1..3)
+        cur = f"(pi Nat {body})"
+        for _ in range(n_extra):
+            cur = f"(pi Nat {cur})"
+        goal = f"GOAL ?0 : {cur}"
+        # Total INTROs = n_extra + 1 (Nat vars) + 1 (peel Not -> Eq _ lhs rhs)
+        n_intros = n_extra + 2
+        eq_ctx = n_intros - 1
+        gold = ["INTRO"] * n_intros + [f"IND ${eq_ctx}", "QED"]
+        return TrackBProblemSpec("nat_induction", kind, [goal], gold, [])
+
+    if kind == "add_succ_right_direct":
+        # Phase 7.3: Direct `IND` + `RW $ih` habit across varied context depths
+        k = rng.randint(0, 63)
+        ks = fmt_nat(k)
+        n_extra = rng.randint(0, 1)
+        # ∀ [dummy:Nat] a b : Nat, Eq _ (add (add a (succ b)) k) (add (succ (add a b)) k)  (or k=0 with d=1..2 succ wrap)
+        if k == 0:
+            d = rng.randint(1, 2)
+            body = f"(Eq _ {_wrap_succ('(add ^1 (succ ^0))', d)} {_wrap_succ('(succ (add ^1 ^0))', d)})"
+        else:
+            body = f"(Eq _ (add (add ^1 (succ ^0)) {ks}) (add (succ (add ^1 ^0)) {ks}))"
+        cur = f"(pi Nat (pi Nat {body}))"
+        for _ in range(n_extra):
+            cur = f"(pi Nat {cur})"
+        goal = f"GOAL ?0 : {cur}"
+        n_intros = n_extra + 2
+        ind_v = n_extra  # the `a` variable
+        ih_ctx = n_intros + 1  # after IND $ind_v on Nat: $n_intros is n', $(n_intros+1) is IH
+        h_base = n_intros + 1
+        h_after_rw = n_intros + 3
+        gold = ["INTRO"] * n_intros + [
+            f"IND ${ind_v}",
+            f"TRY ?{h_base} := refl",
+            f"RW ${ih_ctx}",
+            f"TRY ?{h_after_rw} := refl",
+            "QED",
+        ]
+        wrong_v = n_extra + 1
+        mistake = ["INTRO"] * n_intros + [
+            f"IND ${wrong_v}",
+            f"TRY ?{h_base} := refl",
+            f"BACK ?{n_intros}",
+            f"IND ${ind_v}",
+            f"TRY ?{h_base} := refl",
+            f"RW ${ih_ctx}",
+            f"TRY ?{h_after_rw} := refl",
+            "QED",
+        ]
+        return TrackBProblemSpec("nat_induction", kind, [goal], gold, [mistake])
+
     # nat_discrim_add: ∀ a b : Nat, Eq _ (add (succ^d a) b) N0 -> Eq _ a k
     d = rng.randint(1, 3)
     k = rng.randint(0, 255)
@@ -650,6 +848,8 @@ def _gen_list_induction(rng: random.Random) -> TrackBProblemSpec:
         "concat_eq_nil_right",
         "cons_injectivity",
         "cons_nil_discrim",
+        "not_eq_list_discrim",
+        "cons_inj_ctx_diverse",
     ])
     elem_ty = rng.choice(["Nat", "Int", "Bool"])
     list_ty = f"(List {elem_ty})"
@@ -823,6 +1023,60 @@ def _gen_list_induction(rng: random.Random) -> TrackBProblemSpec:
                 f"(-> (Eq _ (cons ^3 ^1) (cons ^2 ^0)) (Eq _ (cons {c1} ^1) (cons {c1} ^0)))))))"
             )
             gold = ["INTRO"] * 5 + ["IND $4", "RW $6", "TRY ?7 := refl", "QED"]
+        return TrackBProblemSpec("list_induction", kind, [goal], gold, [])
+
+    if kind == "not_eq_list_discrim":
+        # Phase 7.3: Peeling `Not (Eq ...)` for List (`nil != cons`) and Bool (`true != false`)
+        if rng.random() < 0.30:
+            # Bool discrimination with 0..2 extra context vars
+            n_extra = rng.randint(0, 2)
+            t_left = rng.random() < 0.5
+            lhs, rhs = ("true", "false") if t_left else ("false", "true")
+            cur = f"(Not (Eq _ {lhs} {rhs}))"
+            for _ in range(n_extra):
+                cur = f"(pi {rng.choice(['Bool', 'Nat'])} {cur})"
+            goal = f"GOAL ?0 : {cur}"
+            n_intros = n_extra + 1
+            gold = ["INTRO"] * n_intros + [f"IND ${n_intros - 1}", "QED"]
+            return TrackBProblemSpec("list_induction", kind, [goal], gold, [])
+        n_extra = rng.randint(0, 1)
+        nil_left = rng.random() < 0.5
+        lhs = nil_e if nil_left else "(cons ^1 ^0)"
+        rhs = "(cons ^1 ^0)" if nil_left else nil_e
+        cur = f"(pi {elem_ty} (pi {list_ty} (Not (Eq _ {lhs} {rhs}))))"
+        for _ in range(n_extra):
+            cur = f"(pi {elem_ty} {cur})"
+        goal = f"GOAL ?0 : {cur}"
+        n_intros = n_extra + 3
+        gold = ["INTRO"] * n_intros + [f"IND ${n_intros - 1}", "QED"]
+        return TrackBProblemSpec("list_induction", kind, [goal], gold, [])
+
+    if kind == "cons_inj_ctx_diverse":
+        # Phase 7.3: Varied leading context depth + direct head/tail `cons` injectivity
+        # Fixes off-by-one `$d-1` bias on `cons_inj_head` where `$h_head` is `$d-2` and `$h_tail` is `$d-1`!
+        n_extra = rng.randint(0, 2)
+        sub = rng.choice(["head_direct", "tail_direct", "both_and"])
+        if sub == "head_direct":
+            body = f"(-> (Eq _ (cons ^3 ^1) (cons ^2 ^0)) (Eq _ ^3 ^2))"
+        elif sub == "tail_direct":
+            body = f"(-> (Eq _ (cons ^3 ^1) (cons ^2 ^0)) (Eq _ ^1 ^0))"
+        else:
+            body = f"(-> (Eq _ (cons ^3 ^1) (cons ^2 ^0)) (And (Eq _ ^3 ^2) (Eq _ ^1 ^0)))"
+        cur = f"(pi {elem_ty} (pi {elem_ty} (pi {list_ty} (pi {list_ty} {body}))))"
+        for _ in range(n_extra):
+            cur = f"(pi {elem_ty} {cur})"
+        goal = f"GOAL ?0 : {cur}"
+        n_intros = n_extra + 5
+        eq_ctx = n_intros - 1
+        h_head = n_intros
+        h_tail = n_intros + 1
+        h_goal = n_intros + 1
+        if sub == "head_direct":
+            gold = ["INTRO"] * n_intros + [f"IND ${eq_ctx}", f"TRY ?{h_goal} := ${h_head}", "QED"]
+        elif sub == "tail_direct":
+            gold = ["INTRO"] * n_intros + [f"IND ${eq_ctx}", f"TRY ?{h_goal} := ${h_tail}", "QED"]
+        else:
+            gold = ["INTRO"] * n_intros + [f"IND ${eq_ctx}", f"TRY ?{h_goal} := (pair ${h_head} ${h_tail})", "QED"]
         return TrackBProblemSpec("list_induction", kind, [goal], gold, [])
 
     # cons_nil_discrim: ∀ x : T, ∀ xs ys : List T, Eq _ (concat (cons x xs) ys) nil -> Eq _ xs [c1]
@@ -1160,10 +1414,88 @@ def _gen_nat_comm_via_lemma(rng: random.Random) -> TrackBProblemSpec:
     """
     kind = rng.choice([
         "nat_add_comm_pad",
+        "nat_add_comm_z1_bank",
         "nat_add_comm_wrapped_l0",
         "nat_two_lemma_chain_unfold",
         "nat_right_distrib_pad",
+        "nat_right_distrib_z1_bank",
     ])
+
+    if kind == "nat_add_comm_z1_bank":
+        # Phase 7.3: Zone-1 retrieved lemma selection (randomized L0..L3 order with distractors)
+        from tracett_lm.data.lemma_bank import CORE_SEED_LEMMAS
+
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        lhs = f"(add (add ^1 ^0) {ks})"
+        rhs = f"(add (add ^0 ^1) {ks})"
+        by_name = {l.name: l for l in CORE_SEED_LEMMAS}
+        needed = [by_name["nat_add_zero"], by_name["nat_add_succ"]]
+        distractors = rng.sample(
+            [by_name["nat_add_assoc"], by_name["nat_mul_zero"], by_name["nat_mul_one"], by_name["nat_zero_add"]],
+            k=rng.randint(1, 2),
+        )
+        bank_slice = needed + distractors
+        rng.shuffle(bank_slice)
+        setup: list[str] = []
+        lname_of: dict[str, str] = {}
+        for idx, lem in enumerate(bank_slice):
+            ln = f"L{idx}"
+            lname_of[lem.name] = ln
+            setup.append(f"LEARN {ln} : {lem.prop_type} := {lem.proof_term}")
+        setup.append(f"GOAL ?0 : (pi Nat (pi Nat (Eq _ {lhs} {rhs})))")
+        lz = lname_of["nat_add_zero"]
+        ls = lname_of["nat_add_succ"]
+        gold = [
+            "INTRO", "INTRO", "IND $0",
+            f"RW ({lz} $1)", "TRY ?5 := refl",
+            "RW $3", f"RW ({ls} $1 $2)", "TRY ?7 := refl",
+            "QED",
+        ]
+        mistake = [
+            "INTRO", "INTRO", "IND $0", "TRY ?3 := refl", "BACK ?2",
+            "IND $0",
+            f"RW ({lz} $1)", "TRY ?5 := refl",
+            "RW $3", f"RW ({ls} $1 $2)", "TRY ?7 := refl",
+            "QED",
+        ]
+        return TrackBProblemSpec("nat_comm_via_lemma", kind, setup, gold, [mistake])
+
+    if kind == "nat_right_distrib_z1_bank":
+        from tracett_lm.data.lemma_bank import CORE_SEED_LEMMAS
+
+        k = rng.randint(1, 1023)
+        ks = fmt_nat(k)
+        c_expr = f"(add ^0 {ks})"
+        c_ctx = f"(add $2 {ks})"
+        by_name = {l.name: l for l in CORE_SEED_LEMMAS}
+        needed = [by_name["nat_add_assoc"]]
+        distractors = rng.sample(
+            [by_name["nat_add_zero"], by_name["nat_add_succ"], by_name["nat_mul_zero"], by_name["nat_mul_one"]],
+            k=rng.randint(2, 3),
+        )
+        bank_slice = needed + distractors
+        rng.shuffle(bank_slice)
+        setup = []
+        lname_of = {}
+        for idx, lem in enumerate(bank_slice):
+            ln = f"L{idx}"
+            lname_of[lem.name] = ln
+            setup.append(f"LEARN {ln} : {lem.prop_type} := {lem.proof_term}")
+        setup.append(
+            f"GOAL ?0 : (pi Nat (pi Nat (pi Nat "
+            f"(Eq _ (mul (add ^2 ^1) {c_expr}) (add (mul ^2 {c_expr}) (mul ^1 {c_expr}))))))"
+        )
+        la = lname_of["nat_add_assoc"]
+        gold = [
+            "INTRO", "INTRO", "INTRO", "IND $0",
+            "TRY ?4 := refl",
+            "RW $4",
+            f"RW ({la} {c_ctx} (mul $3 {c_ctx}) (mul $1 {c_ctx}))",
+            "TRY ?7 := refl",
+            "QED",
+        ]
+        return TrackBProblemSpec("nat_comm_via_lemma", kind, setup, gold, [])
 
     if kind == "nat_add_comm_pad":
         k = rng.randint(1, 1023)
@@ -1282,8 +1614,103 @@ def _gen_list_map_fold_rev(rng: random.Random) -> TrackBProblemSpec:
         "list_map_concat_pad",
         "list_fold_concat_pad",
         "list_rev_rev_via_lemma",
+        "list_z1_bank_compose",
         "prop_iff_bool_pad",
     ])
+
+    if kind == "list_z1_bank_compose":
+        # Phase 7.3: Zone-1 retrieved lemma composition on List/Nat/Bool with shuffled distractors
+        from tracett_lm.data.lemma_bank import CORE_SEED_LEMMAS
+
+        by_name = {l.name: l for l in CORE_SEED_LEMMAS}
+        sub = rng.choice(["len_concat_comm_pad", "map_concat_len_pad", "bool_not_and_pad"])
+        if sub == "len_concat_comm_pad":
+            k = rng.randint(1, 511)
+            ks = fmt_nat(k)
+            needed = [by_name["list_len_concat"], by_name["nat_add_comm"]]
+            distractors = rng.sample(
+                [by_name["list_concat_nil"], by_name["list_concat_assoc"], by_name["list_len_map"]],
+                k=2,
+            )
+            bank_slice = needed + distractors
+            rng.shuffle(bank_slice)
+            setup = []
+            lname_of = {}
+            for idx, lem in enumerate(bank_slice):
+                ln = f"L{idx}"
+                lname_of[lem.name] = ln
+                setup.append(f"LEARN {ln} : {lem.prop_type} := {lem.proof_term}")
+            setup.append(
+                f"GOAL ?0 : (pi (List Nat) (pi (List Nat) "
+                f"(Eq _ (add (len (concat ^1 ^0)) {ks}) (add (len (concat ^0 ^1)) {ks}))))"
+            )
+            llc = lname_of["list_len_concat"]
+            nac = lname_of["nat_add_comm"]
+            gold = [
+                "INTRO", "INTRO",
+                f"RW ({llc} $0 $1)",
+                f"RW ({llc} $1 $0)",
+                f"RW ({nac} (len $0) (len $1))",
+                "TRY ?5 := refl",
+                "QED",
+            ]
+            return TrackBProblemSpec("list_map_fold_rev", kind, setup, gold, [])
+        if sub == "map_concat_len_pad":
+            k = rng.randint(1, 511)
+            ks = fmt_nat(k)
+            needed = [by_name["list_len_map"], by_name["list_len_concat"]]
+            distractors = rng.sample(
+                [by_name["list_concat_nil"], by_name["list_concat_assoc"], by_name["list_map_concat"]],
+                k=2,
+            )
+            bank_slice = needed + distractors
+            rng.shuffle(bank_slice)
+            setup = []
+            lname_of = {}
+            for idx, lem in enumerate(bank_slice):
+                ln = f"L{idx}"
+                lname_of[lem.name] = ln
+                setup.append(f"LEARN {ln} : {lem.prop_type} := {lem.proof_term}")
+            setup.append(
+                f"GOAL ?0 : (pi (-> Nat Nat) (pi (List Nat) (pi (List Nat) "
+                f"(Eq _ (add (len (map ^2 (concat ^1 ^0))) {ks}) (add (add (len ^1) (len ^0)) {ks})))))"
+            )
+            llm = lname_of["list_len_map"]
+            llc = lname_of["list_len_concat"]
+            gold = [
+                "INTRO", "INTRO", "INTRO",
+                f"RW ({llm} $0 (concat $1 $2))",
+                f"RW ({llc} $1 $2)",
+                "TRY ?5 := refl",
+                "QED",
+            ]
+            return TrackBProblemSpec("list_map_fold_rev", kind, setup, gold, [])
+        # bool_not_and_pad
+        k = rng.randint(1, 511)
+        ks = fmt_nat(k)
+        needed = [by_name["bool_not_not"], by_name["bool_and_true"]]
+        distractors = [by_name["bool_or_false"], by_name["bool_or_true"]]
+        bank_slice = needed + distractors
+        rng.shuffle(bank_slice)
+        setup = []
+        lname_of = {}
+        for idx, lem in enumerate(bank_slice):
+            ln = f"L{idx}"
+            lname_of[lem.name] = ln
+            setup.append(f"LEARN {ln} : {lem.prop_type} := {lem.proof_term}")
+        setup.append(
+            f"GOAL ?0 : (pi Bool (Eq _ (ite (bnot (bnot (band ^0 true))) {ks} N0) (ite ^0 {ks} N0)))"
+        )
+        bnn = lname_of["bool_not_not"]
+        bat = lname_of["bool_and_true"]
+        gold = [
+            "INTRO",
+            f"RW ({bat} $0)",
+            f"RW ({bnn} $0)",
+            "TRY ?3 := refl",
+            "QED",
+        ]
+        return TrackBProblemSpec("list_map_fold_rev", kind, setup, gold, [])
 
     if kind == "list_len_map_pad":
         k = rng.randint(1, 1023)
@@ -1364,6 +1791,93 @@ def _gen_list_map_fold_rev(rng: random.Random) -> TrackBProblemSpec:
         return TrackBProblemSpec("list_map_fold_rev", kind, [goal], gold, [])
 
 
+def _gen_int_algebra_smt(rng: random.Random) -> TrackBProblemSpec:
+    """Phase 7.3 family: pure `Int` linear / ring / inequality / discrimination goals solved via
+    `INTRO* -> CALL ?h := O_SMT -> QED` (with optional diagnostic `FAIL E_TEST WIT` recovery),
+    strictly distinct from `miniF2F.Algebra` via the canonical eval firewall.
+    """
+    kind = rng.choice([
+        "int_linear_distrib",
+        "int_add_sub_cancel",
+        "int_le_trans_shift",
+        "int_lt_add_mono",
+        "int_not_eq_offset",
+        "int_mul_comm_offset",
+    ])
+
+    if kind == "int_linear_distrib":
+        c = rng.randint(2, 31)
+        k = rng.randint(-30, 30)
+        cs, ks = fmt_int(c), fmt_int(k)
+        goal = (
+            f"GOAL ?0 : (pi Int (pi Int (Eq _ "
+            f"(add (mul {cs} (add ^1 ^0)) {ks}) "
+            f"(add (add (mul {cs} ^1) (mul {cs} ^0)) {ks}))))"
+        )
+        gold = ["INTRO", "INTRO", "CALL ?2 := O_SMT", "QED"]
+        bad_prop = (
+            f"(pi Int (pi Int (Eq _ (add (mul {cs} (add ^1 ^0)) {ks}) "
+            f"(add (add (mul {cs} ^1) ^0) {ks}))))"
+        )
+        mistake = ["INTRO", "INTRO", f"CALL _ := O_SMT {bad_prop}", "CALL ?2 := O_SMT", "QED"]
+        return TrackBProblemSpec("int_algebra_smt", kind, [goal], gold, [mistake])
+
+    if kind == "int_add_sub_cancel":
+        c1 = rng.randint(1, 50)
+        c2 = rng.randint(1, 50)
+        diff = c1 - c2
+        goal = (
+            f"GOAL ?0 : (pi Int (pi Int (Eq _ "
+            f"(sub (add (add ^1 ^0) {fmt_int(c1)}) (add ^0 {fmt_int(c2)})) "
+            f"(add ^1 {fmt_int(diff)}))))"
+        )
+        gold = ["INTRO", "INTRO", "CALL ?2 := O_SMT", "QED"]
+        bad_prop = f"(pi Int (pi Int (Eq _ (sub (add ^1 {fmt_int(c1)}) {fmt_int(c2)}) (add ^1 {fmt_int(c1 + c2)}))))"
+        mistake = ["INTRO", "INTRO", f"CALL _ := O_SMT {bad_prop}", "CALL ?2 := O_SMT", "QED"]
+        return TrackBProblemSpec("int_algebra_smt", kind, [goal], gold, [mistake])
+
+    if kind == "int_le_trans_shift":
+        k1 = rng.randint(-20, 20)
+        k2 = k1 + rng.randint(0, 25)
+        goal = (
+            f"GOAL ?0 : (pi Int (pi Int (pi Int "
+            f"(-> (Le ^2 ^1) (-> (Le ^1 ^0) (Le (add ^2 {fmt_int(k1)}) (add ^0 {fmt_int(k2)})))))))"
+        )
+        gold = ["INTRO", "INTRO", "INTRO", "INTRO", "INTRO", "CALL ?5 := O_SMT", "QED"]
+        bad_prop = f"(pi Int (pi Int (-> (Le ^1 ^0) (Le (add ^1 {fmt_int(k2 + 1)}) (add ^0 {fmt_int(k1)})))))"
+        mistake = ["INTRO", "INTRO", "INTRO", "INTRO", "INTRO", f"CALL _ := O_SMT {bad_prop}", "CALL ?5 := O_SMT", "QED"]
+        return TrackBProblemSpec("int_algebra_smt", kind, [goal], gold, [mistake])
+
+    if kind == "int_lt_add_mono":
+        c = rng.randint(1, 25)
+        d = rng.randint(1, 25)
+        goal = (
+            f"GOAL ?0 : (pi Int (pi Int "
+            f"(-> (Lt ^1 ^0) (Lt (add ^1 {fmt_int(c)}) (add ^0 {fmt_int(c + d)})))))"
+        )
+        gold = ["INTRO", "INTRO", "INTRO", "CALL ?3 := O_SMT", "QED"]
+        return TrackBProblemSpec("int_algebra_smt", kind, [goal], gold, [])
+
+    if kind == "int_not_eq_offset":
+        c1 = rng.randint(-30, 30)
+        delta = rng.randint(1, 25)
+        c2 = c1 + delta
+        goal = (
+            f"GOAL ?0 : (pi Int (Not (Eq _ (add ^0 {fmt_int(c1)}) (add ^0 {fmt_int(c2)}))))"
+        )
+        gold = ["INTRO", "INTRO", "CALL ?2 := O_SMT", "QED"]
+        return TrackBProblemSpec("int_algebra_smt", kind, [goal], gold, [])
+
+    # int_mul_comm_offset
+    k = rng.randint(-40, 40)
+    ks = fmt_int(k)
+    goal = (
+        f"GOAL ?0 : (pi Int (pi Int (Eq _ (add (mul ^1 ^0) {ks}) (add (mul ^0 ^1) {ks}))))"
+    )
+    gold = ["INTRO", "INTRO", "CALL ?2 := O_SMT", "QED"]
+    return TrackBProblemSpec("int_algebra_smt", kind, [goal], gold, [])
+
+
 def sample_track_b_problem(family: str, rng: random.Random) -> TrackBProblemSpec:
     if family == "prop_logic":
         return _gen_prop_logic(rng)
@@ -1377,6 +1891,8 @@ def sample_track_b_problem(family: str, rng: random.Random) -> TrackBProblemSpec
         return _gen_nat_comm_via_lemma(rng)
     if family == "list_map_fold_rev":
         return _gen_list_map_fold_rev(rng)
+    if family == "int_algebra_smt":
+        return _gen_int_algebra_smt(rng)
     raise ValueError(f"Unknown Track-B family: {family!r}")
 
 
@@ -1560,6 +2076,7 @@ def generate_track_b_dataset(
     wit_policy: str = "all",
     workers: int = 4,
     include_v2_families: bool = False,
+    include_v3_families: bool = False,
     exclude_eval_paths: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Generate strictly disjoint Track-B `train.pt`, `val.pt`, `eval_problems.jsonl`, and `ood_eval_problems.jsonl`."""
@@ -1579,9 +2096,15 @@ def generate_track_b_dataset(
         )
     }
 
-    families = TRACK_B_V2_FAMILIES if include_v2_families else TRACK_B_FAMILIES
-    # Keep new v2 families compact (16.7% total) so the 4 core families preserve full capacity!
-    fam_weights = (5.0, 5.0, 5.0, 5.0, 2.0, 2.0) if include_v2_families else None
+    if include_v3_families:
+        families = TRACK_B_V3_FAMILIES
+        fam_weights: tuple[float, ...] | None = (5.0, 5.0, 5.0, 4.0, 2.5, 2.5, 2.0)
+    elif include_v2_families:
+        families = TRACK_B_V2_FAMILIES
+        fam_weights = (5.0, 5.0, 5.0, 5.0, 2.0, 2.0)
+    else:
+        families = TRACK_B_FAMILIES
+        fam_weights = None
     train_specs, val_specs, eval_specs = _sample_unique_track_b_specs(
         n_train, n_val, n_eval, rng, families=families, family_weights=fam_weights, exclude_keys=exclude_keys
     )
@@ -1852,6 +2375,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--wit-policy", type=str, default="all")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--include-v2-families", action="store_true")
+    p.add_argument("--include-v3-families", action="store_true")
     p.add_argument("--exclude-eval", action="append", default=[])
     args = p.parse_args(argv)
     summary = generate_track_b_dataset(
@@ -1867,6 +2391,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         wit_policy=args.wit_policy,
         workers=args.workers,
         include_v2_families=args.include_v2_families,
+        include_v3_families=args.include_v3_families,
         exclude_eval_paths=args.exclude_eval or None,
     )
     print(json.dumps(summary, indent=2))

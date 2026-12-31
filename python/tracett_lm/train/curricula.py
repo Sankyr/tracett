@@ -280,6 +280,50 @@ def sample_rung3_problem(rng: random.Random, idx: int, kind: str | None = None) 
     return {"id": f"{kind}_{idx:05d}", "family": kind, "rung": 3, "setup_cmds": [l0, goal]}
 
 
+def _sample_train_cost0_identity(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Train-only Rung-1 `cost == 0` identity problem (`(c_var N0)` or `(c_const (bv W ...))`).
+    Kept outside frozen `RUNG1_TEMPLATES` so the 140-problem Disjoint Rung-1 benchmark is untouched.
+    """
+    w = rng.choice(BV_WIDTHS)
+    bvt = fmt_bv_type(w)
+    mask = bv_mask(w)
+    sub = rng.choice([
+        "add0", "bxor0", "sub0", "double_bnot", "add_sub_c",
+        "xor_self", "sub_self", "and_zero", "or_all", "sub_add_cancel",
+    ])
+    if sub == "add0":
+        spec_expr = f"(add ^0 {fmt_bv(w, 0)})"
+    elif sub == "bxor0":
+        spec_expr = f"(bxor ^0 {fmt_bv(w, 0)})"
+    elif sub == "sub0":
+        spec_expr = f"(sub ^0 {fmt_bv(w, 0)})"
+    elif sub == "double_bnot":
+        spec_expr = "(bnot (bnot ^0))"
+    elif sub == "add_sub_c":
+        c = _rand_nonzero_bv(rng, w)
+        spec_expr = f"(sub (add ^0 {fmt_bv(w, c)}) {fmt_bv(w, c)})"
+    elif sub == "xor_self":
+        spec_expr = "(bxor ^0 ^0)"
+    elif sub == "sub_self":
+        spec_expr = "(sub ^0 ^0)"
+    elif sub == "and_zero":
+        spec_expr = f"(band ^0 {fmt_bv(w, 0)})"
+    elif sub == "or_all":
+        spec_expr = f"(bor ^0 {fmt_bv(w, mask)})"
+    else:
+        c1, c2 = _rand_nonzero_bv(rng, w), _rand_nonzero_bv(rng, w)
+        spec_expr = f"(sub (add ^0 {fmt_bv(w, c1)}) (add ^0 {fmt_bv(w, c2)}))"
+    l0 = f"LEARN L0 : (-> {bvt} {bvt}) := (lam {bvt} {spec_expr})"
+    goal = f"GOAL ?0 : (sig (Code {bvt} {bvt}) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N1)))"
+    make_session([l0, goal], check_setup=True)
+    return {
+        "id": f"r1_cost0_id_{idx:05d}",
+        "family": "r1_cost0_identity",
+        "rung": 1,
+        "setup_cmds": [l0, goal],
+    }
+
+
 class GradualOODCurriculum:
     """3-Rung Gradual Compositional Curriculum with dynamic AZR frontier advancement.
 
@@ -330,7 +374,10 @@ class GradualOODCurriculum:
             self._counter += 1
             u = self.rng.random()
             if u < w1:
-                prob = sample_rung1_problem(self.rng, self._counter)
+                if self.rng.random() < 0.12:
+                    prob = _sample_train_cost0_identity(self.rng, self._counter)
+                else:
+                    prob = sample_rung1_problem(self.rng, self._counter)
             elif u < w1 + w2:
                 prob = sample_rung2_problem(self.rng, self._counter)
             elif u < w1 + w2 + w3:
@@ -676,7 +723,7 @@ class TrackBGradualOODCurriculum:
         return (0.20, 0.35, 0.30, 0.15)
 
     def _sample_fresh(self) -> dict[str, Any]:
-        from tracett_lm.data.track_b import TRACK_B_FAMILIES, sample_track_b_problem
+        from tracett_lm.data.track_b import TRACK_B_V3_FAMILIES, sample_track_b_problem
 
         w1, w2, w3, _ = self._stage_weights()
         for _ in range(64):
@@ -689,7 +736,7 @@ class TrackBGradualOODCurriculum:
             elif u < w1 + w2 + w3:
                 prob = sample_tb_rung3_problem(self.rng, self._counter)
             else:
-                fam = self.rng.choice(TRACK_B_FAMILIES)
+                fam = self.rng.choice(TRACK_B_V3_FAMILIES)
                 sp = sample_track_b_problem(fam, self.rng)
                 prob = {
                     "id": f"tb_id_{fam}_{self._counter:05d}",
@@ -801,19 +848,23 @@ def _build_forced_failure_prefix(
                 return []
             in_ty, out_ty = parts[0].strip(), parts[1].strip()
 
+        # Phase 7.3 audit: never inject `(c_var N0)` or `(c_const (bv W N0))` as generic
+        # negative rolled-back distractors — doing so suppressed `cost == 0` identities on Souper!
         wrong_exprs: list[str] = []
-        if in_ty == out_ty:
-            wrong_exprs.append("(c_var N0)")
         if out_ty in ("BV8", "BV16", "BV32", "BV64"):
-            wrong_exprs.append(f"(c_const (bv {out_ty} N0))")
-            wrong_exprs.append(f"(c_const (bv {out_ty} N1))")
-            wrong_exprs.append(f"(c_const (bv {out_ty} N2))")
-            wrong_exprs.append(f"(c_const (bv {out_ty} N3))")
-            wrong_exprs.append(f"(c_const (bv {out_ty} N7))")
             if in_ty == out_ty:
                 wrong_exprs.append("(c_op bnot (c_var N0))")
                 wrong_exprs.append(f"(c_op add (c_var N0) (c_const (bv {out_ty} N1)))")
-                wrong_exprs.append(f"(c_op bxor (c_var N0) (c_const (bv {out_ty} N1)))")
+                wrong_exprs.append(f"(c_op sub (c_var N0) (c_const (bv {out_ty} N2)))")
+                wrong_exprs.append(f"(c_op bxor (c_var N0) (c_const (bv {out_ty} N3)))")
+                wrong_exprs.append(f"(c_op lshr (c_var N0) (c_const (bv {out_ty} N1)))")
+                wrong_exprs.append(f"(c_op band (c_var N0) (c_const (bv {out_ty} N7)))")
+            else:
+                wrong_exprs.append(f"(c_const (bv {out_ty} N1))")
+                wrong_exprs.append(f"(c_const (bv {out_ty} N2))")
+                wrong_exprs.append(f"(c_const (bv {out_ty} N3))")
+                wrong_exprs.append(f"(c_const (bv {out_ty} N7))")
+                wrong_exprs.append(f"(c_const (bv {out_ty} N11))")
         if not wrong_exprs:
             return []
         rng.shuffle(wrong_exprs)
