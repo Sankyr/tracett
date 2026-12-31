@@ -382,5 +382,38 @@ def test_lean_mask_hardening_no_code_bleed_and_active_back_py() -> None:
     for tok_str in ("c_var", "c_const", "c_let", "c_op", "c_app", "Code", "run", "cost"):
         tid = tracett_core.py_tokenize(tok_str)[0]
         assert m_term[tid] is False, f"{tok_str} must be blocked on Lean backend"
+    # EVAL must be blocked at pos 0 on Lean backend
+    eval_id = tracett_core.py_tokenize("EVAL")[0]
+    assert m0[eval_id] is False
+    assert sess.logit_mask([])[eval_id] is False
+
+
+def test_lean_try_inl_inr_pair_e_type_and_ban_trie_py() -> None:
+    """Verify ill-typed inl/inr/pair fail immediately with FAIL E_TYPE and BAN trie blocks dup proposals."""
+    s = tracett_core.Session(backend="lean")
+    _step_masked(s, "GOAL ?0 : (pi Prop (pi Prop (-> ^1 (Or ^1 ^0))))", "OK")
+    for _ in range(3):
+        assert s.step_str("INTRO").startswith("OK")
+    assert s.step_str("TRY ?3 := (inr $2)") == "FAIL E_TYPE"
+    assert s.focus == 3
+    _step_masked(s, "TRY ?3 := (inl $2)", "OK")
+    _step_masked(s, "QED", "OK")
+    assert s.succeeded is True
+
+    # Track-A exact-BAN prefix-trie blocking via Python bindings
+    ta = tracett_core.Session(backend="track_a", wit_policy="latest_1")
+    ta.step_str("LEARN L0 : (-> BV32 BV32) := (lam BV32 (add ^0 (bv BV32 N1)))")
+    ta.step_str("GOAL ?0 : (sig (Code BV32 BV32) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))")
+    ta.step_str("STEP @0 : (Code BV32 BV32) := (c_var N0)")
+    ta.step_str("TRY ?0 := (pair @0 (pair ?1 ?2))")
+    ta.step_str("CALL ?1 := O_SMT")
+    assert ta.step_str("BACK @0").startswith("BAN @0 : (Code BV32 BV32) := (c_var N0)")
+    pref = list(tracett_core.py_tokenize("STEP @0 : (Code BV32 BV32) := ("))
+    m_lp = ta.logit_mask(pref)
+    cvar_id = tracett_core.py_tokenize("c_var")[0]
+    cop_id = tracett_core.py_tokenize("c_op")[0]
+    assert m_lp[cvar_id] is False
+    assert m_lp[cop_id] is True
+
 
 

@@ -600,11 +600,16 @@ fn lean_mask_gates_track_a_code_tokens_and_active_back_marks() {
     let mut m = new_lean();
     assert_masked_step(&mut m, "GOAL ?0 : (pi Nat (Eq _ ^0 ^0))", "OK");
 
-    // 1. At pos 0 on Lean: STEP and BACK (empty Zone 3) must be masked OFF; IND/RW/UNFOLD/INTRO ON.
+    // 1. At pos 0 on Lean: STEP, BACK (empty Zone 3), FOCUS (no siblings), IND (0 ctx),
+    //    UNFOLD (0 lemmas/slots), and EVAL (Track-A only) must be masked OFF; INTRO/RW ON.
     let m0 = compute_logit_mask(&m, &[]);
     assert!(!m0[Token::Step as usize], "STEP must be disabled on Lean");
+    assert!(!m0[Token::Eval as usize], "EVAL must be disabled on Lean");
     assert!(!m0[Token::Back as usize], "BACK must be disabled before any commit");
-    assert!(m0[Token::Intro as usize] && m0[Token::Ind as usize] && m0[Token::Rw as usize] && m0[Token::Unfold as usize]);
+    assert!(!m0[Token::Focus as usize], "FOCUS must be disabled with no sibling holes");
+    assert!(!m0[Token::Ind as usize], "IND must be disabled when ctx is empty");
+    assert!(!m0[Token::Unfold as usize], "UNFOLD must be disabled with no lemmas/slots");
+    assert!(m0[Token::Intro as usize] && m0[Token::Rw as usize]);
 
     // CALL on Lean must not allow @-slots
     let m_call = compute_logit_mask(&m, &[Token::Call]);
@@ -652,4 +657,69 @@ fn lean_mask_gates_track_a_code_tokens_and_active_back_marks() {
     for forbidden in [Token::Code, Token::Run, Token::Cost] {
         assert!(!m_try_root[forbidden as usize]);
     }
+    // 4. EVAL must be gated OFF on Lean backend
+    assert!(!m0[Token::Eval as usize], "EVAL must be disabled on Lean backend");
+    assert!(!m_pos0[Token::Eval as usize], "EVAL must remain disabled after INTRO on Lean");
+}
+
+#[test]
+fn lean_try_inl_inr_pair_ill_typed_fails_immediately_with_e_type() {
+    // 1. P -> Or P Q: `TRY ?3 := (inr $2)` MUST fail immediately with FAIL E_TYPE (never OK -> late QED fail)
+    let mut m1 = new_lean();
+    assert_masked_step(&mut m1, "GOAL ?0 : (pi Prop (pi Prop (-> ^1 (Or ^1 ^0))))", "OK");
+    assert_masked_step(&mut m1, "INTRO", "OK [ [ $0 : Prop ; ] ?1 : (pi Prop (-> $0 (Or $0 ^0))) ; ]");
+    assert_masked_step(&mut m1, "INTRO", "OK [ [ $1 : Prop ; ] ?2 : (-> $0 (Or $0 $1)) ; ]");
+    assert_masked_step(&mut m1, "INTRO", "OK [ [ $2 : $0 ; ] ?3 : (Or $0 $1) ; ]");
+    assert_masked_step(&mut m1, "TRY ?3 := (inr $2)", "FAIL E_TYPE");
+    assert_eq!(m1.state.focus, Some(3), "ill-typed inr must NOT close ?3");
+    assert_masked_step(&mut m1, "TRY ?3 := (inl $2)", "OK");
+    assert_masked_step(&mut m1, "QED", "OK");
+    assert!(m1.succeeded);
+
+    // 2. Q -> Or P Q: `TRY ?3 := (inl $2)` MUST fail immediately with FAIL E_TYPE
+    let mut m2 = new_lean();
+    assert_masked_step(&mut m2, "GOAL ?0 : (pi Prop (pi Prop (-> ^0 (Or ^1 ^0))))", "OK");
+    for _ in 0..3 {
+        assert!(reply_to_string(&m2.step_str("INTRO")).starts_with("OK"));
+    }
+    assert_masked_step(&mut m2, "TRY ?3 := (inl $2)", "FAIL E_TYPE");
+    assert_eq!(m2.state.focus, Some(3));
+    assert_masked_step(&mut m2, "TRY ?3 := (inr $2)", "OK");
+    assert_masked_step(&mut m2, "QED", "OK");
+    assert!(m2.succeeded);
+
+    // 3. P -> And P Q: `TRY ?3 := (pair $2 $2)` MUST fail immediately with FAIL E_TYPE
+    let mut m3 = new_lean();
+    assert_masked_step(&mut m3, "GOAL ?0 : (pi Prop (pi Prop (-> ^1 (And ^1 ^0))))", "OK");
+    for _ in 0..3 {
+        assert!(reply_to_string(&m3.step_str("INTRO")).starts_with("OK"));
+    }
+    assert_masked_step(&mut m3, "TRY ?3 := (pair $2 $2)", "FAIL E_TYPE");
+    assert_eq!(m3.state.focus, Some(3));
+}
+
+#[test]
+fn lean_mask_exact_ban_blocks_duplicate_ind_and_unblocks_after_unfold() {
+    let mut m = new_lean();
+    assert_masked_step(&mut m, "LEARN L0 : (-> Nat Nat) := (lam Nat (add ^0 N0))", "OK");
+    assert_masked_step(&mut m, "GOAL ?0 : (pi Nat (Eq _ (L0 ^0) ^0))", "OK");
+    assert_masked_step(&mut m, "INTRO", "OK [ [ $0 : Nat ; ] ?1 : (Eq _ (L0 $0) $0) ; ]");
+    assert!(reply_to_string(&m.step_str("IND $0")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("TRY ?2 := refl")).starts_with("OK"));
+    assert_eq!(reply_to_string(&m.step_str("RW $2")), "FAIL E_UNIF");
+    assert_eq!(reply_to_string(&m.step_str("BACK ?1")), "BAN ?1 := IND $0 FAIL E_UNIF");
+
+    // At focus ?1, `IND $0` is banned. Since `$0` is the ONLY ctx var, `IND` itself leads
+    // strictly to a dead-end and is masked OFF at pos 0 (while UNFOLD / TRY remain legal).
+    let m0 = compute_logit_mask(&m, &[]);
+    assert!(!m0[Token::Ind as usize], "IND must be blocked when its only target $0 is banned on ?1");
+    assert!(m0[Token::Unfold as usize], "UNFOLD L0 must remain legal");
+    assert!(m0[Token::Eval as usize] == false, "EVAL must remain blocked on Lean");
+
+    // After UNFOLD L0 advances focus to ?2, `IND $0` is on a NEW hole ?2 and MUST be legal again!
+    assert!(reply_to_string(&m.step_str("UNFOLD L0")).starts_with("OK"));
+    let m_after = compute_logit_mask(&m, &[]);
+    assert!(m_after[Token::Ind as usize], "IND must be re-enabled on new hole ?2");
+    let m_ind = compute_logit_mask(&m, &[Token::Ind]);
+    assert!(m_ind[Token::Ctx0 as usize], "IND $0 must be legal on new hole ?2");
 }

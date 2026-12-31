@@ -187,12 +187,10 @@ def _gen_prop_logic(rng: random.Random) -> TrackBProblemSpec:
             f"TRY ?{h_after_intro + 2} := (inl ${n_intros})",
             "QED",
         ]
-        # Realistic mistake: try wrong injection `inl` on left branch -> FAIL E_UNIF -> BACK -> fix
+        # Realistic mistake: try wrong injection `inl` on left branch -> FAIL E_TYPE -> direct fix
         mistake = ["INTRO"] * n_intros + [
             f"IND ${or_ctx}",
             f"TRY ?{h_after_intro + 1} := (inl ${n_intros})",
-            f"BACK ?{h_after_intro}",
-            f"IND ${or_ctx}",
             f"TRY ?{h_after_intro + 1} := (inr ${n_intros})",
             f"TRY ?{h_after_intro + 2} := (inl ${n_intros})",
             "QED",
@@ -224,8 +222,6 @@ def _gen_prop_logic(rng: random.Random) -> TrackBProblemSpec:
             f"IND ${or_ctx}",
             f"IND ${n_intros}",
             f"TRY ?{h0 + 3} := (inl ${n_intros + 1})",
-            f"BACK ?{h0 + 1}",
-            f"IND ${n_intros}",
             f"TRY ?{h0 + 3} := (inr (inr ${n_intros + 1}))",
             f"TRY ?{h0 + 4} := (inr (inl ${n_intros + 1}))",
             f"TRY ?{h0 + 2} := (inl ${n_intros})",
@@ -257,8 +253,6 @@ def _gen_prop_logic(rng: random.Random) -> TrackBProblemSpec:
             f"IND ${and_ctx}",
             f"IND ${n_intros + 1}",
             f"TRY ?{h0 + 2} := (inr (pair ${n_intros} ${n_intros + 2}))",
-            f"BACK ?{h0 + 1}",
-            f"IND ${n_intros + 1}",
             f"TRY ?{h0 + 2} := (inl (pair ${n_intros} ${n_intros + 2}))",
             f"TRY ?{h0 + 3} := (inr (pair ${n_intros} ${n_intros + 2}))",
             "QED",
@@ -311,8 +305,6 @@ def _gen_prop_logic(rng: random.Random) -> TrackBProblemSpec:
         mistake = ["INTRO"] * n_intros + [
             f"IND ${pos['or']}",
             f"TRY ?{h0 + 1} := (${pos['fb']} ${n_intros})",
-            f"BACK ?{h0}",
-            f"IND ${pos['or']}",
             f"TRY ?{h0 + 1} := (${pos['fa']} ${n_intros})",
             f"TRY ?{h0 + 2} := (${pos['fb']} ${n_intros})",
             "QED",
@@ -1453,7 +1445,7 @@ def _gen_nat_comm_via_lemma(rng: random.Random) -> TrackBProblemSpec:
             "QED",
         ]
         mistake = [
-            "INTRO", "INTRO", "IND $0", "TRY ?3 := refl", "BACK ?2",
+            "INTRO", "INTRO", "IND $1", "TRY ?3 := refl", "BACK ?2",
             "IND $0",
             f"RW ({lz} $1)", "TRY ?5 := refl",
             "RW $3", f"RW ({ls} $1 $2)", "TRY ?7 := refl",

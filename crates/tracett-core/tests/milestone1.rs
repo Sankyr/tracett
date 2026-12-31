@@ -478,3 +478,44 @@ fn test_mask_active_back_gating_and_width_bounded_bv_hex() {
     int_toks.truncate(int_toks.len() - 2); // drop `>` and `)`
     assert!(compute_logit_mask(&m, &int_toks)[Token::Hex0 as usize]);
 }
+
+#[test]
+fn test_mask_exact_ban_prefix_trie_blocks_duplicate_slot_step() {
+    let mut m = SearchMachine::new(MachineConfig::default());
+    assert_eq!(
+        reply_to_string(&m.step_str("LEARN L0 : (-> BV32 BV32) := (lam BV32 (add ^0 (bv BV32 N1)))")),
+        "OK"
+    );
+    assert_eq!(
+        reply_to_string(&m.step_str("GOAL ?0 : (sig (Code BV32 BV32) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))")),
+        "OK"
+    );
+    // Propose wrong `(c_var N0)`, fail O_SMT, BACK @0 -> BAN @0 : (Code BV32 BV32) := (c_var N0) FAIL E_CONF ...
+    assert_eq!(reply_to_string(&m.step_str("STEP @0 : (Code BV32 BV32) := (c_var N0)")), "OK");
+    assert!(reply_to_string(&m.step_str("TRY ?0 := (pair @0 (pair ?1 ?2))")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("CALL ?1 := O_SMT")).starts_with("FAIL E_CONF"));
+    let ban_rep = reply_to_string(&m.step_str("BACK @0"));
+    assert!(ban_rep.starts_with("BAN @0 : (Code BV32 BV32) := (c_var N0)"));
+
+    // At `STEP @0 : (Code BV32 BV32) := (`, `c_var` uniquely forces `(c_var N0)` (since code_let_depth == 0),
+    // so `c_var` MUST be blocked while `c_op` and `c_const` remain legal!
+    let pref_lparen = tokenize("STEP @0 : (Code BV32 BV32) := (").unwrap();
+    let m_lp = compute_logit_mask(&m, &pref_lparen);
+    assert!(!m_lp[Token::CVar as usize], "c_var must be blocked when (c_var N0) is banned");
+    assert!(m_lp[Token::COp as usize], "c_op must remain legal");
+    assert!(m_lp[Token::CConst as usize], "c_const must remain legal");
+
+    // And the correct candidate `(c_op add (c_var N0) (c_const (bv BV32 N1)))` must be 100% mask-legal!
+    let good_cmd = "STEP @0 : (Code BV32 BV32) := (c_op add (c_var N0) (c_const (bv BV32 N1)))";
+    let good_toks = tokenize(good_cmd).unwrap();
+    for pos in 0..good_toks.len() {
+        assert!(compute_logit_mask(&m, &good_toks[..pos])[good_toks[pos] as usize]);
+    }
+    assert!(compute_logit_mask(&m, &good_toks)[Token::Newline as usize]);
+    assert_eq!(reply_to_string(&m.step_tokens(&good_toks)), "OK");
+    assert!(reply_to_string(&m.step_str("TRY ?0 := (pair @0 (pair ?1 ?2))")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("CALL ?1 := O_SMT")).starts_with("OK"));
+    assert_eq!(reply_to_string(&m.step_str("TRY ?2 := decide")), "OK");
+    assert_eq!(reply_to_string(&m.step_str("QED")), "OK");
+    assert!(m.succeeded);
+}

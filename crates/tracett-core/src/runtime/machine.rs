@@ -186,6 +186,8 @@ pub struct SearchMachine {
     pub total_turns: usize,
     pub terminated: bool,
     pub succeeded: bool,
+    mid_branch_learn_epoch: usize,
+    ban_epochs: BTreeMap<Vec<Token>, usize>,
 }
 
 impl Default for SearchMachine {
@@ -221,6 +223,8 @@ impl SearchMachine {
             total_turns: 0,
             terminated: false,
             succeeded: false,
+            mid_branch_learn_epoch: 0,
+            ban_epochs: BTreeMap::new(),
         })
     }
 
@@ -243,6 +247,8 @@ impl SearchMachine {
             total_turns: 0,
             terminated: false,
             succeeded: false,
+            mid_branch_learn_epoch: 0,
+            ban_epochs: BTreeMap::new(),
         }
     }
 
@@ -435,6 +441,7 @@ impl SearchMachine {
             self.zone1.push(entry);
         } else {
             self.zone2.push(entry);
+            self.mid_branch_learn_epoch += 1;
         }
         self.bump_mutating();
         reply
@@ -955,6 +962,7 @@ impl SearchMachine {
                                     self.zone1.push(entry);
                                 } else {
                                     self.zone2.push(entry);
+                                    self.mid_branch_learn_epoch += 1;
                                 }
                                 self.bump_mutating();
                                 reply
@@ -1356,6 +1364,7 @@ impl SearchMachine {
 
         // 3. Truncate Zone 3 + root-emptying rule
         let has_prior_commit = self.zone3[..cut_idx].iter().any(|e| e.commit.is_some());
+        self.ban_epochs.insert(rep_toks.clone(), self.mid_branch_learn_epoch);
         if !has_prior_commit {
             // Root-emptying rule: clear all of Zone 3 and append BAN permanently to Zone 2
             self.zone3.clear();
@@ -1499,6 +1508,7 @@ impl SearchMachine {
                     self.zone1.push(entry);
                 } else {
                     self.zone2.push(entry);
+                    self.mid_branch_learn_epoch += 1;
                 }
                 self.bump_mutating();
             }
@@ -1718,6 +1728,7 @@ impl SearchMachine {
                             self.zone1.push(entry);
                         } else {
                             self.zone2.push(entry);
+                            self.mid_branch_learn_epoch += 1;
                         }
                         self.bump_mutating();
                         reply
@@ -2108,6 +2119,110 @@ impl SearchMachine {
     /// Whether at least one active rollback target exists in `zone3`.
     pub fn has_rollback_targets(&self) -> bool {
         self.zone3.iter().any(|e| e.commit.is_some())
+    }
+
+    /// Return the exact canonical token sequences (without trailing `Token::Newline`) of
+    /// commands currently banned by Zone-2 / active Zone-3 `BAN` tombstones for the current
+    /// focus/slot state (BACKLOG §11.4: exact-BAN prefix-trie duplicate blocking).
+    pub fn active_banned_commands(&self) -> Vec<Vec<Token>> {
+        let mut out: Vec<Vec<Token>> = Vec::new();
+        let focus = self.state.focus;
+        let occupied_slots: BTreeSet<usize> = focus.map_or_else(BTreeSet::new, |id| {
+            self.state
+                .holes
+                .get(&id)
+                .map_or_else(BTreeSet::new, |h| h.slots.keys().copied().collect())
+        });
+
+        let handle_ban_tokens = |ban_tokens: &[Token], out: &mut Vec<Vec<Token>>| {
+            let Ok(Reply::Ban { body, .. }) = crate::parser::parse_reply_tokens(ban_tokens) else {
+                return;
+            };
+            match body {
+                BanBody::Slot { slot, ty, rhs } => {
+                    if self.backend_kind == BackendKind::Lean || occupied_slots.contains(&slot) {
+                        return;
+                    }
+                    // Skip bare wildcard `_` (opaque oracle or pending cut)
+                    if matches!(rhs, SurfaceTerm::Wildcard) {
+                        return;
+                    }
+                    let mut cmd = Vec::new();
+                    cmd.push(Token::Step);
+                    crate::printer::emit_slot(slot, &mut cmd);
+                    cmd.push(Token::Colon);
+                    cmd.extend(term_tokens(&ty));
+                    cmd.push(Token::Assign);
+                    cmd.extend(term_tokens(&rhs));
+                    if !out.contains(&cmd) {
+                        out.push(cmd);
+                    }
+                }
+                BanBody::Hole { hole, rhs } => {
+                    if focus != Some(hole) {
+                        return;
+                    }
+                    // A mid-branch `LEARN` / `CALL Lk := O_SMT` after this `BAN` changed
+                    // the lemma environment, so earlier hole-level tactic `BAN`s may now succeed.
+                    if self.ban_epochs.get(ban_tokens).copied().unwrap_or(0)
+                        < self.mid_branch_learn_epoch
+                    {
+                        return;
+                    }
+                    let mut cmd = Vec::new();
+                    match rhs {
+                        BanRhs::Intro => {
+                            cmd.push(Token::Intro);
+                        }
+                        BanRhs::Ind(ctx) => {
+                            cmd.push(Token::Ind);
+                            crate::printer::emit_ctx(ctx, &mut cmd);
+                        }
+                        BanRhs::Rw(eq, occ) => {
+                            if matches!(eq, SurfaceTerm::Wildcard) {
+                                return;
+                            }
+                            cmd.push(Token::Rw);
+                            cmd.extend(term_tokens(&eq));
+                            if let Some(n) = occ {
+                                crate::printer::emit_nat(&n, &mut cmd);
+                            }
+                        }
+                        BanRhs::Unfold(target, ctx_opt) => {
+                            cmd.push(Token::Unfold);
+                            crate::printer::emit_slot_or_lemma(target, &mut cmd);
+                            if let Some(c) = ctx_opt {
+                                crate::printer::emit_ctx(c, &mut cmd);
+                            }
+                        }
+                        BanRhs::Term(t) => {
+                            if matches!(t, SurfaceTerm::Wildcard) {
+                                return;
+                            }
+                            cmd.push(Token::Try);
+                            crate::printer::emit_hole(hole, &mut cmd);
+                            cmd.push(Token::Assign);
+                            cmd.extend(term_tokens(&t));
+                        }
+                    }
+                    if !cmd.is_empty() && !out.contains(&cmd) {
+                        out.push(cmd);
+                    }
+                }
+            }
+        };
+
+        for entry in &self.zone2 {
+            if let ZoneEntry::Ban { ban_tokens } = entry {
+                handle_ban_tokens(ban_tokens, &mut out);
+            }
+        }
+        for z in &self.zone3 {
+            if let ZoneEntry::Ban { ban_tokens } = &z.entry {
+                handle_ban_tokens(ban_tokens, &mut out);
+            }
+        }
+        out
     }
 }
 

@@ -10,6 +10,133 @@ use crate::vocab::{Token, USED_VOCAB_SIZE, VOCAB_SIZE};
 /// Compute a 256-entry boolean mask (`true` = allowed) for the next LLM token
 /// given the current `SearchMachine` state and `prefix` tokens of the in-progress command.
 pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; VOCAB_SIZE] {
+    let mut mask = compute_base_logit_mask(machine, prefix);
+    if machine.terminated {
+        return mask;
+    }
+
+    // Exact-BAN prefix-trie duplicate blocking (BACKLOG §11.4):
+    // Block emitting an exact already-banned command (either directly at NEWLINE_ID or at
+    // the last discriminating token whose only legal completion is a banned command), while
+    // guaranteeing at least one legal token always remains.
+    let banned = machine.active_banned_commands();
+    if !banned.is_empty() {
+        apply_exact_ban_blocking(machine, prefix, &banned, &mut mask);
+    }
+    mask
+}
+
+fn apply_exact_ban_blocking(
+    machine: &SearchMachine,
+    prefix: &[Token],
+    banned: &[Vec<Token>],
+    mask: &mut [bool; VOCAB_SIZE],
+) {
+    let orig = *mask;
+    let mut changed = false;
+
+    // 1. If `prefix` already equals a banned command, block terminating with NEWLINE.
+    if mask[Token::Newline as usize] && banned.iter().any(|b| b.as_slice() == prefix) {
+        mask[Token::Newline as usize] = false;
+        changed = true;
+    }
+
+    // 2. For any legal non-newline token `t` where `prefix ++ [t]` is a prefix of at least one
+    //    banned command, check if stepping `t` forces a dead-end along single-token completions
+    //    (e.g. closing `)` / `NEWLINE` for `IND $0`, `INTRO`, or `(c_var N0)`).
+    let mut next_buf: Vec<Token> = Vec::with_capacity(prefix.len() + 16);
+    for tid in 0..USED_VOCAB_SIZE {
+        if !mask[tid] || tid == Token::Newline as usize {
+            continue;
+        }
+        let Some(tok) = Token::from_u8(tid as u8) else {
+            continue;
+        };
+        let matches_any = banned
+            .iter()
+            .any(|b| b.len() > prefix.len() && b[..prefix.len()] == *prefix && b[prefix.len()] == tok);
+        if !matches_any {
+            continue;
+        }
+        next_buf.clear();
+        next_buf.extend_from_slice(prefix);
+        next_buf.push(tok);
+        if is_forced_banned_dead_end(machine, &mut next_buf, banned) {
+            mask[tid] = false;
+            changed = true;
+        }
+    }
+
+    // Safety fallback: never zero out the logit mask completely.
+    if changed && !mask.iter().any(|&v| v) {
+        *mask = orig;
+    }
+}
+
+fn is_forced_banned_dead_end(
+    machine: &SearchMachine,
+    cur: &mut Vec<Token>,
+    banned: &[Vec<Token>],
+) -> bool {
+    // Follow forced single-token continuations (e.g., closing `)` tokens) up to 16 steps.
+    for _ in 0..16 {
+        let mut m = compute_base_logit_mask(machine, cur);
+        if m[Token::Newline as usize] && banned.iter().any(|b| b.as_slice() == cur.as_slice()) {
+            m[Token::Newline as usize] = false;
+        }
+        let mut legal_count = 0usize;
+        let mut sole_tok: Option<Token> = None;
+        for tid in 0..USED_VOCAB_SIZE {
+            if m[tid] {
+                legal_count += 1;
+                if legal_count > 1 {
+                    return false;
+                }
+                sole_tok = Token::from_u8(tid as u8);
+            }
+        }
+        if legal_count == 0 {
+            return true;
+        }
+        let Some(next_tok) = sole_tok else {
+            return false;
+        };
+        if next_tok == Token::Newline {
+            return false;
+        }
+        let still_prefix = banned.iter().any(|b| {
+            b.len() > cur.len() && b[..cur.len()] == cur[..] && b[cur.len()] == next_tok
+        });
+        if !still_prefix {
+            return false;
+        }
+        cur.push(next_tok);
+    }
+    false
+}
+
+fn has_valid_focus_targets(machine: &SearchMachine) -> bool {
+    let Some(cur_id) = machine.state.focus else {
+        return false;
+    };
+    let cur = &machine.state.holes[&cur_id];
+    if cur.touched || cur.parent_cut_slot.is_some() {
+        return false;
+    }
+    let Some(pid) = cur.parent else {
+        return false;
+    };
+    if let HoleStatus::Refined { children, .. } = &machine.state.holes[&pid].status {
+        for &c in children {
+            if c != cur_id && matches!(machine.state.holes[&c].status, HoleStatus::Open) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_base_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; VOCAB_SIZE] {
     let mut mask = [false; VOCAB_SIZE];
     if machine.terminated {
         return mask;
@@ -52,24 +179,30 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
             mask[Token::Call as usize] = true;
         } else {
             for op in [
-                Token::Focus,
                 Token::Intro,
                 Token::Try,
-                Token::Eval,
                 Token::Call,
                 Token::Learn,
             ] {
                 mask[op as usize] = true;
             }
+            if has_valid_focus_targets(machine) {
+                mask[Token::Focus as usize] = true;
+            }
             if machine.has_rollback_targets() {
                 mask[Token::Back as usize] = true;
             }
             if machine.backend_kind == BackendKind::Lean {
-                mask[Token::Ind as usize] = true;
+                if machine.active_ctx_len() > 0 {
+                    mask[Token::Ind as usize] = true;
+                }
                 mask[Token::Rw as usize] = true;
-                mask[Token::Unfold as usize] = true;
+                if !machine.defined_lemmas().is_empty() || !machine.live_slots().is_empty() {
+                    mask[Token::Unfold as usize] = true;
+                }
             } else {
                 mask[Token::Step as usize] = true;
+                mask[Token::Eval as usize] = true;
             }
         }
         return mask;
@@ -260,7 +393,7 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
                 }
             }
         }
-        Token::Eval => {
+        Token::Eval if machine.backend_kind != BackendKind::Lean => {
             // EVAL Term [ PosLit ]
             if is_complete_term(rest) {
                 mask[Token::Newline as usize] = true;

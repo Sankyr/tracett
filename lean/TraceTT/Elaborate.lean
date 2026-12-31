@@ -269,6 +269,14 @@ def containsAnyFVar (e : Expr) (fvs : Array FVarId) : Bool :=
     | .fvar fv => fvs.contains fv
     | _ => false).isSome
 
+/-- Verify `inferType e` is definitionally equal to `expected`, returning `.error "E_TYPE"` on mismatch. -/
+def verifyExprType (e expected : Expr) : MetaM (Except String Expr) := do
+  let ty ← inferType e
+  if ← isDefEq ty expected then
+    return .ok e
+  else
+    return .error "E_TYPE"
+
 partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := none) : MetaM (Except String Expr) := do
   match st with
   | .atom s =>
@@ -379,9 +387,11 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       -- (ipos n), (ineg n)
       if h == "ipos" && items.size == 2 then
         let .ok n ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok n ← verifyExprType n (Expr.const ``Nat []) | return .error "E_TYPE"
         return .ok (mkApp (Expr.const ``Int.ofNat []) n)
       if h == "ineg" && items.size == 2 then
         let .ok n ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok n ← verifyExprType n (Expr.const ``Nat []) | return .error "E_TYPE"
         return .ok (mkApp (Expr.const ``Int.negSucc []) n)
 
       -- (-> A B) non-binding arrow (does NOT push onto locFVars!)
@@ -439,6 +449,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       -- (succ x)
       if h == "succ" && items.size == 2 then
         let .ok x ← elabSTerm ec items[1]! (some (Expr.const ``Nat [])) | return .error "E_TYPE"
+        let .ok x ← verifyExprType x (Expr.const ``Nat []) | return .error "E_TYPE"
         return .ok (mkApp (Expr.const ``Nat.succ []) x)
 
       -- (List A)
@@ -462,8 +473,11 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
       -- (cons x xs)
       if h == "cons" && items.size == 3 then
         let .ok x ← elabSTerm ec items[1]! | return .error "E_TYPE"
-        let .ok xs ← elabSTerm ec items[2]! | return .error "E_TYPE"
-        return .ok (← mkAppM ``List.cons #[x, xs])
+        let xTy ← inferType x
+        let listTy ← mkAppM ``List #[xTy]
+        let .ok xs ← elabSTerm ec items[2]! (some listTy) | return .error "E_TYPE"
+        let .ok xs ← verifyExprType xs listTy | return .error "E_TYPE"
+        return .ok (← mkAppOptM ``List.cons #[some xTy, some x, some xs])
 
       -- (len xs)
       if h == "len" && items.size == 2 then
@@ -478,34 +492,34 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           | .ok lhs =>
             let lhsTy ← inferType lhs
             let .ok rhs ← elabSTerm ec items[3]! (some lhsTy) | return .error "E_TYPE"
+            let .ok rhs ← verifyExprType rhs lhsTy | return .error "E_TYPE"
             return .ok (← mkEq lhs rhs)
           | .error _ =>
             let .ok rhs ← elabSTerm ec items[3]! | return .error "E_TYPE"
             let rhsTy ← inferType rhs
             let .ok lhs ← elabSTerm ec items[2]! (some rhsTy) | return .error "E_TYPE"
+            let .ok lhs ← verifyExprType lhs rhsTy | return .error "E_TYPE"
             return .ok (← mkEq lhs rhs)
         | tSt =>
           let .ok t ← elabSTerm ec tSt | return .error "E_TYPE"
           let .ok lhs ← elabSTerm ec items[2]! (some t) | return .error "E_TYPE"
-          let lhsTy ← inferType lhs
-          if !(← isDefEq lhsTy t) then return .error "E_TYPE"
+          let .ok lhs ← verifyExprType lhs t | return .error "E_TYPE"
           let .ok rhs ← elabSTerm ec items[3]! (some t) | return .error "E_TYPE"
-          let rhsTy ← inferType rhs
-          if !(← isDefEq rhsTy t) then return .error "E_TYPE"
+          let .ok rhs ← verifyExprType rhs t | return .error "E_TYPE"
           return .ok (← mkEq lhs rhs)
 
       -- (sym eq), (trans eq1 eq2), (cong f eq)
       if h == "sym" && items.size == 2 then
         let .ok eq ← elabSTerm ec items[1]! | return .error "E_TYPE"
-        return .ok (← mkEqSymm eq)
+        try return .ok (← mkEqSymm eq) catch _ => return .error "E_TYPE"
       if h == "trans" && items.size == 3 then
         let .ok eq1 ← elabSTerm ec items[1]! | return .error "E_TYPE"
         let .ok eq2 ← elabSTerm ec items[2]! | return .error "E_TYPE"
-        return .ok (← mkEqTrans eq1 eq2)
+        try return .ok (← mkEqTrans eq1 eq2) catch _ => return .error "E_TYPE"
       if h == "cong" && items.size == 3 then
         let .ok f ← elabSTerm ec items[1]! | return .error "E_TYPE"
         let .ok eq ← elabSTerm ec items[2]! | return .error "E_TYPE"
-        return .ok (← mkCongrArg f eq)
+        try return .ok (← mkCongrArg f eq) catch _ => return .error "E_TYPE"
 
       -- (StepRel S)
       if h == "StepRel" && items.size == 2 then
@@ -589,6 +603,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let p := expW.appFn!.appArg!
           let q := expW.appArg!
           let .ok hp ← elabSTerm ec items[1]! (some p) | return .error "E_TYPE"
+          let .ok hp ← verifyExprType hp p | return .error "E_TYPE"
           return .ok (mkApp3 (Expr.const ``Or.inl []) p q hp)
         else return .error "E_TYPE"
       if h == "inr" && items.size == 2 then
@@ -598,6 +613,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let p := expW.appFn!.appArg!
           let q := expW.appArg!
           let .ok hq ← elabSTerm ec items[1]! (some q) | return .error "E_TYPE"
+          let .ok hq ← verifyExprType hq q | return .error "E_TYPE"
           return .ok (mkApp3 (Expr.const ``Or.inr []) p q hq)
         else return .error "E_TYPE"
       if h == "pair" && items.size == 3 then
@@ -607,21 +623,27 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let p := expW.appFn!.appArg!
           let q := expW.appArg!
           let .ok hp ← elabSTerm ec items[1]! (some p) | return .error "E_TYPE"
+          let .ok hp ← verifyExprType hp p | return .error "E_TYPE"
           let .ok hq ← elabSTerm ec items[2]! (some q) | return .error "E_TYPE"
+          let .ok hq ← verifyExprType hq q | return .error "E_TYPE"
           return .ok (mkApp4 (Expr.const ``And.intro []) p q hp hq)
         else if expW.isAppOfArity ``Exists 2 then
           let aTy := expW.appFn!.appArg!
           let pred := expW.appArg!
           let .ok w ← elabSTerm ec items[1]! (some aTy) | return .error "E_TYPE"
+          let .ok w ← verifyExprType w aTy | return .error "E_TYPE"
           let pW ← betaIotaNorm (mkApp pred w)
           let .ok hw ← elabSTerm ec items[2]! (some pW) | return .error "E_TYPE"
+          let .ok hw ← verifyExprType hw pW | return .error "E_TYPE"
           return .ok (← mkAppOptM ``Exists.intro #[some aTy, some pred, some w, some hw])
         else if expW.isAppOfArity ``PSigma 2 then
           let aTy := expW.appFn!.appArg!
           let pred := expW.appArg!
           let .ok w ← elabSTerm ec items[1]! (some aTy) | return .error "E_TYPE"
+          let .ok w ← verifyExprType w aTy | return .error "E_TYPE"
           let pW ← betaIotaNorm (mkApp pred w)
           let .ok hw ← elabSTerm ec items[2]! (some pW) | return .error "E_TYPE"
+          let .ok hw ← verifyExprType hw pW | return .error "E_TYPE"
           return .ok (← mkAppOptM ``PSigma.mk #[some aTy, some pred, some w, some hw])
         else return .error "E_TYPE"
       if h == "fst" && items.size == 2 then
@@ -642,6 +664,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         else return .error "E_TYPE"
       if h == "absurd" && items.size == 3 then
         let .ok hf ← elabSTerm ec items[2]! (some (Expr.const ``False [])) | return .error "E_TYPE"
+        let .ok hf ← verifyExprType hf (Expr.const ``False []) | return .error "E_TYPE"
         let targetTy ← match items[1]! with
           | .atom "_" =>
             let some exp := expected? | return .error "E_TYPE"
@@ -655,6 +678,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         if !(← isProp exp) then return .error "E_TYPE"
         let nnExp ← mkArrow (← mkArrow exp (Expr.const ``False [])) (Expr.const ``False [])
         let .ok hnn ← elabSTerm ec items[1]! (some nnExp) | return .error "E_TYPE"
+        let .ok hnn ← verifyExprType hnn nnExp | return .error "E_TYPE"
         return .ok (mkApp2 (Expr.const ``TraceTT.dne []) exp hnn)
 
       -- Overloaded binary arithmetic / list ops
@@ -806,7 +830,8 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
         let some (_, lhs, _) := eqTy.eq? | return .error "E_TYPE"
         let pfExp ← betaIotaNorm (p.beta #[lhs])
         let .ok pf ← elabSTerm ec items[3]! (some pfExp) | return .error "E_TYPE"
-        return .ok (← mkEqNDRec p pf eqE)
+        let .ok pf ← verifyExprType pf pfExp | return .error "E_TYPE"
+        try return .ok (← mkEqNDRec p pf eqE) catch _ => return .error "E_TYPE"
 
       -- (elim motive scrutinee cases...) — Spec Section 4.6 exact signatures
       if h == "elim" && items.size >= 4 then
@@ -822,7 +847,9 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
             let sTy := motive.beta #[mkApp (Expr.const ``Nat.succ []) nE]
             mkForallFVars #[nE] (← mkArrow ihTy sTy)
           let .ok cZero ← elabSTerm ec items[3]! (some cZeroExp) | return .error "E_TYPE"
+          let .ok cZero ← verifyExprType cZero cZeroExp | return .error "E_TYPE"
           let .ok cSucc ← elabSTerm ec items[4]! (some cSuccExp) | return .error "E_TYPE"
+          let .ok cSucc ← verifyExprType cSucc cSuccExp | return .error "E_TYPE"
           return .ok (mkApp4 (Expr.const ``Nat.rec [gLevel]) motive cZero cSucc scrut)
         -- List A (2 cases: c_nil, c_cons)
         if scrutTy.isAppOfArity ``List 1 && items.size == 5 then
@@ -837,7 +864,9 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
               let sTy := motive.beta #[consE]
               mkForallFVars #[hE, tE] (← mkArrow ihTy sTy)
           let .ok cNil ← elabSTerm ec items[3]! (some cNilExp) | return .error "E_TYPE"
+          let .ok cNil ← verifyExprType cNil cNilExp | return .error "E_TYPE"
           let .ok cCons ← elabSTerm ec items[4]! (some cConsExp) | return .error "E_TYPE"
+          let .ok cCons ← verifyExprType cCons cConsExp | return .error "E_TYPE"
           return .ok (← mkAppOptM ``List.rec #[some elemTy, some motive, some cNil, some cCons, some scrut])
         -- Bool (2 cases: Spec order is c_true FIRST, c_false SECOND; Lean Bool.rec is false, true)
         if scrutTy.isConstOf ``Bool && items.size == 5 then
@@ -845,7 +874,9 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let cTrueExp ← betaIotaNorm (motive.beta #[Expr.const ``Bool.true []])
           let cFalseExp ← betaIotaNorm (motive.beta #[Expr.const ``Bool.false []])
           let .ok cTrue ← elabSTerm ec items[3]! (some cTrueExp) | return .error "E_TYPE"
+          let .ok cTrue ← verifyExprType cTrue cTrueExp | return .error "E_TYPE"
           let .ok cFalse ← elabSTerm ec items[4]! (some cFalseExp) | return .error "E_TYPE"
+          let .ok cFalse ← verifyExprType cFalse cFalseExp | return .error "E_TYPE"
           return .ok (mkApp4 (Expr.const ``Bool.rec [gLevel]) motive cFalse cTrue scrut)
         -- Int (2 cases: c_pos, c_neg)
         if scrutTy.isConstOf ``Int && items.size == 5 then
@@ -855,7 +886,9 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let cNegExp ← withLocalDeclD `n (Expr.const ``Nat []) fun nE => do
             mkForallFVars #[nE] (motive.beta #[mkApp (Expr.const ``Int.negSucc []) nE])
           let .ok cPos ← elabSTerm ec items[3]! (some cPosExp) | return .error "E_TYPE"
+          let .ok cPos ← verifyExprType cPos cPosExp | return .error "E_TYPE"
           let .ok cNeg ← elabSTerm ec items[4]! (some cNegExp) | return .error "E_TYPE"
+          let .ok cNeg ← verifyExprType cNeg cNegExp | return .error "E_TYPE"
           return .ok (mkApp4 (Expr.const ``Int.rec [gLevel]) motive cPos cNeg scrut)
         -- Or P Q (Prop-only, 2 cases: c_inl, c_inr)
         if scrutTy.isAppOfArity ``Or 2 && items.size == 5 then
@@ -868,7 +901,9 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
           let cInrExp ← withLocalDeclD `hq q fun hq => do
             mkForallFVars #[hq] (motive.beta #[mkApp3 (Expr.const ``Or.inr []) p q hq])
           let .ok cInl ← elabSTerm ec items[3]! (some cInlExp) | return .error "E_TYPE"
+          let .ok cInl ← verifyExprType cInl cInlExp | return .error "E_TYPE"
           let .ok cInr ← elabSTerm ec items[4]! (some cInrExp) | return .error "E_TYPE"
+          let .ok cInr ← verifyExprType cInr cInrExp | return .error "E_TYPE"
           return .ok (mkApp6 (Expr.const ``Or.rec []) p q motive cInl cInr scrut)
         -- Exists A P (Prop-only, 1 case: c_ex)
         if scrutTy.isAppOfArity ``Exists 2 && items.size == 4 then
@@ -882,6 +917,7 @@ partial def elabSTerm (ec : ElabCtx) (st : STerm) (expected? : Option Expr := no
               let pairE ← mkAppOptM ``Exists.intro #[some aTy, some pred, some wE, some hwE]
               mkForallFVars #[wE, hwE] (motive.beta #[pairE])
           let .ok cEx ← elabSTerm ec items[3]! (some cExExp) | return .error "E_TYPE"
+          let .ok cEx ← verifyExprType cEx cExExp | return .error "E_TYPE"
           return .ok (← mkAppOptM ``Exists.rec #[some aTy, some pred, some motive, some cEx, some scrut])
         return .error "E_TYPE"
 

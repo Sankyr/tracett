@@ -288,13 +288,16 @@ def test_track_b_lean_workbench_example_6_6_and_all_presets(tmp_path: Path) -> N
     assert len(s0["snapshot"]["zone1"]) == 2
     assert s0["focus"] == 0
 
-    # Verify Track-B tactics (IND=18, RW=19, UNFOLD=20) are legal in logit_mask on Lean session!
+    # Before INTRO (0 ctx vars, L0 defined): RW=19 & UNFOLD=20 are legal, IND=18 is gated off.
     m_open = st.get_mask([])
-    assert 18 in m_open["legal_ids"] and 19 in m_open["legal_ids"] and 20 in m_open["legal_ids"]
+    assert 18 not in m_open["legal_ids"] and 19 in m_open["legal_ids"] and 20 in m_open["legal_ids"]
 
     ex66 = next(ex for ex in SPEC_WORKED_EXAMPLES if ex["id"] == "spec_6_6")
     # Step through INTRO -> IND $0 -> TRY ?2 := refl -> RW $2 (FAIL E_UNIF) -> BACK ?1 (BAN)
     st.execute_command(ex66["walkthrough"][0]["cmd"])  # INTRO
+    # After INTRO ($0 : Nat in ctx): IND=18 is now legal alongside RW=19 and UNFOLD=20.
+    m_after_intro = st.get_mask([])
+    assert 18 in m_after_intro["legal_ids"] and 19 in m_after_intro["legal_ids"] and 20 in m_after_intro["legal_ids"]
     st.execute_command(ex66["walkthrough"][1]["cmd"])  # IND $0
     st.execute_command(ex66["walkthrough"][2]["cmd"])  # TRY ?2 := refl
     s_fail = st.execute_command(ex66["walkthrough"][3]["cmd"])  # RW $2 -> FAIL E_UNIF
@@ -361,8 +364,10 @@ def test_track_b_lean_workbench_example_6_6_and_all_presets(tmp_path: Path) -> N
         assert res_load["backend"] == "lean"
         assert res_load["focus"] == 0
         m_lean = _post("/api/session/mask", {"tokens": []})
-        assert 18 in m_lean["legal_ids"]  # IND legal on Lean backend
+        assert 18 not in m_lean["legal_ids"]  # IND gated off before INTRO (0 ctx vars)
         _post("/api/session/step", {"cmd": "INTRO"})
+        m_lean_after = _post("/api/session/mask", {"tokens": []})
+        assert 18 in m_lean_after["legal_ids"]  # IND legal on Lean backend once $0 is in ctx
         _post("/api/session/step", {"cmd": "TRY ?1 := refl"})
         res_qed = _post("/api/session/step", {"cmd": "QED"})
         assert res_qed["succeeded"] is True

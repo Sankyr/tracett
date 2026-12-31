@@ -167,6 +167,10 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
     let ec : ElabCtx := { sid := sess.sid, lemmas := sess.lemmas, ctxFVars := #[] }
     let .ok tyE ← elabSTerm ec tySt | return (sess, "FAIL E_TYPE")
     let .ok defE ← elabSTerm ec defSt (some tyE) | return (sess, "FAIL E_TYPE")
+    try
+      Lean.Meta.check defE
+    catch _ =>
+      return (sess, "FAIL E_TYPE")
     let defTy ← inferType defE
     if !(← isDefEq defTy tyE) then return (sess, "FAIL E_TYPE")
     if defE.hasSorry then return (sess, "FAIL E_TYPE")
@@ -766,6 +770,10 @@ def execStep (sess : SessionState) (cmdStr : String) : MetaM (SessionState × St
       match ← elabSTerm ec rhsSt (some gTy) with
       | .error e => return Except.error e
       | .ok pf =>
+        try
+          Lean.Meta.check pf
+        catch _ =>
+          return Except.error "E_TYPE"
         let pfTy ← inferType pf
         if !(← isDefEq pfTy gTy) then return Except.error "E_UNIF"
         cur.mvarId.assign pf
