@@ -111,10 +111,12 @@ def run_arm_b_ban_escalation(
                         "eval_calls": 0,
                         "learn_calls": 0,
                         "dup_ban_count": 0,
+                        "e_term_count": 0,
                         "seen_bans": set(),
                         "passed": False,
                         "steps_to_solve": None,
                         "pure_tracked_axioms": 0,
+                        "tracked_axiom_count": 0,
                         "winning_cmd_tokens": None,
                         "winning_cmds": None,
                         "winning_snapshot": None,
@@ -190,6 +192,8 @@ def run_arm_b_ban_escalation(
                     elif cmd_toks and cmd_toks[0] == LEARN_ID:
                         tr["learn_calls"] += 1
                     _, rep_txt = sess.step_tokens(cmd_toks)
+                    if rep_txt.startswith("FAIL E_TERM"):
+                        tr["e_term_count"] += 1
                     if rep_txt.startswith("BAN"):
                         if rep_txt in tr["seen_bans"]:
                             tr["dup_ban_count"] += 1
@@ -205,6 +209,7 @@ def run_arm_b_ban_escalation(
                     if valid_solve and tr["total_steps"] <= max_budget:
                         tr["passed"] = True
                         tr["steps_to_solve"] = tr["total_steps"]
+                        tr["tracked_axiom_count"] = int(sess.tracked_axiom_count)
                         tr["pure_tracked_axioms"] = int(sess.tracked_axiom_count) if tr["pure_lean"] else 0
                         tr["winning_cmd_tokens"] = [list(c) for c in tr["session_cmds"]]
                         tr["winning_cmds"] = [
@@ -282,6 +287,8 @@ def run_arm_b_ban_escalation(
                         "eval_calls": tr["eval_calls"],
                         "learn_calls": tr["learn_calls"],
                         "dup_ban_count": tr["dup_ban_count"],
+                        "e_term_count": tr["e_term_count"],
+                        "tracked_axiom_count": tr["tracked_axiom_count"],
                         "pure_tracked_axioms": tr["pure_tracked_axioms"],
                         "winning_cmd_tokens": tr["winning_cmd_tokens"],
                         "winning_cmds": tr["winning_cmds"],

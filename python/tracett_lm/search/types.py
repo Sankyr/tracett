@@ -23,9 +23,12 @@ class SearchReport(TypedDict, total=False):
     avg_kernel_steps: float
     avg_steps_solved: float
     total_gen_tokens: int
+    total_tracked_axioms: int
     pure_tracked_axioms: int
     pure_lean_total: int
     pure_lean_passed_0ax: int
+    total_e_term_count: int
+    e_term_rate: float
     eval_any_problems: int
     eval_any_rate: float
     total_eval_calls: int
@@ -123,7 +126,10 @@ def summarize_budget_outcomes(
     total_steps = sum(int(o["total_steps"]) for o in outcomes)
     total_gen_tokens = sum(int(o["total_gen_tokens"]) for o in outcomes)
     solved_steps = [int(o["steps_to_solve"]) for o in outcomes if o["passed"]]
+    total_tracked_axioms = sum(int(o.get("tracked_axiom_count", o.get("pure_tracked_axioms", 0))) for o in outcomes if o["passed"])
     pure_axioms = sum(int(o.get("pure_tracked_axioms", 0)) for o in outcomes if o["passed"])
+    total_e_term_count = sum(int(o.get("e_term_count", 0)) for o in outcomes)
+    e_term_rate = round(total_e_term_count / float(max(1, total_steps)), 6)
     pure_total = sum(1 for o in outcomes if o.get("pure_lean", False))
     pure_passed_0ax = sum(
         1
@@ -181,9 +187,12 @@ def summarize_budget_outcomes(
         "avg_kernel_steps": round(total_steps / max(1, n), 2),
         "avg_steps_solved": round(sum(solved_steps) / max(1, len(solved_steps)), 2) if solved_steps else 0.0,
         "total_gen_tokens": total_gen_tokens,
+        "total_tracked_axioms": total_tracked_axioms,
         "pure_tracked_axioms": pure_axioms,
         "pure_lean_total": pure_total,
         "pure_lean_passed_0ax": pure_passed_0ax,
+        "total_e_term_count": total_e_term_count,
+        "e_term_rate": e_term_rate,
         "eval_any_problems": eval_any_problems,
         "eval_any_rate": round(eval_any_problems / max(1, n), 6),
         "total_eval_calls": total_eval_calls,
