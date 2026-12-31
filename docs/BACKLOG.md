@@ -8,7 +8,7 @@ Append-only log of protocol, architecture, training, and benchmark ideas—recor
 > - **Track A (Self-Improving Data Flywheel for `10M–28M`):** [§3](#3-self-improving-data-flywheel-for-10m28m-expert-iteration-longer-rl--corpus-scaling) *(strictly pure from-scratch `v3_self`; §5.2 frontier distillation dropped from M7 and deferred to revisit later)*
 > - **Track B (External Credibility & Public Leaderboard Anchors):** [§4](#4-combinatorial-puzzle-benchmarks-sudoku-extreme--maze-hard-arxiv251004871--trm) + [§5.1](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3) *(done: Exp 17)* + [§6](#6-classical-enumerative--random-search-oracle-baselines-at-matched-budget-b--16-64-256) *(done: Exp 16)*
 > - **Track C (Learned Value-Guided Tree Search / `BAN`-Sharing MCTS):** [§7](#7-learned-value-guided-tree-search-fixing-arm-c--ban-sharing-verifier-mcts)
-> - **Track D (Real-World Compiler & Zero-Axiom Proof-Carrying Kernel):** [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track)
+> - **Track D (Real-World Compiler & Zero-Axiom Proof-Carrying Kernel):** [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track) *(done: Exp 21)*
 
 ---
 
@@ -174,7 +174,8 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 8. Real-World Compiler Integration & Zero-Axiom Proof-Carrying Kernel (`v1.0` Systems Track)
 
-- **Status:** Queued (Candidate Milestone 7 Track D — production verification & compiler engineering)
+- **Status:** **Completed** in Milestone 7 Phase 7.4 ([Experiment 21](experiments/21_v1_systems_and_zero_axiom.md), `checkpoints/exp21_v1_systems_and_zero_axiom.json`).
+  - **Key Results:** Direct Souper `.opt` / LLVM IR bridge ([`llvm_souper.py`](../python/tracett_lm/bridges/llvm_souper.py)) + `<100ms` classical-first hybrid router hit **`218/520` (`41.9%`, `p = 5.88e-6` vs. Classical `0.5s`, `218/218` independent Z3 verified, `21/21` Lean `bv_decide` LRAT certified)**; Track-B `O_SMT` (`OracleBridge.lean`) upgraded to native `omega`/`grind`/`bv_decide` certifying **`105/105`** Lean gold proofs and **`65/105`** `v3_self` Arm B solves (`8/8` `StateSpace.Inv`) with **`0` trusted external axioms** (`9/9` CLI verified); live `.lean` bridge ([`lean_io.py`](../python/tracett_lm/bridges/lean_io.py)) solved **`14/16` (`87.5%`)** cleanly in Stage 1 with **`14/14` (`100%`)** verified via `lean` CLI (`0` axioms). *(Optional follow-up: run Alive2/`opt` equivalence checks once installed locally, and extend `lean_io.py` premise indexing to broader `Std`/user repos.)*
 - **Trigger to revisit:** When evolving TraceTT from a self-contained research testbed into a real-world compiler superoptimizer and zero-axiom proof-carrying verification engine.
 - **Motivation:**
   - In `v1.0-alpha`, `O_SMT` operates in **tracked-axiom mode** (`libz3.so` is trusted without checking an LRAT/Alethe proof object inside the kernel), `Souper 52` consists of hand-transcribed LLVM/Hacker's Delight targets rather than live LLVM IR ingestion, and `Server.lean` intentionally runs zero-Mathlib over a closed stdlib.
@@ -297,21 +298,29 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 ## 11. Closing Remaining v11-Native Synthesis, Proof, & Oracle Gaps (Zero Spec Changes)
 
 - **Status:** Queued (post-Phase 7.3 model/data/oracle coverage; 100% representable in frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
-- **Motivation ([Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):**
-  - The `v3_self` `10.87M` looped flagship still leaves substantial headroom on problems that already fit natively inside v11: `24/52` unsolved on `SOUPER_TRANSFER_BENCHMARK`, `36/105` unsolved on `LEAN_EXTENDED_TRANSFER_BENCHMARK` (`35/105` under fallback lemma bank), and `5/8` unsolved on `miniF2F.Algebra`. Closing these requires richer disjoint data/flywheel coverage and wiring the remaining v11-frozen oracle certifiers—not changing the spec.
+- **Motivation ([Experiment 20](experiments/20_v3_flywheel_and_lemmas.md) & [Experiment 21](experiments/21_v1_systems_and_zero_axiom.md)):**
+  - The `v3_self` `10.87M` looped flagship still leaves substantial headroom on problems that already fit natively inside v11: `24/52` unsolved on `SOUPER_TRANSFER_BENCHMARK`, `0/100` neural solves on Exp 21's `cross_width_zext_sext_trunc` Souper tier, `36/105` unsolved on `LEAN_EXTENDED_TRANSFER_BENCHMARK` (`35/105` under fallback lemma bank), and `5/8` unsolved on `miniF2F.Algebra`. Closing these requires richer disjoint data/flywheel coverage and wiring the remaining v11-frozen oracle certifiers—not changing the spec.
 
 ### Planned Items
 
-1. **Remaining 2-Arg Hacker's Delight & Souper BV Identities (`24/52` Unsolved):**
-   - Expand disjoint Track-A procedural generators and verified `classical.py` / `Arm B` harvesting (strictly firewalled from `SOUPER_TRANSFER_BENCHMARK`) to cover multi-op 2-arg bitwise/arithmetic identities (e.g., `(x | y) - (x & y) = x ^ y`, `isolate_lsb`, masked consensus/carry identities, branchless `min`/`max`/saturating idioms) and deeper shared-subexpression `c_let` DAGs.
-2. **Harder `Init.Core.Prop`, Multi-Lemma `Init.Data.*`, & `miniF2F.Algebra` (`36/105` Unsolved):**
-   - Add disjoint Track-B generators and verified trajectory harvesting for multi-case propositional algebra (`Or.assoc`, `And.assoc`, De Morgan laws, classical excluded middle `em`), multi-lemma inductive arithmetic (`Nat.mul_comm`, `Nat.mul_assoc`, distributivity chains requiring helper lemmas), and linear/polynomial `Nat`/`Int`/`List` algebra (`miniF2F.Algebra`, currently `3/8`).
+1. **Remaining 2-Arg Hacker's Delight, Compound Cross-Width Cast Folds, & Track-A `EVAL`/Slot Gaps (`24/52` Souper + `0/100` Exp 21 `cross_width_zext_sext_trunc`):**
+   - Expand disjoint Track-A procedural generators and verified `classical.py` / `Arm B` harvesting (strictly firewalled from `SOUPER_TRANSFER_BENCHMARK` and Exp 21's `520`-target suite) to cover:
+     * **Multi-step cross-width `zext` / `sext` / `trunc` (`extract`) / `concat` + constant-fold & shift/mask chains** (`i8`/`i16`/`i32`/`i64`, where `v3_self` scored `0/100` in Exp 21 because Track-A training only included simple 1-step cross-width lifts, plus `concat 0 (extract 7 0 x) → x & 0x00FF` byte-masking and single-slot `STEP @0 → TRY ?0` discipline on multi-op `concat+extract` specs like `spec_6_8` so `modular_cut`'s `STEP @1` reflex doesn't fire prematurely),
+     * **Shift-sum & multi-operand `EVAL` precision:** Double-shift composition (`lshr`/`shl`/`ashr` adding shift amounts via `EVAL (add s1 s2)` rather than `mul`) and mixed-op constant selection (distinguishing divisor/shift operands from additive/mask constants on `div_pow2_add_sub_fold` and 64-bit hex masks),
+     * Multi-op 2-arg bitwise/arithmetic identities (e.g., `(x | y) - (x & y) = x ^ y`, `isolate_lsb`, masked consensus/carry identities, branchless `min`/`max`/saturating idioms) and deeper shared-subexpression `c_let` DAGs.
+2. **Harder `Init.Core.Prop`, Multi-Lemma `Init.Data.*`, Trivial `refl`/Nested-`IND`, & Post-`INTRO` `miniF2F.Algebra` (`36/105` Lean + `tb_ood` Gaps):**
+   - Add disjoint Track-B generators and verified trajectory harvesting targeting the exact failure modes from the post-Exp 21 trace audit:
+     * **0-binder & higher-order `refl` / definitional step goals:** Goals with zero `pi` binders (`List.length_nil`), higher-order function binders `(-> A B)` (`List.map_nil`), and inductive step branches that close immediately by `refl` without `RW` (`Nat.sub_zero`),
+     * **Nested multi-variable `IND` & constructor proofs:** Nested 2-variable `Bool` case splits (`IND $0` then `IND $1` inside each branch for `Bool.{and_comm,or_comm}`), `Iff` constructor proofs (`pair (lam ...) (lam ...)` for `Iff.refl`), multi-case propositional algebra (`Or.assoc`, `And.assoc`, De Morgan, `em`, nested `Or` splitting in `prop_4var` without redundant re-splits), and post-`IND` generalized `Eq`-contradiction discrimination (`IND $h_eq` inside `cons` branches for `triple_concat_nil`),
+     * **Post-`INTRO` `O_SMT` dispatch & multi-lemma arithmetic:** Calling `CALL ?h := O_SMT` on `Int` goals *after* `INTRO` (rather than attempting `IND $0` on non-inductive `Int`), plus multi-lemma inductive arithmetic (`Nat.mul_comm`, `Nat.mul_assoc`, distributivity chains) and linear/polynomial `Nat`/`Int`/`List` algebra (`miniF2F.Algebra`, currently `3/8`).
 3. **Proof-Producing `O_LIA`, `O_RING`, `O_SAT`, & `O_SIMP` Certifiers (Tokens Already Frozen in v11):**
    - Wire the remaining v11-frozen oracle tokens to proof-producing Lean 4 / Rust certifiers (`omega` for `O_LIA`, `ring` for `O_RING`, `bv_decide`/LRAT for `O_SAT`, bounded `simp` for `O_SIMP`) so decidable algebraic and propositional subgoals close in 1 kernel step with strictly **`0` trusted external axioms**.
    - *(Cross-reference [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track) / Phase 7.4 for direct LLVM IR / Souper `.opt` + Alive2 ingestion, raw `.lean` file I/O bridges, and zero-axiom proof-carrying `O_SMT`.)*
-4. **Runtime Exact-`BAN` Prefix-Trie Duplicate Blocking in `syntax/mask.rs`:**
-   - Extend `crates/tracett-core/src/syntax/mask.rs` (`session.logit_mask(prefix)`) with a lightweight prefix trie over already-`BAN`'d Zone-2 proposals (`STEP @k := <term>`, `TRY ?h := <term>`, tactic `BAN`s) so the decoder is prevented at the logit-mask layer from re-emitting an exact already-banned attempt before spending an oracle call.
-   - Directly eliminates the `50%–76%` `dup_ban` failure loop observed in [Experiment 15b](experiments/15b_failure_audit_and_mask_hardening.md) and [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md) (which otherwise required an explicit RL `dup_ban_penalty = 0.12`) with **zero spec, vocab, or grammar changes**—following the same pattern as `Exp 15b`'s active-mark `BACK` gating, backend-aware opcode gating, and width-bounded BV hex caps.
+4. **Runtime Exact-`BAN` Prefix-Trie Duplicate Blocking & Remaining Lean `mask.rs` Guards:**
+   - Extend `crates/tracett-core/src/syntax/mask.rs` (`session.logit_mask(prefix)`) with:
+     * A lightweight **prefix trie over already-`BAN`'d Zone-2 proposals** (`STEP @k := <term>`, `TRY ?h := <term>`, tactic `BAN`s) so the decoder is prevented at the logit-mask layer from re-emitting an exact already-banned attempt before spending an oracle call (eliminating the `50%–76%` `dup_ban` failure loop observed in [Exp 15b](experiments/15b_failure_audit_and_mask_hardening.md), [Exp 20](experiments/20_v3_flywheel_and_lemmas.md), and the post-Exp 21 trace audit),
+     * **Gate `EVAL` off on `BackendKind::Lean`** (stopping Track-A `EVAL (add (bv BV64 ...))` cross-track bleed on 0-binder Lean goals like `List.length_nil`), and optionally gate `IND $k` off when `$k` has a non-inductive type (`Int` / `Prop`) once type metadata is exposed to the mask.
+   - Zero spec, vocab, or grammar changes—following the same pattern as `Exp 15b`'s active-mark `BACK` gating, backend-aware opcode gating, and width-bounded BV hex caps.
 
 ---
 
