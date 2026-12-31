@@ -280,6 +280,18 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
    - **Core idea:** Replaces per-loop KV caches with a single shared token-derived base latent across all layers/recursions plus compact stage-specific delta latents (`~12×` KV compression while matching or beating vanilla looped transformers).
    - **TraceTT fit:** Bridges our zero-param `kv_cache_mode="shared_last"` approximation (`1.04 GB` at `R = 8`) and exact `per_loop` KV caching (`5.52 GB` at `R = 8`) if future scaling pushes `R >= 8` or `max_seq_len = 4096` on 8 GB VRAM.
 
+---
+
+## 10. Optional `3M` & `28M` Scaling Revisit (With All Cumulative Upgrades Active at Execution Time)
+
+- **Status:** Optional / Opportunistic (no explicit trigger — run whenever spare GPU cycles are available)
+- **Motivation ([Experiment 15](experiments/15_scaling_sweep.md), [Experiment 15b](experiments/15b_failure_audit_and_mask_hardening.md), & [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):**
+  - Since Experiment 15's original `3M → 9.71M → 28.4M` Plain scaling sweep (`18.6M`-token `v2` corpus, pre-hardening `mask.rs`, `60`-step GRPO), our mid-size `~10M` flagship has accumulated major orthogonal upgrades (e.g., `60.53M+`-token `v3_self` verified flywheel, hardened `mask.rs`, `wit_policy="latest_1"`, weight-tied recurrent depth + `shared_last` KV caching, and `180`-step Multi-`BAN` GRPO with `dup_ban_penalty = 0.12`), and future phases/backlog items may add further architecture, RL, corpus, and search improvements.
+  - Neither the **`~3M`** ultra-compact edge tier nor the **`~28M`** large tier has been retrained on this upgraded stack—and once the verified corpus exceeds `60M+` tokens (`>= 2.1` unique train tokens/param at `28M`), the `28M` tier finally escapes Experiment 15's `0.65` tok/param data wall.
+- **Planned Runs (whenever executed):**
+  - Train fresh matched **`~3M`** and **`~28M`** checkpoints (Plain and/or Looped, incorporating **every** data, kernel/mask, architecture, RL objective, and search upgrade that has landed in `main` as of execution time—such as the latest verified corpus, any adopted §7/§9 architecture/RL/KV upgrades like DiscoLoop, InfiLoop, Pass@k+PBA, or zero-axiom bridges).
+  - Re-run the full `~3M → ~10M → ~28M` head-to-head scaling matrix across all frozen ID, OOD, external (`Lean 105`, `Souper 52` / real LLVM IR), and compute-matched search benchmarks to measure (a) the true edge ceiling of a `3M` solver with the full modern stack, and (b) whether `28M` pulls cleanly ahead of the `~10M` flagship once data-starvation and earlier bottlenecks are gone.
+
 
 
 
