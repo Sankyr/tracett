@@ -292,6 +292,89 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
   - Train fresh matched **`~3M`** and **`~28M`** checkpoints (Plain and/or Looped, incorporating **every** data, kernel/mask, architecture, RL objective, and search upgrade that has landed in `main` as of execution time—such as the latest verified corpus, any adopted §7/§9 architecture/RL/KV upgrades like DiscoLoop, InfiLoop, Pass@k+PBA, or zero-axiom bridges).
   - Re-run the full `~3M → ~10M → ~28M` head-to-head scaling matrix across all frozen ID, OOD, external (`Lean 105`, `Souper 52` / real LLVM IR), and compute-matched search benchmarks to measure (a) the true edge ceiling of a `3M` solver with the full modern stack, and (b) whether `28M` pulls cleanly ahead of the `~10M` flagship once data-starvation and earlier bottlenecks are gone.
 
+---
+
+## 11. Closing Remaining v11-Native Synthesis, Proof, & Oracle Gaps (Zero Spec Changes)
+
+- **Status:** Queued (post-Phase 7.3 model/data/oracle coverage; 100% representable in frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
+- **Motivation ([Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):**
+  - The `v3_self` `10.87M` looped flagship still leaves substantial headroom on problems that already fit natively inside v11: `24/52` unsolved on `SOUPER_TRANSFER_BENCHMARK`, `36/105` unsolved on `LEAN_EXTENDED_TRANSFER_BENCHMARK` (`35/105` under fallback lemma bank), and `5/8` unsolved on `miniF2F.Algebra`. Closing these requires richer disjoint data/flywheel coverage and wiring the remaining v11-frozen oracle certifiers—not changing the spec.
+
+### Planned Items
+
+1. **Remaining 2-Arg Hacker's Delight & Souper BV Identities (`24/52` Unsolved):**
+   - Expand disjoint Track-A procedural generators and verified `classical.py` / `Arm B` harvesting (strictly firewalled from `SOUPER_TRANSFER_BENCHMARK`) to cover multi-op 2-arg bitwise/arithmetic identities (e.g., `(x | y) - (x & y) = x ^ y`, `isolate_lsb`, masked consensus/carry identities, branchless `min`/`max`/saturating idioms) and deeper shared-subexpression `c_let` DAGs.
+2. **Harder `Init.Core.Prop`, Multi-Lemma `Init.Data.*`, & `miniF2F.Algebra` (`36/105` Unsolved):**
+   - Add disjoint Track-B generators and verified trajectory harvesting for multi-case propositional algebra (`Or.assoc`, `And.assoc`, De Morgan laws, classical excluded middle `em`), multi-lemma inductive arithmetic (`Nat.mul_comm`, `Nat.mul_assoc`, distributivity chains requiring helper lemmas), and linear/polynomial `Nat`/`Int`/`List` algebra (`miniF2F.Algebra`, currently `3/8`).
+3. **Proof-Producing `O_LIA`, `O_RING`, `O_SAT`, & `O_SIMP` Certifiers (Tokens Already Frozen in v11):**
+   - Wire the remaining v11-frozen oracle tokens to proof-producing Lean 4 / Rust certifiers (`omega` for `O_LIA`, `ring` for `O_RING`, `bv_decide`/LRAT for `O_SAT`, bounded `simp` for `O_SIMP`) so decidable algebraic and propositional subgoals close in 1 kernel step with strictly **`0` trusted external axioms**.
+   - *(Cross-reference [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track) / Phase 7.4 for direct LLVM IR / Souper `.opt` + Alive2 ingestion, raw `.lean` file I/O bridges, and zero-axiom proof-carrying `O_SMT`.)*
+4. **Runtime Exact-`BAN` Prefix-Trie Duplicate Blocking in `syntax/mask.rs`:**
+   - Extend `crates/tracett-core/src/syntax/mask.rs` (`session.logit_mask(prefix)`) with a lightweight prefix trie over already-`BAN`'d Zone-2 proposals (`STEP @k := <term>`, `TRY ?h := <term>`, tactic `BAN`s) so the decoder is prevented at the logit-mask layer from re-emitting an exact already-banned attempt before spending an oracle call.
+   - Directly eliminates the `50%–76%` `dup_ban` failure loop observed in [Experiment 15b](experiments/15b_failure_audit_and_mask_hardening.md) and [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md) (which otherwise required an explicit RL `dup_ban_penalty = 0.12`) with **zero spec, vocab, or grammar changes**—following the same pattern as `Exp 15b`'s active-mark `BACK` gating, backend-aware opcode gating, and width-bounded BV hex caps.
+
+---
+
+## 12. Expanding Real-World Coverage via v11-Compatible Encodings (Zero Spec Changes)
+
+- **Status:** Queued (encoding helpers, synthetic generators, and training coverage; zero changes to frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
+- **Motivation:** Several real-world compiler and verification patterns are not first-class primitives in v11, yet can be represented cleanly today inside v11's type system (`(sig A B)` products up to scalar leaf arity `<= 64`, arbitrary `(BV w)` for `1 <= w <= 4096`, `Nat` structural `elim`, and `StepRel`/`Reach`/`Inv`).
+
+### Planned Encoding Tracks
+
+1. **LLVM `nsw` / `nuw` Overflow Preconditions & `poison` / `undef` Value-Flag Semantics:**
+   - Encode LLVM `nsw` / `nuw` no-wrap assumptions directly as Track-A preconditions (`(-> (Not <overflow_pred>) ...)`), and encode `poison` / `undef` propagation via non-dependent product pairs `(sig BVw Bool)` (already flattened and supported in both `Code` and `O_SMT` up to `arity <= 64`).
+   - Add encoder/decoder helpers alongside Phase 7.4's LLVM/Souper bridge plus disjoint Track-A training generators so real LLVM InstCombine / Alive2 rewrites with `nsw`/`nuw`/poison semantics train and verify cleanly inside v11.
+2. **Object-Layer Loops & General Algorithms via Fuel-Indexed `Nat` `elim` Recursion:**
+   - Represent bounded iterative algorithms, loops, and transition loops in the v11 object layer via fuel-indexed structural recursion `f : (-> Nat (-> A B))` using `elim` (paired with `StepRel` / `Reach` / `Inv` for invariant/reachability obligations).
+   - Build disjoint generators for loop-invariant preservation, fuel-monotone refinement, and verified iterative algorithm kernels.
+3. **Encoded Length-Indexed Vectors, Finite Structs/Enums, & Non-Standard Bitwidths `(BV w)`:**
+   - **Pre-v2 Length-Indexed `Vec`:** Encode length-indexed vectors as `(sig (List A) (Eq _ (len ^0) n))` with reusable `LEARN` lemmas for length-preserving `cons`/`append`/`map`.
+   - **Finite Structs, Records, & Enums:** Encode product records and finite sum/enum tags using nested `(sig ...)`, `Bool`/`BV`/`Nat` discriminants, and `LEARN` accessors/constructors.
+   - **Non-Standard Compiler/Hardware Bitwidths `(BV w)` (`1 <= w <= 4096`):** Extend Track-A generators, `O_FUZZ`, and `O_SMT` training beyond `BV8`/`BV16`/`BV32`/`BV64` to arbitrary LLVM/hardware widths (e.g., `i1`, `i3`, `i7`, `i12`, `i24`, `i48`, `i128`, `i256`), which are already legal in v11 via `(BV <hex>)`.
+
+---
+
+## 13. v12 / v2 Spec & Kernel Extensions (v11 Pain Points & Beyond-v11 Expressiveness)
+
+- **Status:** Future Spec Track (requires a new `v12`/`v2` specification, vocab/mask update, and kernel/Lean backend revision; **never** mutate frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
+- **Motivation:** Consolidates both (A) the concrete **v11 protocol, context, indexing, and mask pain points** surfaced empirically across Experiments `01–20`, and (B) the real-world **language and domain expressiveness extensions** genuinely unrepresentable or deliberately excluded in v11—leveraging v11's 4 reserved spare byte slots (`252..255`) and a follow-on v12/v2 vocabulary revision.
+
+### A. Protocol, Context, Indexing, & Mask Ergonomics (v11 Empirical Pain Points)
+
+1. **Compact Type-Only Zone-1/2 Lemma Headers (`LEARN_SIG` / Proof-Elided Verified Imports):**
+   - *Diagnosis ([Experiment 15](experiments/15_scaling_sweep.md), [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):* In v11, every `LEARN Lk : <Prop> := <proof_term>` keeps the entire `80–150`-token raw lambda/eliminator proof term in Zone 1/Zone 2 forever, even though downstream tactics (`RW (Lk ...)`, `TRY`) only need the signature `Lk : <Prop>`. Unconditionally pre-loading 4 retrieved `VerifiedLemmaBank` lemmas (`~400–500` extra Zone-1 tokens) crashed `10.87M` `Lean 105` greedy accuracy from **`63/105 (60.0%) → 23/105 (21.9%)`** (`+0/-40`, `p < 1e-12`), and long mid-branch `LEARN` commands forced raising `max_cmd_tokens` from `96 → 140`.
+   - *v12 Extension:* Once kernel-verified, elide the proof body from the model snapshot (`LEMMA Lk : <type>`, ~15–25 tokens, referencing a hash-verified internal kernel proof store) while preserving strict `0`-axiom soundness.
+2. **Canonical Recency-Bounded `WIT` (`WitPolicy::Latest(1)`) & Delta Context Rendering in Zone 3:**
+   - *Diagnosis ([Experiment 06](experiments/06_matched_3zone_vs_flat_cot.md), [Experiment 07](experiments/07_grpo_no_wit_ablation.md), [Experiment 09](experiments/09_track_b_sft_and_wit_ablation.md)):* v11 defaults to retaining `WIT [...]` on *every* Zone-2 `BAN` (`O(k_fail)` high-entropy hex growth), which degraded `modular_cut` at `k_fail = 4` (`82%` vs. `100%`, `p = 0.0039`), added `+101` tokens and cut throughput `-40%` at `k_fail = 6`, and forced adopting out-of-spec `WitPolicy::Latest(1)` as the default from Milestone 5 onward. Similarly, Track-B `TRY`/`IND` replies reprint the entire local context `[$0 : ...; ... $11 : ...]` on every Zone-3 turn, bloating multi-branch Lean snapshots.
+   - *v12 Extension:* Make `WitPolicy::Latest(1)` part of the canonical Zone-2 transition rule and render the full local context only on the *current* focused goal (compact deltas on earlier Zone-3 turns).
+3. **Unified Binder Indexing (`^k` / `$j` / `c_var Nk`) & Wider Direct `?h`/`$j` Tables:**
+   - *Diagnosis ([Experiment 15b](experiments/15b_failure_audit_and_mask_hardening.md), [Experiment 17](experiments/17_llm_upper_bound.md), [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):* A single v11 session juggles three distinct binder-numbering schemes—reverse De Bruijn `^0..^7` inside `lam`/`pi`, forward context indices `$0..$15` after `INTRO`/`IND`, and `c_var N0..` inside `Code` `c_let`—plus a harsh `?0..?15 → ?+<10>` overflow cliff. This drove systematic off-by-one post-`IND` `$j` errors (`cons_inj_head` in `Exp 15b`), `21%–42%` `E_TERM` on `Qwen3.5-9B` (`Exp 17`), and `?16` overflow friction on 5-var `prop_logic` goals (`Exp 20`).
+   - *v12 Extension:* Unify binder indexing across object terms and `Code` `c_let` where practical and widen direct `?h`/`$j` address tables (e.g., `0..31`) to avoid overflow sigils on realistic multi-branch proofs.
+4. **Formalizing Semantic Mask Invariants in the v12 Spec:**
+   - *Diagnosis ([Experiment 15b](experiments/15b_failure_audit_and_mask_hardening.md), [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):* v11's purely syntactic LL(2) mask spec left critical semantic invariants unspecified, initially allowing `BACK` with no active rollback mark (`FAIL E_TERM` loops), Track-A `c_op`/`bv` tokens bleeding into Lean 4 sessions (causing `28.4M` greedy `Lean 105` to drop `47 → 34/105`, `p = 0.00235`), and unbounded `<FFFFFF...>` hex literals up to `1,024` digits inside `(bv BV32 <...>)`.
+   - *v12 Extension:* Formally codify `Exp 15b`'s active-mark `BACK` gating, backend-aware opcode gating, width-bounded BV hex caps, and exact-`BAN` duplicate blocking (tracked for v11 runtime implementation in [§11.4](#11-closing-remaining-v11-native-synthesis-proof--oracle-gaps-zero-spec-changes)) as normative mask requirements in the v12 specification.
+5. **Multi-Binder `INTROS` & Tactic-Proved `LEMMA` Subgoals:**
+   - *Diagnosis ([Experiment 14](experiments/14_phase63_learn_eval_and_external_transfer.md), [Experiment 15](experiments/15_scaling_sweep.md), [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):* Peeling 6–10 binders on Track B burns 6–10 full LLM decode + Lean IPC turns of `INTRO`, consuming half of a `B = 16` search budget before the first real proof step. Likewise, mid-branch `LEARN` forces one-shot synthesis of raw, fully-elaborated `(lam ... (elim ...))` terms instead of interactive tactic proving.
+   - *v12 Extension:* Add `INTROS` (or `INTRO N<k>`) to peel binders in 1 turn, and allow interactive tactic-proved `LEMMA Lk : <Prop>` subgoals that compile down to a signature-only Zone-2 header on `QED`.
+6. **Weighted Hardware / LLVM `Code` Cost Tables & General Track-B MDL `cost` Judgments:**
+   - *Diagnosis ([Experiment 16](experiments/16_classical_baselines.md), [Experiment 20](experiments/20_v3_flywheel_and_lemmas.md)):* Track-A's uniform `cost = 1` per `c_op` treats cheap bitwise/add instructions identically to expensive `mul`/`div`/`rem`, limiting hardware-realistic superoptimization. Meanwhile, Track B lacks a general `cost`/MDL judgment outside `Code`, blocking compression-constrained synthesis domains (e.g., lookup-table-prone benchmarks like ARC-AGI).
+   - *v12 Extension:* Add weighted LLVM/hardware op cost tables for Track A and introduce a general term-size/MDL `cost` judgment for Track B. *(Zero-axiom proof-carrying `O_SMT` across both tracks requires zero spec changes and is tracked in [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track) / [§11.3](#11-closing-remaining-v11-native-synthesis-proof--oracle-gaps-zero-spec-changes).)*
+
+### B. Language & Domain Expressiveness Extensions (Genuinely Beyond v11)
+
+7. **Track-A `Code` v2 — Loops, IEEE-754 Floating-Point, Heap Memory/Arrays, & Cross-Theory Casts:**
+   - **Bounded / Structured Loops in `Code`:** Extend Track-A `Code` beyond loop-free combinational DAGs with a structured counted-loop combinator (`c_for`) + explicit cost/iteration-bound judgment and SMT unrolling or loop-invariant checking, enabling synthesis of real multi-iteration kernels (CRC, SIMD reductions, popcount/buffer loops).
+   - **IEEE-754 Floating-Point (`FP32` / `FP64` via `QF_FP`):** Add IEEE-754 float sorts, rounding-mode primitives, `O_SMT` (`QF_FP`) verification, and `O_FUZZ` corner-case sampling (`±0`, subnormals, `±Inf`, `NaN`).
+   - **Heap Memory & Array `load` / `store` (`QF_ABV`):** Add functional array / memory-state primitives to `Code` so pointer/buffer peepholes, redundant load/store elimination, and bounds-check optimizations can be synthesized and verified end-to-end.
+   - **`BV`↔`Nat`/`Int` Conversion Casts & Relaxed Width/Arity Caps:** Add explicit zero-/sign-extending casts bridging `BV` and `Nat`/`Int` (for mixed compiler/math proofs like `Nat` indices ↔ `BV64` offsets) and raise v11's `MAX_BV_WIDTH = 4096` / scalar leaf `arity <= 64` limits for wide SIMD and cryptographic primitives.
+8. **Track-B Core Language v2 (4 Spare Slots `252..255` + v2 Vocab):**
+   - **Native User-Defined Inductive Data Types (`DATA` / `ctor`):** First-class inductive definitions (trees, ASTs, `Option`, `Result`, compiler IRs) with kernel-generated eliminators, replacing ad-hoc `sig`/`Nat` encodings.
+   - **Native Length-Indexed Vectors (`Vec A n`):** First-class dependent vectors with definitional length indexing instead of `(sig (List A) (Eq _ (len ^0) n))` proof wrappers.
+   - **General / Potentially Non-Terminating Recursion (`Partial` / `fix`):** Guarded/monadic general recursion for modeling arbitrary real-world recursive programs beyond structural `elim`.
+   - **External Library Imports & Continuous Math (`Real` / `Complex` / Mathlib):** Namespaced external module imports in `Server.lean` plus `Real` / `Complex` analysis primitives so TraceTT can target Mathlib, continuous-analysis `miniF2F` inequalities, and Putnam-class theorems beyond discrete `Init.*`.
+
+
 
 
 
