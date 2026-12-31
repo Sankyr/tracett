@@ -92,7 +92,8 @@ def test_example_6_3_int_inv_reach_and_buggy_invariant_wit_py() -> None:
     _step_masked(sess, "CALL ?4 := O_SMT", "OK")
     _step_masked(sess, "QED", "OK")
     assert sess.succeeded is True
-    assert sess.tracked_axiom_count == 1
+    # Phase 7.4: Track-B O_SMT discharges Example 6.3 via Lean 4 `omega` with 0 trusted axioms!
+    assert sess.tracked_axiom_count == 0
 
 
 def test_example_6_6_lean_backend_roundtrip_and_mask() -> None:

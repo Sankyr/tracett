@@ -3,14 +3,14 @@
 //! strict DFS `FOCUS`, tree-scoped `@`-slots, and local cuts (Spec Section 4.4).
 
 use crate::ast::*;
-use crate::backend::{BackendKind, BackendStepMeta, KernelBackend, LeanBackend, LeanGoalData};
+use crate::backend::{BackendKind, BackendStepMeta, ExportedLeanProof, KernelBackend, LeanBackend, LeanGoalData};
 use crate::check::*;
 use crate::core_term::*;
 use crate::eval::*;
 use crate::fuzz::{run_fuzz, FuzzOutcome};
 use crate::parser::{parse_cmd_tokens, Parser};
 use crate::printer::{cap_term, cmd_tokens, reply_tokens, term_tokens};
-use crate::smt::{solve_smt, SmtOutcome};
+use crate::smt::{export_smt_and_lean_certificate, solve_smt, SmtOutcome, TrackACertificate};
 use crate::vocab::{detokenize, tokenize, Token};
 use num_traits::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +58,7 @@ pub struct KernelState {
     pub focus: Option<usize>,
     pub next_hole: usize,
     pub tracked_axioms: Vec<CoreTerm>,
+    pub smt_certificates: Vec<TrackACertificate>,
 }
 
 impl Default for KernelState {
@@ -69,6 +70,7 @@ impl Default for KernelState {
             focus: None,
             next_hole: 0,
             tracked_axioms: Vec::new(),
+            smt_certificates: Vec::new(),
         }
     }
 }
@@ -248,6 +250,55 @@ impl SearchMachine {
         match self.backend_kind {
             BackendKind::TrackA => self.state.tracked_axioms.len(),
             BackendKind::Lean => self.lean_tracked_axioms,
+        }
+    }
+
+    /// Export canonical SMT-LIB2 scripts for all surviving Track-A `O_SMT` obligations.
+    pub fn export_smt_scripts(&self) -> Vec<String> {
+        self.state
+            .smt_certificates
+            .iter()
+            .map(|c| c.smt_script.clone())
+            .collect()
+    }
+
+    /// Export standalone Lean 4 `bv_decide` / `omega` / `grind` certificate modules
+    /// for all surviving Track-A `O_SMT` obligations.
+    pub fn export_lean_bv_certificates(&self) -> Vec<String> {
+        self.state
+            .smt_certificates
+            .iter()
+            .filter_map(|c| c.lean_module.clone())
+            .collect()
+    }
+
+    /// Export a kernel-checked Lean 4 proof module + transitive axiom list after `QED`.
+    /// On Track B (`BackendKind::Lean`), queries Lean's `EXPORT_PROOF` RPC directly.
+    /// On Track A (`BackendKind::TrackA`), returns the combined Lean 4 `bv_decide` certificate
+    /// module covering all surviving `O_SMT` obligations.
+    pub fn export_lean_proof(&mut self) -> Result<ExportedLeanProof, String> {
+        if !self.succeeded {
+            return Err("session has not reached QED".to_string());
+        }
+        match self.backend_kind {
+            BackendKind::Lean => self
+                .lean_backend
+                .as_mut()
+                .ok_or_else(|| "missing Lean backend".to_string())?
+                .export_proof(),
+            BackendKind::TrackA => {
+                let certs = self.export_lean_bv_certificates();
+                if certs.is_empty() {
+                    return Ok(ExportedLeanProof {
+                        axioms: Vec::new(),
+                        lean_code: "-- Pure kernel Track-A QED (zero O_SMT obligations)\n".to_string(),
+                    });
+                }
+                Ok(ExportedLeanProof {
+                    axioms: Vec::new(),
+                    lean_code: certs.join("\n-- ---\n"),
+                })
+            }
         }
     }
 
@@ -805,6 +856,17 @@ impl SearchMachine {
                 match solve_smt(&cur.goal, &self.lemmas, &cur.slots, &cur.ctx, self.config.smt_timeout_ms) {
                     Ok(SmtOutcome::Unsat) => {
                         let pre_state = self.state.clone();
+                        let cert_idx = self.state.smt_certificates.len();
+                        if let Ok(cert) = export_smt_and_lean_certificate(
+                            &cur.goal,
+                            &self.lemmas,
+                            &cur.slots,
+                            &cur.ctx,
+                            self.config.smt_timeout_ms,
+                            &format!("tracett_track_a_cert_{}", cert_idx),
+                        ) {
+                            self.state.smt_certificates.push(cert);
+                        }
                         self.state.tracked_axioms.push(cur.goal.clone());
                         let proof = CoreTerm::OracleProof(Oracle::Smt, Box::new(cur.goal.clone()));
                         let reply = self.close_hole(cur_id, proof);
@@ -872,6 +934,17 @@ impl SearchMachine {
                         }
                         match solve_smt(&cprop, &self.lemmas, &empty_slots, &[], self.config.smt_timeout_ms) {
                             Ok(SmtOutcome::Unsat) => {
+                                let cert_idx = self.state.smt_certificates.len();
+                                if let Ok(cert) = export_smt_and_lean_certificate(
+                                    &cprop,
+                                    &self.lemmas,
+                                    &empty_slots,
+                                    &[],
+                                    self.config.smt_timeout_ms,
+                                    &format!("tracett_track_a_cert_{}", cert_idx),
+                                ) {
+                                    self.state.smt_certificates.push(cert);
+                                }
                                 self.state.tracked_axioms.push(cprop.clone());
                                 self.lemmas.insert(lem, Binding { ty: cprop, def: None, locked: false });
                                 let reply = Reply::Ok(Vec::new());
@@ -920,6 +993,17 @@ impl SearchMachine {
                         match solve_smt(&cprop, &self.lemmas, &cur.slots, &cur.ctx, self.config.smt_timeout_ms) {
                             Ok(SmtOutcome::Unsat) => {
                                 let pre_state = self.state.clone();
+                                let cert_idx = self.state.smt_certificates.len();
+                                if let Ok(cert) = export_smt_and_lean_certificate(
+                                    &cprop,
+                                    &self.lemmas,
+                                    &cur.slots,
+                                    &cur.ctx,
+                                    self.config.smt_timeout_ms,
+                                    &format!("tracett_track_a_cert_{}", cert_idx),
+                                ) {
+                                    self.state.smt_certificates.push(cert);
+                                }
                                 self.state.tracked_axioms.push(cprop.clone());
                                 if let Some(h) = self.state.holes.get_mut(&cur_id) {
                                     h.slots.insert(slot, Binding { ty: cprop.clone(), def: None, locked: false });

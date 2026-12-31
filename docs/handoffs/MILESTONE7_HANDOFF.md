@@ -198,7 +198,10 @@ Combines **Backlog §3** (Expert Iteration, Longer RL, Zero-Support Gaps) + **Ba
    - Auto-translate standard Mathlib-free `.lean` theorem statements into **clean Zone-1** TraceTT v11 `GOAL`s first (avoiding unconditional turn-0 Zone-1 proof-term bloat per Exp 20), with **fallback-gated Stage-2 retrieval** from `VerifiedLemmaBank` (`Init`/`Std`/user files) only when clean search fails, and export winning TraceTT traces back into standalone, independently checkable `.lean` files.
    - Save benchmark & certification metrics to `checkpoints/exp21_v1_systems_and_zero_axiom.json` and document in `docs/experiments/21_v1_systems_and_zero_axiom.md`.
 
-**Exit Gate 7.4:** `500+` real mined LLVM/Souper IR peepholes (stratified across `cost >= 3` / `c_let` / cross-width / bitwise tiers) evaluated end-to-end with verified LLVM IR emission (pure classical vs. pure `v3_self` `10.87M` Looped vs. `<100ms` hybrid router), standalone `.lean` round-trip verified by `lean` CLI with fallback-gated Zone-1 retrieval, and **`0` trusted external axioms** across both Track-A and Track-B `O_SMT`-assisted proofs.
+**Exit Gate 7.4 — COMPLETE (`Exp 21`, `docs/experiments/21_v1_systems_and_zero_axiom.md`):**
+- `520` firewall-disjoint Souper `.opt` / LLVM IR peepholes (`290` at `cost >= 3`) evaluated end-to-end: `<100ms` Classical-First Hybrid Router (`OE 0.1s → v3_self Arm B B=64`) reaches **`218/520` (`41.9%`, `p = 5.88e-6` vs. OE `0.5s`, `p = 6.78e-21` vs. Pure Neural Arm B)** with **`218/218` (`100%`)** independent Z3 validation and **`21/21` (`100%`)** Track-A Lean 4 `bv_decide` LRAT certificates (`0` untrusted axioms).
+- Track-B `O_SMT` upgraded in `lean/TraceTT/OracleBridge.lean` (`omega` / `grind` / `Int` quadratic / `bv_decide` + `EXPORT_PROOF`): **`105/105`** `Lean Extended` gold proofs and **`65/105`** `v3_self` Arm B solves (`8/8` `StateSpace.Inv` + `miniF2F.int_am_gm_2xy`) certify with **`tracked_axiom_count == 0`** (`9/9` standalone `.lean` CLI verified).
+- Live `.lean` file round-trip (`python/tracett_lm/bridges/lean_io.py`, clean Stage-1 + fallback-gated Stage-2 `VerifiedLemmaBank`): **`14/16` (`87.5%`)** solved and **`14/14` (`100%`)** independently verified by `~/.elan/bin/lean` CLI with **`0` untrusted external axioms**.
 
 ---
 

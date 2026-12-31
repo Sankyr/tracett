@@ -12,7 +12,7 @@
 ```
 
 > **Deep Dives:**
-> - **Full Technical Report (Experiments 01–20):** [`docs/REPORT.md`](docs/REPORT.md)
+> - **Full Technical Report (Experiments 01–21):** [`docs/REPORT.md`](docs/REPORT.md)
 > - **Codebase Walkthrough & Compiler/ML Glossary:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 > - **Frozen Language & Protocol Specification (v11):** [`docs/tracett_v11_spec.md`](docs/tracett_v11_spec.md)
 > - **Individual Experiment Reports:** [`docs/experiments/`](docs/experiments/) | **Future Ideas:** [`docs/BACKLOG.md`](docs/BACKLOG.md)
@@ -32,6 +32,8 @@
 | **Track-B Frozen OOD (`180`, greedy)** | `66.7%` | `66.7%` (`67.2%`) | **`73.9%` (`133`)** | `66.7%` (`120/180`) | `30/30` on `double_unfold_nat`, `len_concat_assoc`, `nested_add_zero`, `reach_3branch` |
 | **Real Lean 4 Extended (`105`, `0` pure ax)** | `46.7%` (`52.4%`) | `44.8%` (`53.3%`) | `47.6%` (`55.2%`) | **`60.0%` greedy / `65.7%` Arm B (`69/105`, `70/105` fallback bank)** ★ | **`58/89` pure `0`-ax**, beats `28M v2` (`p=0.0044`) & `Qwen3.5-9B` (`25/105`, `p=7e-8`), ties Classical BFS (`71/105`, `p=0.87`, **`89/105` union**) |
 | **Peak Eval VRAM (`Arm B`, `B=256`)** | `0.70–1.39 GB` | `1.59–2.97 GB` | `0.39–0.58 GB` | **`0.35–0.48 GB`** ★ | Weight-tied `looped_1p_4r_1c_384d` + `shared_last` KV cache (`4×` leaner than `28M`) |
+| **520 Souper/LLVM IR Peepholes ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md))** | — | — | — | **`41.9%` (`218/520`) Hybrid Router** ★ | `<100ms` OE → `v3_self` Arm B (`B=64`): `+10.0 pp` over OE `0.5s` (`p=5.9e-6`), **`218/218` Z3** + **`21/21` Lean `bv_decide` LRAT** |
+| **Zero-Axiom Kernel & Live `.lean` CLI ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md))** | — | — | — | **`0` external axioms (Track A & B)** ★ | `105/105` Lean gold + `65/105` `v3_self` (`8/8` `StateSpace.Inv`) + `14/16` live `.lean` files verified by `lean` CLI (`0` `smtAxiom` / `sorryAx`) |
 
 ### Key Visual Findings
 
@@ -53,6 +55,7 @@
 4. **Sign-Aware Rollback GRPO + Witness `EVAL` + Native `BAN` Escalation compound ([Exp 02](docs/experiments/02_milestone4_core_ablations.md), [Exp 14](docs/experiments/14_phase63_learn_eval_and_external_transfer.md), [Exp 14b](docs/experiments/14b_v2_search_and_k4.md)):** Prevents naive-RL `BACK` collapse, more than doubles Track-A OOD greedy accuracy (`17.8% → 43.3%`, `p = 3.54e-9`), and lets `BAN` Escalation statistically beat `Best-of-N` (`p = 0.0391`) and `BFS-Tree` (`p = 0.0215`) at matched `B = 256` compute.
 5. **Verified symbolic mastery without mask dependency ([Exp 13b](docs/experiments/13b_reviewer_controls.md)):** Raw 256-way unmasked decoding yields **`0/1,149` discordant pairs** across Spec 9 + ID + Rung-1 (`10/52` identical on Souper), while step-matched `v2` Joint SFT beats a `3,920`-step Track-B specialist on Lean `105` (`52/105` vs. `42/105`, `p = 0.0213`, `0` pure axioms).
 6. **Pure from-scratch verified flywheel + weight-tied recurrent depth (`looped_1p_4r_1c_384d`) delivers a step-change at `10.87M` ([Exp 18](docs/experiments/18_looped_depth_ablation.md), [Exp 20](docs/experiments/20_v3_flywheel_and_lemmas.md)):** Scaling `data/joint_ab_v3_self/` to `60.53M` verified tokens (`0` external LLM distillation) + `180`-step Multi-`BAN` GRPO with explicit `dup_ban_penalty = 0.12` jumps a single `10.87M` checkpoint (`0.35–0.48 GB` eval VRAM) to **99.0% Track-A ID**, **90.0% Track-A OOD (`162/180`)**, **53.8% LLVM/Souper (`28/52`)**, and **65.7% Lean `105` (`69/105`, `70/105` fallback bank, `0` pure axioms — tying Classical Rule BFS `71/105` and beating `828×`-larger `Qwen3.5-9B` `25/105`)**.
+7. **Zero trusted external axioms + real-world compiler/Lean bridges ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md)):** Upgrading Track-B `O_SMT` (`lean/TraceTT/OracleBridge.lean`) to Lean 4's native `omega`/`grind`/`bv_decide` certifies all `105/105` `Lean Extended` theorems (including `StateSpace.Inv` and `miniF2F.Algebra`) with **`0` external axioms**, while Track-A exports checkable Lean 4 `bv_decide` LRAT certificates (`21/21` verified). On `520` stratified Souper `.opt` / LLVM IR peepholes, a `<100ms` classical-first hybrid router (`OE 0.1s → v3_self Arm B`) reaches **`218/520` (`41.9%`, `p = 5.9e-6` vs. `0.5s` classical, `218/218` Z3 verified)**, and `14/16` (`87.5%`) live Mathlib-free `.lean` files round-trip cleanly through `lean` CLI with `0` untrusted axioms.
 
 ---
 
@@ -63,7 +66,7 @@
 (cd lean && lake build)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 2. Run the full verification suites (30 Rust kernel/soundness/Lean tests + 112 CPU Python tests)
+# 2. Run the full verification suites (32 Rust kernel/soundness/Lean tests + 152 CPU Python tests)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 

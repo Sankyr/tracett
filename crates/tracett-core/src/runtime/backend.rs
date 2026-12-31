@@ -49,6 +49,13 @@ pub struct LeanGoalData {
     pub goal: String,
 }
 
+/// Kernel-checked Lean 4 proof module + transitive axiom list exported after `QED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedLeanProof {
+    pub axioms: Vec<String>,
+    pub lean_code: String,
+}
+
 /// Trait implemented by external/pluggable verification kernels (e.g., Lean 4 `MetaM`).
 pub trait KernelBackend: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> BackendKind;
@@ -58,6 +65,7 @@ pub trait KernelBackend: Send + Sync + std::fmt::Debug {
     fn query_goal(&mut self) -> Result<LeanGoalData, String>;
     fn accept_oracle(&mut self, hole_id: usize) -> Result<BackendStepResult, String>;
     fn accept_oracle_lemma(&mut self, lemma_id: usize, prop_str: &str) -> Result<BackendStepResult, String>;
+    fn export_proof(&mut self) -> Result<ExportedLeanProof, String>;
 }
 
 struct LeanWorker {
@@ -457,4 +465,44 @@ impl KernelBackend for LeanBackend {
         })?;
         parse_meta_and_reply(&resp)
     }
+
+    fn export_proof(&mut self) -> Result<ExportedLeanProof, String> {
+        let sid = self.sid;
+        let resp = with_lean_worker(self.worker_idx, |w| {
+            w.rpc(&format!("EXPORT_PROOF {}", sid))
+        })?;
+        let parts: Vec<&str> = resp.splitn(3, '\t').collect();
+        if parts.len() != 3 || parts[0] != "PROOF" {
+            return Err(format!("Lean EXPORT_PROOF failed: {}", resp));
+        }
+        let axioms = if parts[1].is_empty() {
+            Vec::new()
+        } else {
+            parts[1].split(',').map(|s| s.to_string()).collect()
+        };
+        let lean_code = unescape_rpc_string(parts[2]);
+        Ok(ExportedLeanProof { axioms, lean_code })
+    }
+}
+
+fn unescape_rpc_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

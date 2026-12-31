@@ -61,9 +61,9 @@ def test_harvest_enforces_firewall_zero_axiom_and_from_scratch_provenance(tmp_pa
         setup_cmds=list(lean0["setup_cmds"]),
         solver_cmds=["QED"],
     )
-    # 5. Rejected axiom-bearing pure Lean trace (uses O_SMT on pure nat_induction!)
-    tr_lean_axiom = HarvestedTrace(
-        problem_id="hv_lean_ax",
+    # 5. Track-B O_SMT trace on linear Int identity (Phase 7.4: certified natively via `omega` with 0 axioms!)
+    tr_lean_osmt_zero_ax = HarvestedTrace(
+        problem_id="hv_lean_osmt_zero_ax",
         family="nat_induction",
         backend="lean",
         source="arm_b",
@@ -92,14 +92,14 @@ def test_harvest_enforces_firewall_zero_axiom_and_from_scratch_provenance(tmp_pa
 
     bank = VerifiedLemmaBank()
     accepted, stats = verify_and_filter_traces(
-        [tr_ok, tr_llm, tr_souper, tr_lean_leak, tr_lean_axiom, tr_lean_ok],
+        [tr_ok, tr_llm, tr_souper, tr_lean_leak, tr_lean_osmt_zero_ax, tr_lean_ok],
         wit_policy="latest_1",
         lemma_bank=bank,
     )
     assert stats["source_rejected"] == 1
     assert stats["firewall_rejected"] == 2
-    assert stats["axiom_rejected"] == 1
-    assert stats["accepted"] == 2
+    assert stats["axiom_rejected"] == 0
+    assert stats["accepted"] == 3
     assert stats["harvested_lemmas"] == 1
     assert len(bank) == 1
 
@@ -107,10 +107,10 @@ def test_harvest_enforces_firewall_zero_axiom_and_from_scratch_provenance(tmp_pa
     jpath = tmp_path / "harvest.jsonl"
     save_harvested_jsonl([t for t, _ in accepted], jpath)
     reloaded = load_harvested_jsonl(jpath)
-    assert len(reloaded) == 2
+    assert len(reloaded) == 3
 
     spath = tmp_path / "harvest.pt"
     meta = write_harvest_shard(accepted, spath, stats=stats)
-    assert meta["num_traces"] == 2
+    assert meta["num_traces"] == 3
     assert meta["num_tokens"] > 0
     assert meta["zero_llm_distillation"] is True

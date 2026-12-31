@@ -124,7 +124,8 @@ fn example_6_3_lean_int_inv_reach_decide_and_smt() {
 
     assert!(m.succeeded);
     assert!(m.terminated);
-    assert_eq!(m.tracked_axiom_count(), 1);
+    // Phase 7.4: Track-B O_SMT discharges Example 6.3 via Lean 4 `omega` with 0 trusted axioms!
+    assert_eq!(m.tracked_axiom_count(), 0);
 }
 
 #[test]

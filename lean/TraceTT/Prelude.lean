@@ -238,7 +238,88 @@ instance {α : Type u} {β : Type v} [DecidableEq α] [DecidableEq β] :
       isFalse (fun h => ha (by cases h; rfl))
 
 -- ============================================================================
--- 8. Phase 5.0–5.2 Exit-Gate Definitional & Decidability Checks (`rfl`)
+-- 8. Zero-Axiom Bridge Lemmas for Proof-Producing `omega` / `grind` / `bv_decide`
+-- ============================================================================
+
+theorem natAdd_eq_add (x y : Nat) : natAdd x y = x + y := by
+  induction x with
+  | zero => simp [natAdd]
+  | succ x ih => simp [natAdd, ih, Nat.succ_add]
+
+theorem natSub_eq_sub (x y : Nat) : natSub x y = x - y := by
+  induction x generalizing y with
+  | zero => simp [natSub]
+  | succ x ih =>
+    cases y with
+    | zero => simp [natSub]
+    | succ y => simp [natSub, ih, Nat.succ_sub_succ]
+
+theorem natMul_eq_mul (x y : Nat) : natMul x y = x * y := by
+  induction x with
+  | zero => simp [natMul]
+  | succ x ih => simp [natMul, natAdd_eq_add, ih, Nat.succ_mul, Nat.add_comm]
+
+theorem natDiv_eq_div (x y : Nat) : natDiv x y = x / y := by
+  unfold natDiv
+  cases y with
+  | zero => simp
+  | succ y => simp
+
+theorem natMod_eq_mod (x y : Nat) : natMod x y = x % y := by
+  unfold natMod
+  cases y with
+  | zero => simp
+  | succ y => simp
+
+theorem intDiv_eq_ediv (x y : Int) : intDiv x y = Int.ediv x y := by
+  unfold intDiv
+  by_cases h : y = 0
+  · subst h; simp; exact (Int.ediv_zero x).symm
+  · simp [h]
+
+theorem intMod_eq_emod (x y : Int) : intMod x y = Int.emod x y := by
+  unfold intMod
+  by_cases h : y = 0
+  · subst h; simp; exact (Int.emod_zero x).symm
+  · simp [h]
+
+theorem boolNot_eq (b : Bool) : boolNot b = !b := by cases b <;> rfl
+theorem boolAnd_eq (a b : Bool) : boolAnd a b = (a && b) := by cases a <;> rfl
+theorem boolOr_eq (a b : Bool) : boolOr a b = (a || b) := by cases a <;> rfl
+theorem boolXor_eq (a b : Bool) : boolXor a b = (a ^^ b) := by cases a <;> cases b <;> rfl
+theorem boolEqb_eq (a b : Bool) : boolEqb a b = (a == b) := by cases a <;> cases b <;> rfl
+theorem boolIte_eq {α : Sort u} (c : Bool) (t e : α) : boolIte c t e = if c = true then t else e := by
+  cases c <;> rfl
+
+theorem intAdd_eq (a b : Int) : Int.add a b = a + b := rfl
+theorem intSub_eq (a b : Int) : Int.sub a b = a - b := rfl
+theorem intMul_eq (a b : Int) : Int.mul a b = a * b := rfl
+theorem intLe_eq (a b : Int) : Int.le a b = (a ≤ b) := rfl
+theorem intLt_eq (a b : Int) : Int.lt a b = (a < b) := rfl
+theorem natLe_eq (a b : Nat) : Nat.le a b = (a ≤ b) := rfl
+theorem natLt_eq (a b : Nat) : Nat.lt a b = (a < b) := rfl
+theorem natZero_eq : Nat.zero = (0 : Nat) := rfl
+theorem intOfNat_eq (n : Nat) : Int.ofNat n = (n : Int) := rfl
+theorem intNegSucc_eq (n : Nat) : Int.negSucc n = -((n : Int) + 1) := by omega
+
+theorem intMulSelfNonneg (a : Int) : (0 : Int) ≤ a * a := by
+  cases a with
+  | ofNat n =>
+    exact Int.natCast_nonneg (n * n)
+  | negSucc n =>
+    have h : Int.negSucc n * Int.negSucc n = Int.ofNat ((n + 1) * (n + 1)) := by rfl
+    rw [h]
+    exact Int.natCast_nonneg _
+
+theorem intAmGm2xy (x y : Int) : 2 * (x * y) ≤ x * x + y * y := by
+  have h := intMulSelfNonneg (x - y)
+  grind
+
+theorem natDivAddMod (a b : Nat) : b * (a / b) + a % b = a :=
+  Nat.div_add_mod a b
+
+-- ============================================================================
+-- 9. Phase 5.0–5.2 Exit-Gate Definitional & Decidability Checks (`rfl`)
 -- ============================================================================
 
 example (y : Nat) : natAdd 0 y = y := rfl

@@ -9,6 +9,7 @@
     QUERY_GOAL <sid>
     ACCEPT_ORACLE <sid> <hole_id>
     ACCEPT_ORACLE_LEMMA <sid> <lemma_id> <prop_v11>
+    EXPORT_PROOF <sid>
   Replies for STEP / RESTORE / ACCEPT_ORACLE*:
     META <focus|none> <next_hole> <ctx_len> <succeeded_01> <axioms>\t<canonical v11 reply>
 -/
@@ -151,6 +152,17 @@ def runServer : MetaM Unit := do
       | none =>
         stdout.putStrLn "ERR unknown_session"
         stdout.flush
+    else if verb == "EXPORT_PROOF" && parts.length >= 2 then
+      let sid := parts[1]!.toNat!
+      match sessions.get? sid with
+      | some sess =>
+        setMCtx sess.mctx
+        let out ← withCurrHeartbeats do try execExportProof sess catch _ => pure "ERR export_failed"
+        stdout.putStrLn out
+        stdout.flush
+      | none =>
+        stdout.putStrLn "ERR unknown_session"
+        stdout.flush
     else if verb == "STEP" && parts.length >= 3 then
       let sid := parts[1]!.toNat!
       let cmdStr := String.intercalate " " (parts.drop 2)
@@ -174,7 +186,7 @@ end TraceTT.Server
 unsafe def main : IO Unit := do
   enableInitializersExecution
   initSearchPath (← findSysroot)
-  let env ← importModules #[{ module := `TraceTT.Prelude }] {} (loadExts := true)
+  let env ← importModules #[{ module := `TraceTT.Prelude }, { module := `Std.Tactic.BVDecide }] {} (loadExts := true)
   let coreCtx : Core.Context := {
     fileName := "<tracett-lean>"
     fileMap := default

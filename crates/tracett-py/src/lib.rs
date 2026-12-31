@@ -150,6 +150,26 @@ impl PySession {
     fn focus(&self) -> Option<usize> {
         self.inner.state.focus
     }
+
+    /// Export canonical SMT-LIB2 scripts for surviving Track-A `O_SMT` obligations.
+    fn export_smt_scripts(&self) -> Vec<String> {
+        self.inner.export_smt_scripts()
+    }
+
+    /// Export standalone Lean 4 `bv_decide` / `omega` / `grind` certificate modules
+    /// for surviving Track-A `O_SMT` obligations.
+    fn export_lean_bv_certificates(&self) -> Vec<String> {
+        self.inner.export_lean_bv_certificates()
+    }
+
+    /// Export a kernel-checked Lean 4 proof module + transitive axiom list after `QED`.
+    fn export_lean_proof(&mut self, py: Python<'_>) -> PyResult<(Vec<String>, String)> {
+        let inner = &mut self.inner;
+        let exported = py
+            .detach(|| inner.export_lean_proof())
+            .map_err(PyRuntimeError::new_err)?;
+        Ok((exported.axioms, exported.lean_code))
+    }
 }
 
 #[pyfunction]

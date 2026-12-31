@@ -321,7 +321,8 @@ def test_track_b_lean_workbench_example_6_6_and_all_presets(tmp_path: Path) -> N
     assert s_end["backend"] == "lean"
 
     # 2. Replay Examples 6.2, 6.3, 6.7, and 6.9 end-to-end on backend='lean'
-    for pid, expected_axioms in (("spec_6_2", 0), ("spec_6_3", 1), ("spec_6_7", 0), ("spec_6_9", 0)):
+    # Phase 7.4: Example 6.3 now certifies via Lean 4 `omega` with 0 tracked external axioms!
+    for pid, expected_axioms in (("spec_6_2", 0), ("spec_6_3", 0), ("spec_6_7", 0), ("spec_6_9", 0)):
         ex = next(e for e in SPEC_WORKED_EXAMPLES if e["id"] == pid)
         st.load_problem_by_ref(source="spec", problem_id=pid)
         for step in ex["walkthrough"]:
