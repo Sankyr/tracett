@@ -233,4 +233,53 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
      * Measure per-loop residual step norm $\|H^{(r)} - H^{(r-1)}\|_2 / \|H^{(r-1)}\|_2$, cosine similarity $\cos(H^{(r)}, H^{(r-1)})$, readout divergence $\mathrm{KL}(p^{(r)} \| p^{(r-1)})$, and masked `argmax` flip rate at each `r`.
      * **Diagnostic Payoff:** Directly separates fixed-point convergence (easy turns plateau near `r = 2` with $\Delta H \to 0$ while hard decision tokens keep shifting through `r = 6..8`) from oscillatory re-solving, and empirically calibrates the $\epsilon$ threshold for Item 3's zero-param $\mathrm{KL}(p^{(r)} \| p^{(r-1)}) < \epsilon$ early-exit halting rule.
 
+5. **DiscoLoop — Dual Discrete-Embedding + Continuous Hidden-State Recurrence ([arXiv:2607.00341](https://arxiv.org/abs/2607.00341), Fu et al. 2026):**
+   - **Status:** Queued (post-Phase 7.3 matched looped-backbone A/B ablation on `data/joint_ab_v3_self/`; zero spec/vocab changes required)
+   - **Trigger to revisit:** Right after Phase 7.3 (`Experiment 20`) establishes the `v3_self` `10.87M` `looped_1p_4r_1c_384d` baseline (or alongside Item 4's `r = 1..8` mechanistic probe) to test whether eliminating inter-loop representational mismatch widens OOD multi-hop synthesis/proving gains and `R = 2 → 4 → 6 → 8` depth extrapolation.
+   - **Motivation & TraceTT Structural Advantage:**
+     * Fu et al. diagnose why standard looped transformers underperform OOD on multi-hop reasoning: intermediate hops are often decodable after loop $r$, but the continuous hidden vector carrying them is noisy and geometrically misaligned with the clean token-embedding manifold expected by loop $r+1$. DiscoLoop fixes this by injecting a soft decode-then-re-embed discrete channel alongside the continuous residual stream:
+       $$\Phi(h) = \sum_{v=1}^{|V|} \mathrm{softmax}\!\left(\frac{W h}{\tau}\right)_v W[v], \qquad \tilde{H}^{(r)} = H^{(r)} + \alpha \odot \mathrm{RMSNorm}\!\big(\Phi(H^{(r)})\big)$$
+     * **Unusually cheap in TraceTT (`|V| = 256`, `USED_VOCAB_SIZE = 252`):** Unlike 100k-vocab LLMs, `w_embed.weight` is only `(256, 384)` (`98K` floats), so $\Phi(H)$ at every loop boundary adds `< 1%` FLOPs and negligible VRAM while directly targeting discrete multi-hop symbolic hops (Track-A chained rewrites/folds, Track-B `$j` binder / Zone-1 `L0..L3` lemma routing).
+   - **TraceTT-Specific Modifications (`python/tracett_lm/model/transformer.py` — `_run_core_iteration`):**
+     * *Loop-agnostic gate $\alpha$ (preserves $R \in \{2, 4, 6, 8\}$ extrapolation):* Do **not** index $\alpha^{(r)}$ per loop step; use a shared vector gate $\alpha \in \mathbb{R}^{d}$ (small/zero init) or lightweight token-conditioned gate $\alpha(H) = \sigma(W_g\,\mathrm{RMSNorm}(H))$ so the model can snap to discrete symbols on routing/rewrite positions while staying continuous on arithmetic/planning positions at any $R \ge 2$.
+     * *Embedding-scale & `final_norm` alignment:* Apply `final_norm` (or a dedicated `disco_in_norm`) before projecting against `w_embed.weight`, mask only `<PAD>` and the 4 spare IDs (`252..255`), and use a learnable log-temperature $\tau$ (init `1.0`). Also check `1p_4r_1c` vs. `1p_4r_0c` coda alignment if core hidden states drift from `lm_head`'s basis.
+     * *Keep $\Phi(H)$ unmasked by `syntax/mask.rs`:* Intermediate loops on prompt/context tokens resolve internal latent symbols (ops, binders, hex nibbles) and must remain parallel across all positions during SFT; keeping $\Phi$ deterministic and token-wise preserves per-loop activation checkpointing (`~1.85 GB` train VRAM), `kv_cache_mode="shared_last"` (`~1.04 GB` eval VRAM at $R = 8$), and exact GRPO on-policy log-prob parity (`max_diff < 1e-4`).
+   - **2-Stage Verification Protocol:**
+     1. *Training-free mechanistic probe (extending Item 4):* Decode `lm_head(final_norm(H^(r)))` across $r = 1..8$ on `v2`/`v3_self` looped checkpoints on `Track-A OOD 180` & `Lean 105`, and test whether a small training-free $\Phi$ re-alignment shifts OOD logits/accuracy.
+     2. *Matched 1-flag A/B ablation (`--use-discoloop`, `~1K` extra params):* Train matched `looped_1p_4r_1c_384d` SFT + multi-`BAN` GRPO on `data/joint_ab_v3_self/` and pair head-to-head via exact McNemar's tests against the standard `v3_self` looped baseline on `Track-A OOD 180`, `Souper 52`, `Lean 105` (`0` pure axioms), and `R = 2 → 4 → 6 → 8` extrapolation.
+
+---
+
+## 9. High-Leverage Research Queue (2025–2026 Papers, Ranked by Effort-to-Payoff)
+
+- **Status:** Queued (post-Phase 7.3 upgrades targeting TraceTT's empirically diagnosed bottlenecks; zero spec/vocab changes required; ordered strictly from highest effort-to-payoff downward). *(See also **DiscoLoop**, [arXiv:2607.00341](https://arxiv.org/abs/2607.00341), in Looped §5 above.)*
+
+1. **`Pass@k` GRPO Advantage ([arXiv:2508.10751](https://arxiv.org/abs/2508.10751)) + Per-Problem Base Anchoring / PBA ([arXiv:2607.20543](https://arxiv.org/abs/2607.20543)) *(Highest leverage — ~30 lines in `train/rollouts.py` & `train/grpo.py`)***
+   - **Core ideas:**
+     * *Pass@k Training* (`arXiv:2508.10751`): Replaces standard Pass@1 group advantage in GRPO with an exact closed-form analytical `Pass@k` advantage function, preserving multi-sample exploration while transferring exploration gains back into higher `Pass@1`.
+     * *When RLVR Shrinks the Reasoning Boundary* (`arXiv:2607.20543`, Zhou 2026): Diagnoses *Pass@k inversion* (RLVR lifts `Pass@1` while erasing rare correct modes on low-density "boundary prompts" that get all-zero rewards in finite `G`-rollout groups) and fixes it with **Per-Problem Base Anchoring (PBA)** — tightening KL anchoring back to the frozen SFT `ref_model` specifically on low-evidence boundary prompts while sharpening high-evidence prompts.
+   - **TraceTT fit:** Directly attacks our #1 post-hardening failure mode (`dup_ban` repetition loops) and prevents sibling OOD regressions (`ood_list_triple_concat_nil`, `B = 256` boundary shrinkage) using our existing `G = 16` rollout groups and loaded `ref_model`.
+
+2. **InfiLoop — Loop-Native Attention Residuals ([arXiv:2610.11570](https://arxiv.org/abs/2610.11570), Li et al., 2026) *(Pairs with DiscoLoop `arXiv:2607.00341` in `model/transformer.py`)***
+   - **Core idea:** Diagnoses *"latent overthinking"* in looped transformers where noisy state updates at high loop counts overwrite earlier correct intermediate deductions. Replaces last-state recurrence with a constant-memory loop-native attention residual (content-based weighting + learned temporal decay) that scales stably to deep test-time iteration counts (with strong gains on **Sudoku-Extreme**).
+   - **TraceTT fit:** Drop-in upgrade to `loop_inj_proj` inside `_run_core_iteration` (`python/tracett_lm/model/transformer.py`), targeting clean `R = 2 → 4 → 6 → 8 → 16` depth extrapolation on hard OOD synthesis/proofs and Optional Phase 7.5's Sudoku-Extreme / Maze-Hard benchmark vs. `7M` TRM.
+
+3. **STP — Self-Play Theorem Proving with Iterative Conjecturing & Proving ([arXiv:2502.00212](https://arxiv.org/abs/2502.00212), Dong & Ma, 2025) *(Next-gen `v4` pure from-scratch curriculum)***
+   - **Core idea:** Pairs a neural **Conjecturer** with a **Prover** in Lean 4 self-play, training the Conjecturer to generate novel theorem statements calibrated to be *"barely provable"* (`0 < pass_rate < 1`) by the current Prover.
+   - **TraceTT fit:** Natural post-`v3_self` evolution beyond hand-written procedural templates in `curricula.py`: run the same `10.87M` model under a `GOAL`-generation prefix mask to propose novel Lean theorems and Track-A BV specs calibrated to our AZR frontier condition (`0 < pass_rate < 1`), verified with strict `0` pure axioms into `VerifiedLemmaBank` — maintaining 100% pure from-scratch, zero-LLM-distillation hygiene.
+
+4. **Context-Folding / FoldGRPO Dense Process Rewards ([arXiv:2510.11967](https://arxiv.org/abs/2510.11967), Sun et al., 2025) *(Process-reward shaping for 3-Zone cuts & `LEARN`)***
+   - **Core idea:** Trains agents to branch into localized sub-trajectories and *"fold"* them into compact summaries via **FoldGRPO** (dense token/step-level process rewards specifically rewarding productive branch-and-fold decisions).
+   - **TraceTT fit:** Agentic twin of TraceTT's `<Z1><Z2><Z3>` working memory (`STEP @0 := ?1` local cuts, mid-branch `LEARN` helper lemmas, and early `BACK` truncation). Dense FoldGRPO-style process rewards can teach the policy *when* to open a cut, *when* to factor out a lemma, and *when* to `BACK` early rather than thrashing — with zero vocab changes.
+
+5. **BFS-Prover Compiler-Error DPO ([arXiv:2502.03438](https://arxiv.org/abs/2502.03438), Xin et al., 2025) *(Lightweight preference sharpening for `Arm B` / `Arm D`)***
+   - **Core idea:** Pairs simple best-first tree search with **Direct Preference Optimization (DPO)** over Lean compiler-error feedback pairs and length normalization for deep proofs.
+   - **TraceTT fit:** Complements `Exp 19` (`Arm B` vs. `Arm D`): construct exact `(winner_cmd, kernel_rejected_cmd)` DPO pairs directly from logged `FAIL E_UNIF` / `FAIL E_TYPE` / `FAIL E_CONF` rollouts to sharpen single-step policy priors and search ranking at negligible GPU cost.
+
+6. **TALA — Token-Anchored Latent Attention for Looped KV Caches ([arXiv:2611.39694](https://arxiv.org/abs/2611.39694), 2026) *(Exact compressed KV cache for deep `R >= 8` / `4096`-token context)***
+   - **Core idea:** Replaces per-loop KV caches with a single shared token-derived base latent across all layers/recursions plus compact stage-specific delta latents (`~12×` KV compression while matching or beating vanilla looped transformers).
+   - **TraceTT fit:** Bridges our zero-param `kv_cache_mode="shared_last"` approximation (`1.04 GB` at `R = 8`) and exact `per_loop` KV caching (`5.52 GB` at `R = 8`) if future scaling pushes `R >= 8` or `max_seq_len = 4096` on 8 GB VRAM.
+
+
+
 
