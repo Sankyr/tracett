@@ -19,9 +19,11 @@ pub fn compute_logit_mask(machine: &SearchMachine, prefix: &[Token]) -> [bool; V
     // Block emitting an exact already-banned command (either directly at NEWLINE_ID or at
     // the last discriminating token whose only legal completion is a banned command), while
     // guaranteeing at least one legal token always remains.
-    let banned = machine.active_banned_commands();
-    if !banned.is_empty() {
-        apply_exact_ban_blocking(machine, prefix, &banned, &mut mask);
+    if machine.config.ban_blocking {
+        let banned = machine.active_banned_commands();
+        if !banned.is_empty() {
+            apply_exact_ban_blocking(machine, prefix, &banned, &mut mask);
+        }
     }
     mask
 }

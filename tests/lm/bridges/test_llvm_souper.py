@@ -98,9 +98,12 @@ def test_c_let_dag_souper_bridge_and_extract_winning_code() -> None:
 def test_souper_520_benchmark_firewall_and_fast_classical_filter() -> None:
     items = build_llvm_souper_520_benchmark()
     assert len(items) == 520
-    excl = load_all_eval_exclusion_keys()
+    excl_base = load_all_eval_exclusion_keys(include_souper_520=False)
+    excl_all = load_all_eval_exclusion_keys()
     for it in items:
-        assert "\n".join(it["setup_cmds"]) not in excl
+        key = "\n".join(it["setup_cmds"])
+        assert key not in excl_base
+        assert key in excl_all
 
     # Spot-verify 1 item from each of the 5 tiers
     seen_tiers: set[str] = set()

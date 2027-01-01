@@ -25,6 +25,18 @@ from tracett_lm.tokens import (
 )
 
 
+def default_kv_cache_mode(backend: str, *, is_looped: bool = True) -> str | None:
+    """Return the Experiment-21c default KV-cache mode for `(backend, is_looped)`.
+
+    - Non-looped (`Plain`) models: `None`
+    - Looped models on `"lean"`: `"shared_last"` (exact tie with `per_loop`, 1.4x faster & lower VRAM)
+    - Looped models on `"track_a"` (or any other non-Lean backend): `"per_loop"` (preserves deep BV synthesis)
+    """
+    if not is_looped:
+        return None
+    return "shared_last" if backend == "lean" else "per_loop"
+
+
 def amp_context(device: str | torch.device) -> torch.amp.autocast:
     """Return the canonical fp16 CUDA / disabled CPU autocast context for `device`."""
     dev = torch.device(device)

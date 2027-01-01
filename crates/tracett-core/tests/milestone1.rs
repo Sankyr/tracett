@@ -519,3 +519,36 @@ fn test_mask_exact_ban_prefix_trie_blocks_duplicate_slot_step() {
     assert_eq!(reply_to_string(&m.step_str("QED")), "OK");
     assert!(m.succeeded);
 }
+
+#[test]
+fn test_mask_ban_blocking_toggle_allows_duplicate_when_disabled() {
+    let mut m = SearchMachine::new(MachineConfig {
+        ban_blocking: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        reply_to_string(&m.step_str("LEARN L0 : (-> BV32 BV32) := (lam BV32 (add ^0 (bv BV32 N1)))")),
+        "OK"
+    );
+    assert_eq!(
+        reply_to_string(&m.step_str("GOAL ?0 : (sig (Code BV32 BV32) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))")),
+        "OK"
+    );
+    assert_eq!(reply_to_string(&m.step_str("STEP @0 : (Code BV32 BV32) := (c_var N0)")), "OK");
+    assert!(reply_to_string(&m.step_str("TRY ?0 := (pair @0 (pair ?1 ?2))")).starts_with("OK"));
+    assert!(reply_to_string(&m.step_str("CALL ?1 := O_SMT")).starts_with("FAIL E_CONF"));
+    let ban_rep = reply_to_string(&m.step_str("BACK @0"));
+    assert!(ban_rep.starts_with("BAN @0 : (Code BV32 BV32) := (c_var N0)"));
+
+    // With ban_blocking=false, the exact previously banned command stays legal in the mask.
+    let banned_cmd = tokenize("STEP @0 : (Code BV32 BV32) := (c_var N0)").unwrap();
+    for pos in 0..banned_cmd.len() {
+        assert!(
+            compute_logit_mask(&m, &banned_cmd[..pos])[banned_cmd[pos] as usize],
+            "ban_blocking=false must keep token {:?} at pos {} legal",
+            banned_cmd[pos],
+            pos
+        );
+    }
+    assert!(compute_logit_mask(&m, &banned_cmd)[Token::Newline as usize]);
+}

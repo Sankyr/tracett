@@ -384,10 +384,14 @@ def build_llvm_souper_520_benchmark(
       5. `shallow_identities_cost012` ( 80 targets, `cost <= 2`: InstCombine identities & 1-op strength reductions)
 
     Every target is parsed through `parse_souper_opt` -> `souper_to_tracett`, strictly disjoint
-    from `load_all_eval_exclusion_keys()`, and guaranteed unique by `setup_cmds`.
+    from `load_all_eval_exclusion_keys(include_souper_520=False)`, and guaranteed unique by `setup_cmds`.
     """
     rng = random.Random(seed)
-    excluded = set(exclude_keys) if exclude_keys is not None else load_all_eval_exclusion_keys()
+    excluded = (
+        set(exclude_keys)
+        if exclude_keys is not None
+        else load_all_eval_exclusion_keys(include_souper_520=False)
+    )
     seen_keys: set[str] = set(excluded)
     items: list[dict[str, Any]] = []
 

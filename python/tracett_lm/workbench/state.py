@@ -25,6 +25,7 @@ from tracett_lm.model.decode import (
     amp_context,
     apply_turn0_mask_guards,
     batched_decode_one_turn,
+    default_kv_cache_mode,
 )
 from tracett_lm.search import (
     has_surviving_zone2_learn,
@@ -369,6 +370,8 @@ class ModelManager:
         flat_cot: bool = False,
         max_cmd_tokens: int = 140,
         seed: int | None = None,
+        backend: str = "track_a",
+        kv_cache_mode: str | None = None,
     ) -> dict[str, Any]:
         """Generate one command from the active checkpoint without mutating `session`."""
         t0 = time.time()
@@ -394,6 +397,11 @@ class ModelManager:
         gen = torch.Generator(device="cpu")
         gen.manual_seed(int(seed) if seed is not None else random.randint(1, 2**31 - 1))
 
+        eff_kv_cache_mode = (
+            kv_cache_mode
+            if kv_cache_mode is not None
+            else default_kv_cache_mode(backend, is_looped=model.is_looped)
+        )
         cmds, _, _ = batched_decode_one_turn(
             model,
             [session],
@@ -406,6 +414,7 @@ class ModelManager:
             use_mask=use_mask,
             zone3_empties=[zone3_empty],
             already_trimmed=True,
+            kv_cache_mode=eff_kv_cache_mode,
         )
         cmd_tokens = cmds[0]
         cmd_text = _safe_detokenize(cmd_tokens)

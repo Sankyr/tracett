@@ -10,7 +10,7 @@ import torch
 import tracett_core
 
 from tracett_lm.model import TraceTTLM
-from tracett_lm.model.decode import batched_decode_one_turn
+from tracett_lm.model.decode import batched_decode_one_turn, default_kv_cache_mode
 from tracett_lm.search.decode import is_pure_lean_problem
 from tracett_lm.search.types import DEFAULT_BUDGETS, summarize_budget_outcomes
 from tracett_lm.session import make_session
@@ -82,6 +82,11 @@ def run_arm_b_ban_escalation(
     raw_model: TraceTTLM = getattr(model, "_orig_mod", model)
     was_training = raw_model.training
     raw_model.eval()
+    eff_kv_cache_mode = (
+        kv_cache_mode
+        if kv_cache_mode is not None
+        else default_kv_cache_mode(backend, is_looped=raw_model.is_looped)
+    )
 
     all_outcomes: list[dict[str, Any]] = []
     try:
@@ -164,7 +169,7 @@ def run_arm_b_ban_escalation(
                             device_obj=device_obj,
                             cpu_gen=cpu_gen,
                             num_loops=r_use,
-                            kv_cache_mode=kv_cache_mode,
+                            kv_cache_mode=eff_kv_cache_mode,
                         )
                         for i, c in zip(idxs, sub_cmds):
                             cmds[i] = c
@@ -179,7 +184,7 @@ def run_arm_b_ban_escalation(
                         device_obj=device_obj,
                         cpu_gen=cpu_gen,
                         num_loops=num_loops if raw_model.is_looped else None,
-                        kv_cache_mode=kv_cache_mode if raw_model.is_looped else None,
+                        kv_cache_mode=eff_kv_cache_mode if raw_model.is_looped else None,
                     )
 
                 # Execute sampled commands (parallelized across warm Lean pool if Lean)

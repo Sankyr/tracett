@@ -9,7 +9,7 @@ import tracett_core
 
 from tracett_lm.eval.metrics import wilson_ci
 from tracett_lm.model import TraceTTLM
-from tracett_lm.model.decode import measure_cuda_run
+from tracett_lm.model.decode import default_kv_cache_mode, measure_cuda_run
 from tracett_lm.search.decode import is_pure_lean_problem
 from tracett_lm.search.types import (
     DEFAULT_BUDGETS,
@@ -37,10 +37,18 @@ def run_arm_a_best_of_n(
     stop_at_budget: bool = False,
     device: str | torch.device = "cuda",
     seed: int = 42,
+    num_loops: int | None = None,
+    kv_cache_mode: str | None = None,
 ) -> dict[str, Any]:
     """Run staged Parallel Best-of-N (`k in k_ladder`), short-circuiting per problem on QED."""
     max_k = max(k_ladder)
     max_budget = max(budgets)
+    raw_model: TraceTTLM = getattr(model, "_orig_mod", model)
+    eff_kv_cache_mode = (
+        kv_cache_mode
+        if kv_cache_mode is not None
+        else default_kv_cache_mode(backend, is_looped=raw_model.is_looped)
+    )
 
     state: list[dict[str, Any]] = [
         {
@@ -109,6 +117,8 @@ def run_arm_a_best_of_n(
                     backend=backend,
                     wit_policy=wit_policy,
                     seed=seed + wave_idx * 10007 + start * 31,
+                    num_loops=num_loops if raw_model.is_looped else None,
+                    kv_cache_mode=eff_kv_cache_mode if raw_model.is_looped else None,
                 )
                 for p_idx, group in zip(idx_chunk, groups):
                     st = state[p_idx]

@@ -19,7 +19,7 @@ pub struct PySession {
 #[pymethods]
 impl PySession {
     #[new]
-    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431, backend="track_a", wit_policy="all"))]
+    #[pyo3(signature = (non_mutating_cap=8, max_turns=128, smt_timeout_ms=5000, fuzz_seed=0x5452414345545431, backend="track_a", wit_policy="all", ban_blocking=true))]
     fn new(
         py: Python<'_>,
         non_mutating_cap: usize,
@@ -28,6 +28,7 @@ impl PySession {
         fuzz_seed: u64,
         backend: &str,
         wit_policy: &str,
+        ban_blocking: bool,
     ) -> PyResult<Self> {
         let backend_kind = match backend {
             "track_a" => BackendKind::TrackA,
@@ -64,6 +65,7 @@ impl PySession {
             max_turns,
             smt_timeout_ms,
             fuzz_seed,
+            ban_blocking,
         };
         let inner = py
             .detach(|| SearchMachine::try_new(cfg))

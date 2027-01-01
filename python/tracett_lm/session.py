@@ -23,6 +23,7 @@ def make_session(
     fuzz_seed: int = 0x5452414345545431,
     check_setup: bool = True,
     problem_id: str | None = None,
+    ban_blocking: bool = True,
 ) -> Any:
     """Create a `tracett_core.Session` and optionally replay `setup_cmds`."""
     sess = tracett_core.Session(
@@ -32,6 +33,7 @@ def make_session(
         fuzz_seed=fuzz_seed,
         backend=backend,
         wit_policy=wit_policy,
+        ban_blocking=ban_blocking,
     )
     if setup_cmds:
         for cmd in setup_cmds:
@@ -57,6 +59,7 @@ def replay_session(
     check_setup: bool = True,
     check_history: bool = False,
     problem_id: str | None = None,
+    ban_blocking: bool = True,
 ) -> Any:
     """Create a `tracett_core.Session`, replay `setup_cmds`, then replay `cmd_history`.
 
@@ -73,6 +76,7 @@ def replay_session(
         fuzz_seed=fuzz_seed,
         check_setup=check_setup,
         problem_id=problem_id,
+        ban_blocking=ban_blocking,
     )
     for item in cmd_history:
         if isinstance(item, str):

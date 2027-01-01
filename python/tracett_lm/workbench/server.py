@@ -250,6 +250,8 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             flat_cot=bool(body.get("flat_cot", False)),
                             max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
+                            backend=state.backend,
+                            kv_cache_mode=body.get("kv_cache_mode"),
                         )
                         self._send_json({"suggestion": pred, "state": state.get_state()})
                         return
@@ -276,6 +278,8 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             flat_cot=bool(body.get("flat_cot", False)),
                             max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
+                            backend=state.backend,
+                            kv_cache_mode=body.get("kv_cache_mode"),
                         )
                         new_state = state.execute_command(cmd_tokens=pred["tokens"])
                         self._send_json({"suggestion": pred, "state": new_state})

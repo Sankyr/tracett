@@ -11,7 +11,7 @@ import torch
 import tracett_core
 
 from tracett_lm.model import TraceTTLM
-from tracett_lm.model.decode import batched_decode_one_turn
+from tracett_lm.model.decode import batched_decode_one_turn, default_kv_cache_mode
 from tracett_lm.search.decode import is_pure_lean_problem
 from tracett_lm.search.types import DEFAULT_BUDGETS, summarize_budget_outcomes
 from tracett_lm.session import replay_session
@@ -51,6 +51,8 @@ def run_arm_c_bfs_tree(
     batch_problems: int = 16,
     device: str | torch.device = "cuda",
     seed: int = 42,
+    num_loops: int | None = None,
+    kv_cache_mode: str | None = None,
 ) -> dict[str, Any]:
     """Run GPU-batched Verifier-Pruned Log-Prob-Guided Best-First Tree Search up to `max(budgets)`."""
     device_obj = torch.device(device)
@@ -64,6 +66,11 @@ def run_arm_c_bfs_tree(
     raw_model: TraceTTLM = getattr(model, "_orig_mod", model)
     was_training = raw_model.training
     raw_model.eval()
+    eff_kv_cache_mode = (
+        kv_cache_mode
+        if kv_cache_mode is not None
+        else default_kv_cache_mode(backend, is_looped=raw_model.is_looped)
+    )
 
     eff_temps = [branch_temps[i % len(branch_temps)] for i in range(branch_factor)]
     all_outcomes: list[dict[str, Any]] = []
@@ -165,6 +172,8 @@ def run_arm_c_bfs_tree(
                     max_cmd_tokens=max_cmd_tokens,
                     device_obj=device_obj,
                     cpu_gen=cpu_gen,
+                    num_loops=num_loops if raw_model.is_looped else None,
+                    kv_cache_mode=eff_kv_cache_mode if raw_model.is_looped else None,
                 )
 
                 # Evaluate unique candidate commands per popped node against the verifier

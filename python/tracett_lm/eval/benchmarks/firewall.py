@@ -27,14 +27,37 @@ DEFAULT_FROZEN_EVAL_JSONLS: tuple[str, ...] = (
 )
 
 
+_SOUPER_520_KEYS_CACHE: frozenset[str] | None = None
+
+
 def _problem_key(setup_cmds: Iterable[str]) -> str:
     return "\n".join(setup_cmds)
+
+
+def _get_souper_520_keys(root_dir: str | Path | None = None) -> frozenset[str]:
+    """Lazily compute and cache the 520 LLVM/Souper benchmark setup keys."""
+    global _SOUPER_520_KEYS_CACHE
+    if root_dir is None and _SOUPER_520_KEYS_CACHE is not None:
+        return _SOUPER_520_KEYS_CACHE
+    from tracett_lm.eval.benchmarks.souper_520 import build_llvm_souper_520_benchmark
+
+    base_keys = load_all_eval_exclusion_keys(
+        include_default_jsonls=True,
+        include_souper_520=False,
+        root_dir=root_dir,
+    )
+    items = build_llvm_souper_520_benchmark(exclude_keys=base_keys)
+    keys = frozenset(_problem_key(it["setup_cmds"]) for it in items)
+    if root_dir is None:
+        _SOUPER_520_KEYS_CACHE = keys
+    return keys
 
 
 def load_all_eval_exclusion_keys(
     extra_jsonl_paths: Iterable[str | Path] | None = None,
     *,
     include_default_jsonls: bool = True,
+    include_souper_520: bool = True,
     root_dir: str | Path | None = None,
 ) -> set[str]:
     """Return the canonical set of ``"\\n".join(setup_cmds)`` keys excluded from all training/RL.
@@ -43,6 +66,7 @@ def load_all_eval_exclusion_keys(
       - All 9 Spec Worked Examples (`6.1`–`6.9`)
       - All 30 core + 105 extended Lean 4 transfer theorems
       - All 52 LLVM InstCombine / Souper BV transfer targets
+      - All 520 stratified LLVM/Souper `.opt` benchmark targets (when ``include_souper_520=True``)
       - Any existing frozen eval JSONLs in ``DEFAULT_FROZEN_EVAL_JSONLS`` (when
         ``include_default_jsonls=True``) plus ``extra_jsonl_paths``.
     """
@@ -77,4 +101,7 @@ def load_all_eval_exclusion_keys(
                         row = json.loads(line)
                         if "setup_cmds" in row:
                             keys.add(_problem_key(row["setup_cmds"]))
+
+    if include_souper_520:
+        keys.update(_get_souper_520_keys(root_dir=root_dir))
     return keys

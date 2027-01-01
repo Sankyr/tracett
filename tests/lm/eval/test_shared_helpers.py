@@ -8,8 +8,12 @@ from pathlib import Path
 import torch
 
 from tracett_lm.data.segmenter import write_sft_segments_shard
+from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
+from tracett_lm.eval.benchmarks.souper_520 import build_llvm_souper_520_benchmark
 from tracett_lm.eval.metrics import compare_search_reports
 from tracett_lm.eval.runner import load_eval_problems_stratified
+from tracett_lm.model.decode import default_kv_cache_mode
+from tracett_lm.session import make_session
 from tracett_lm.tokens import (
     fmt_bv_lit,
     fmt_bv_type,
@@ -137,3 +141,46 @@ def test_write_sft_segments_shard_both_modes(tmp_path: Path) -> None:
         meta={"split": "unit_t"},
     )
     assert m2["num_segments"] == 2 and m2["num_tokens"] == 6 and m2["positive_weight_tokens"] == 3
+
+
+def test_firewall_includes_all_520_souper_keys_by_default() -> None:
+    items = build_llvm_souper_520_benchmark()
+    assert len(items) == 520
+    all_keys = load_all_eval_exclusion_keys()
+    base_keys = load_all_eval_exclusion_keys(include_souper_520=False)
+    for it in items:
+        key = "\n".join(it["setup_cmds"])
+        assert key in all_keys
+        assert key not in base_keys
+
+
+def test_default_kv_cache_mode_matches_exp21c_policy() -> None:
+    assert default_kv_cache_mode("track_a", is_looped=True) == "per_loop"
+    assert default_kv_cache_mode("lean", is_looped=True) == "shared_last"
+    assert default_kv_cache_mode("track_a", is_looped=False) is None
+    assert default_kv_cache_mode("lean", is_looped=False) is None
+
+
+def test_session_ban_blocking_toggle_python() -> None:
+    import tracett_core
+
+    setup = [
+        "LEARN L0 : (-> BV32 BV32) := (lam BV32 (add ^0 (bv BV32 N1)))",
+        "GOAL ?0 : (sig (Code BV32 BV32) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))",
+    ]
+    bad_cmd = "STEP @0 : (Code BV32 BV32) := (c_var N0)"
+    pref = list(tracett_core.py_tokenize("STEP @0 : (Code BV32 BV32) := ("))
+    cvar_id = tracett_core.py_tokenize("c_var")[0]
+
+    for ban_blocking in (True, False):
+        sess = make_session(setup, backend="track_a", ban_blocking=ban_blocking)
+        assert sess.step_str(bad_cmd) == "OK"
+        assert sess.step_str("TRY ?0 := (pair @0 (pair ?1 ?2))").startswith("OK")
+        assert sess.step_str("CALL ?1 := O_SMT").startswith("FAIL E_CONF")
+        assert sess.step_str("BACK @0").startswith("BAN @0")
+        mask = sess.logit_mask(pref)
+        if ban_blocking:
+            assert not mask[cvar_id], "ban_blocking=True must block c_var for banned (c_var N0)"
+        else:
+            assert mask[cvar_id], "ban_blocking=False must permit c_var for banned (c_var N0)"
+

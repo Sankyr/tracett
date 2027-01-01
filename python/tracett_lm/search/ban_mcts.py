@@ -26,7 +26,7 @@ import torch
 import tracett_core
 
 from tracett_lm.model import TraceTTLM
-from tracett_lm.model.decode import batched_decode_one_turn
+from tracett_lm.model.decode import batched_decode_one_turn, default_kv_cache_mode
 from tracett_lm.model.jepa import ActionConditionedJEPA
 from tracett_lm.model.value_head import ProcessValueHead
 from tracett_lm.search.ban_escalation import _try_escalate_root_ban
@@ -302,6 +302,11 @@ def run_arm_d_ban_mcts(
     value_head.eval()
     if jepa is not None:
         jepa.eval()
+    eff_kv_cache_mode = (
+        kv_cache_mode
+        if kv_cache_mode is not None
+        else default_kv_cache_mode(backend, is_looped=raw_model.is_looped)
+    )
 
     draw_k = int(pre_rank_k) if (jepa is not None and pre_rank_k is not None and pre_rank_k > branch_factor) else branch_factor
     eff_temps = [branch_temps[i % len(branch_temps)] for i in range(draw_k)]
@@ -481,8 +486,8 @@ def run_arm_d_ban_mcts(
                     max_cmd_tokens=max_cmd_tokens,
                     device_obj=device_obj,
                     cpu_gen=cpu_gen,
-                    num_loops=num_loops,
-                    kv_cache_mode=kv_cache_mode,
+                    num_loops=num_loops if raw_model.is_looped else None,
+                    kv_cache_mode=eff_kv_cache_mode if raw_model.is_looped else None,
                 )
 
                 # Optional zero-kernel-call Transition-JEPA latent pre-ranking of unique candidates

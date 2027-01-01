@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -1059,3 +1060,68 @@ class TraceTTLM(nn.Module):
         if return_hidden:
             return logits, hidden
         return logits
+
+    @torch.inference_mode()
+    def forward_loop_trajectory(
+        self,
+        tokens: torch.Tensor,
+        *,
+        num_loops: int | None = None,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> list[dict[str, Any]]:
+        """Inference-only mechanistic probe returning per-loop post-core states & coda logits.
+
+        Runs the exact same prelude, recurrent core (with input injection on `r >= 1`),
+        coda, `final_norm`, and tied LM head as `forward(..., num_loops=R)` without mutating
+        any training or KV-cached forward paths.
+
+        Returns a list of `R` dicts for `r = 1..R`, each containing:
+          - `"loop"`: 1-based iteration index (`1..R`)
+          - `"hidden"`: post-core hidden state `H^(r)` of shape `(B, T, d_model)`
+          - `"coda_hidden"`: post-coda normalized hidden state of shape `(B, T, d_model)`
+          - `"logits"`: LM-head logits from applying coda + `final_norm` + `w_embed` to `H^(r)`,
+            shape `(B, T, vocab_size)`
+        """
+        if not self.is_looped:
+            raise ValueError("forward_loop_trajectory is only supported on looped TraceTTLM models.")
+        R = self.config.num_loops if num_loops is None else int(num_loops)
+        if R < 1:
+            raise ValueError(f"num_loops must be >= 1, got {R}")
+
+        H = self.w_embed(tokens) * math.sqrt(self.d_model)
+        p_xs: list[torch.Tensor] = [H]
+        for blk in self.prelude_blocks:
+            p_xs = blk(
+                p_xs,
+                position_ids=position_ids,
+                attn_mask=attn_mask,
+                past_kv=None,
+                use_cache=False,
+            )  # type: ignore[assignment]
+        x0 = p_xs[-1]
+        H = x0
+
+        trajectory: list[dict[str, Any]] = []
+        for r in range(R):
+            H = self._run_core_iteration(H, x0, r > 0, position_ids, attn_mask)
+            d_xs: list[torch.Tensor] = [H]
+            for blk in self.coda_blocks:
+                d_xs = blk(
+                    d_xs,
+                    position_ids=position_ids,
+                    attn_mask=attn_mask,
+                    past_kv=None,
+                    use_cache=False,
+                )  # type: ignore[assignment]
+            coda_hidden = self.final_norm(d_xs[-1])
+            logits = F.linear(coda_hidden, self.w_embed.weight)
+            trajectory.append(
+                {
+                    "loop": r + 1,
+                    "hidden": H.clone(),
+                    "coda_hidden": coda_hidden,
+                    "logits": logits,
+                }
+            )
+        return trajectory

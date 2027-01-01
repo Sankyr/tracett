@@ -467,3 +467,40 @@ def test_looped_kv_cache_per_loop_exact_parity_and_shared_last_smoke(num_loops: 
         s1, _ = model(tokens[:, T_prefill:], kv_cache=c1, use_cache=True, num_loops=1, kv_cache_mode="shared_last")
         assert (torch.cat([p1, s1], dim=1) - full_r1).abs().max().item() < 1e-4
 
+
+@pytest.mark.parametrize("num_loops", [2, 4, 6])
+def test_looped_forward_loop_trajectory_matches_standard_forward(num_loops: int) -> None:
+    """Verify `forward_loop_trajectory` shapes and final-iteration logit parity (< 1e-5)."""
+    torch.manual_seed(23)
+    cfg = ModelConfig.preset("looped_tiny_test")
+    model = TraceTTLM(cfg)
+    model.eval()
+
+    B, T = 2, 12
+    tokens = torch.randint(0, cfg.vocab_size, (B, T), dtype=torch.long)
+
+    traj = model.forward_loop_trajectory(tokens, num_loops=num_loops)
+    assert len(traj) == num_loops
+    for idx, step in enumerate(traj):
+        assert step["loop"] == idx + 1
+        assert step["hidden"].shape == (B, T, cfg.d_model)
+        assert step["coda_hidden"].shape == (B, T, cfg.d_model)
+        assert step["logits"].shape == (B, T, cfg.vocab_size)
+        assert torch.isfinite(step["hidden"]).all()
+        assert torch.isfinite(step["logits"]).all()
+
+    with torch.no_grad():
+        std_logits = model(tokens, num_loops=num_loops)
+        # Also verify every intermediate loop r matches standard forward(..., num_loops=r)
+        for r in range(1, num_loops + 1):
+            r_logits = model(tokens, num_loops=r)
+            diff_r = (traj[r - 1]["logits"] - r_logits).abs().max().item()
+            assert diff_r < 1e-5, f"Loop {r}/{num_loops} trajectory mismatch: {diff_r}"
+        diff_last = (traj[-1]["logits"] - std_logits).abs().max().item()
+        assert diff_last < 1e-5, f"Final trajectory logits mismatch: {diff_last}"
+
+    plain_model = TraceTTLM(ModelConfig.preset("tiny_test"))
+    with pytest.raises(ValueError, match="only supported on looped"):
+        plain_model.forward_loop_trajectory(tokens)
+
+

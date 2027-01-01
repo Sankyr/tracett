@@ -1,5 +1,11 @@
 """Evaluation metrics, unified benchmark runner, and external benchmark suites."""
 
+from tracett_lm.eval.audit import (
+    FAILURE_CATEGORIES,
+    audit_failing_traces,
+    classify_trace_failure,
+    format_failure_audit_markdown,
+)
 from tracett_lm.eval.metrics import (
     _add_wilson_fields,
     _outcomes_at_budget,
@@ -36,13 +42,16 @@ from tracett_lm.eval.runner import (
 )
 
 __all__ = [
+    "FAILURE_CATEGORIES",
     "_add_wilson_fields",
     "_outcomes_at_budget",
     "attach_wilson_cis",
+    "audit_failing_traces",
     "audit_lean_init_zero_axioms",
     "audit_track_a_wit_eval",
     "build_disjoint_rung1_eval",
     "build_forced_recovery_problems",
+    "classify_trace_failure",
     "compact_outcomes",
     "compare_outcomes_paired",
     "compare_search_reports",
@@ -50,6 +59,7 @@ __all__ = [
     "evaluate_benchmark",
     "evaluate_forced_recovery_condition",
     "evaluate_policy_batched",
+    "format_failure_audit_markdown",
     "get_track_b_spec_problems",
     "load_eval_problems",
     "load_eval_problems_stratified",

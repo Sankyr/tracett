@@ -152,6 +152,7 @@ pub struct MachineConfig {
     pub max_turns: usize,
     pub smt_timeout_ms: u32,
     pub fuzz_seed: u64,
+    pub ban_blocking: bool,
 }
 
 impl Default for MachineConfig {
@@ -163,6 +164,7 @@ impl Default for MachineConfig {
             max_turns: DEFAULT_MAX_TURNS,
             smt_timeout_ms: DEFAULT_SMT_TIMEOUT_MS,
             fuzz_seed: 0x5452_4143_4554_5431, // deterministic default seed
+            ban_blocking: true,
         }
     }
 }
