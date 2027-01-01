@@ -47,54 +47,73 @@ TraceTT/
 │   │   │   │   └── eval.rs             # Fuel-bounded evaluator, conversion, & decide
 │   │   │   ├── oracles/                # Layer 3: Shared classical oracles
 │   │   │   │   ├── fuzz.rs             # O_FUZZ counterexample fuzzer
-│   │   │   │   └── smt.rs              # O_SMT `encode_smt_query` + in-process Z3 FFI
+│   │   │   │   ├── smt.rs              # O_SMT `encode_smt_query` + in-process Z3 FFI
+│   │   │   │   └── smt_cert.rs         # Proof-carrying Lean 4 `bv_decide`/`omega`/`grind` cert exporter
 │   │   │   ├── runtime/                # Layer 4: 3-zone search machine & backends
 │   │   │   │   ├── backend.rs          # `KernelBackend` trait + warm sharded `LeanWorkerPool`
 │   │   │   │   ├── ban.rs              # BACK compaction, `filter_wit`, & `WitPolicy` pruning
+│   │   │   │   ├── lean_dispatch.rs    # Track-B Lean 4 MetaM RPC dispatch & hybrid O_SMT/O_FUZZ routing
 │   │   │   │   └── machine.rs          # 3-zone transactional search machine
 │   │   │   └── bin/diff_fuzz.rs        # 100K ground + 20K quantified differential fuzzer
 │   │   └── tests/
-│   │       ├── milestone1.rs           # Rust Track-A worked-example & invariant tests (10 tests)
+│   │       ├── milestone1.rs           # Rust Track-A worked-example & mask invariant tests (12 tests)
 │   │       ├── soundness_and_dos.rs    # Negative soundness, isolation, & anti-DoS gate (10 tests)
-│   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 gate (6.2/6.3/6.6/6.7/6.9, LEARN, WitPolicy; 10 tests)
+│   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 gate (6.2/6.3/6.6/6.7/6.9, LEARN, WitPolicy; 13 tests)
 │   └── tracett-py/
 │       └── src/lib.rs                  # PyO3 Python bindings (`Session(backend=..., wit_policy=...)`, GIL-released)
 ├── python/
 │   └── tracett_lm/                     # Layered reusable ML, training, search, eval, & workbench library
-│       ├── tokens.py                   # Canonical v11 token-ID constants + palette metadata
+│       ├── tokens.py                   # Canonical v11 token-ID constants, predicates, & palette metadata
+│       ├── session.py                  # Shared `make_session` / `replay_session` lifecycle helpers
 │       ├── model/
-│       │   ├── transformer.py          # TraceTTLM (`8l_160d`, `12l_256d`, `16l_384d`, `forward_hidden`, KV-cache)
+│       │   ├── transformer.py          # TraceTTLM (`8l_160d`, `12l_256d`, `16l_384d`, `looped_1p_4r_1c_384d`, KV-cache)
+│       │   ├── decode.py               # Shared KV-cached masked decoding, AMP, & CUDA timing/VRAM helpers
+│       │   ├── value_head.py           # Process Value Head `V(snapshot)` (`66.7K` params)
+│       │   ├── jepa.py                 # Auxiliary Action-Conditioned Transition-JEPA predictor
 │       │   ├── optim.py                # FastMuon (Newton-Schulz) + AdamW split + WSD schedule
 │       │   └── checkpoint.py           # Extensible `load_checkpoint` / `save_checkpoint`
 │       ├── data/
 │       │   ├── segmenter.py            # Domain-agnostic `extract_sft_segments` / `trace_to_segments` & shard I/O
-│       │   ├── track_a.py              # Procedural Track-A BV superopt traces & OOD templates
-│       │   ├── track_b.py              # Procedural Track-B Lean 4 proof families & OOD templates
-│       │   └── joint.py                # Balanced Track A+B shard merger
+│       │   ├── track_a/                # Procedural Track-A BV superopt generator (`families.py`, `ood.py`, `shard.py`)
+│       │   ├── track_b/                # Procedural Track-B Lean 4 proof generator (`families.py`, `ood.py`, `shard.py`)
+│       │   ├── joint.py                # Balanced Track A+B shard merger
+│       │   ├── lemma_bank.py           # Persistent 0-axiom cross-episode `VerifiedLemmaBank` & AST retriever
+│       │   └── harvest.py              # Pure from-scratch verified trajectory harvester (`v3_self` flywheel)
 │       ├── train/
-│       │   ├── sft.py                  # Packed masked Stage-1 SFT trainer (fp16/CUDA/compile)
+│       │   ├── sft.py                  # Packed masked Stage-1 SFT trainer (fp16/CUDA/compile/grad-ckpt)
 │       │   ├── rollouts.py             # KV-cached batched rollout engine & `ActionRole` attribution
 │       │   ├── curricula.py            # AZR / GradualOOD / TrackB / JointAB + multi-BAN forced-fail seeding
-│       │   └── grpo.py                 # Stage-2 Sign-Aware Rollback GRPO update & CLI
+│       │   ├── grpo.py                 # Stage-2 Sign-Aware Rollback GRPO update & CLI
+│       │   └── value_trainer.py        # BCE & Transition-JEPA Process Value Head trainer
 │       ├── search/
 │       │   ├── types.py                # Shared `SearchReport`, budget metrics, & surviving Zone-2 `LEARN` check
 │       │   ├── decode.py               # Shared batched logit-masked single-turn decoder
 │       │   ├── best_of_n.py            # Arm A: Parallel Best-of-N
 │       │   ├── ban_escalation.py       # Arm B: Cross-Attempt Zone-2 BAN Escalation
-│       │   └── bfs_tree.py             # Arm C: Verifier-Pruned Best-First Tree Search
+│       │   ├── bfs_tree.py             # Arm C: Verifier-Pruned Best-First Tree Search
+│       │   └── ban_mcts.py             # Arm D: Stationary Multi-Restart BAN-PUCT (zero stale cache reads)
 │       ├── eval/
 │       │   ├── metrics.py              # Exact Wilson CIs, paired McNemar's tests, & JSON helpers
-│       │   ├── runner.py               # Unified greedy/pass@k, forced-recovery, 0-axiom, & latency audits
+│       │   ├── forced_recovery.py      # Forced-recovery problem construction & multi-failure depth scaling
+│       │   ├── runner.py               # Unified greedy/pass@k, 0-axiom, witness-EVAL, & latency audits
 │       │   └── benchmarks/
 │       │       ├── firewall.py         # Single canonical `load_all_eval_exclusion_keys()` zero-contamination firewall
 │       │       ├── spec.py             # All 9 Spec Worked Examples (`6.1`–`6.9`)
 │       │       ├── lean_transfer.py    # 30 core + 105 extended real Lean 4 Init/miniF2F/Inv theorems
 │       │       ├── souper.py           # 52 external LLVM InstCombine / Souper BV targets
 │       │       └── souper_520.py       # 520 stratified Souper `.opt` / LLVM IR benchmark & SSA frontend
+│       ├── baselines/
+│       │   ├── classical.py            # Bottom-up Track-A OE+CEGIS, Track-B rule BFS, & uniform mask random
+│       │   └── llm_harness.py          # Local OpenAI-compatible LLM interactive harness (Qwen3.5-4B/9B)
+│       ├── bridges/
+│       │   ├── llvm_souper.py          # LLVM IR <-> TraceTT bridge, Z3/Lean `bv_decide` validator, & hybrid router
+│       │   └── lean_io.py              # Live `.lean` file elaborator, fallback bank, & standalone `lean` CLI export
 │       └── workbench/
 │           ├── __main__.py             # CLI entrypoint (`python -m tracett_lm.workbench`)
 │           ├── pretty.py               # General v11 S-expr pretty-printer & 3-zone snapshot parser
-│           ├── server.py               # HTTP API, `WorkbenchState`, & model/search assistant
+│           ├── catalog.py              # Preset/dataset registry, problem listing, & procedural resolvers
+│           ├── state.py                # `WorkbenchState`, `ModelManager`, WIT shadow eval, & search/undo ops
+│           ├── server.py               # Thin stdlib HTTP handler, JSON API, & CLI entrypoint
 │           └── static/                 # Extracted HTML/CSS/JS workbench UI (`index.html`, `app.js`, `styles.css`)
 ├── experiments/                        # Runnable experiment drivers (outside library package)
 │   ├── exp05_08_ablations.py           # Core ablations & Exp 07 full-set tight-CI pass
