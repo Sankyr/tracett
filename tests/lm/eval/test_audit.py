@@ -56,6 +56,63 @@ def test_classify_trace_failure_covers_all_categories() -> None:
     c5 = classify_trace_failure([("INTRO", "OK [ ?1 : [ $0 : Nat ; ] |- Nat ]")], backend="lean", terminated=False)
     assert c5["primary_cause"] == "turn_budget_exhausted"
 
+    # 6. Multi-attempt Track-A with DIFFERENT candidates failing `CALL ?1 := O_SMT` must NOT false-positive dup_ban_loop!
+    c6 = classify_trace_failure(
+        [
+            ("STEP @0 : (Code BV32 BV32) := (c_var N0)", "OK"),
+            ("TRY ?0 := (pair @0 (pair ?1 ?2))", "OK"),
+            ("CALL ?1 := O_SMT", "FAIL E_CONF WIT [ ^0 := (bv BV32 N0) ; ]"),
+            ("BACK @0", "BAN @0 : (Code BV32 BV32) := (c_var N0) FAIL E_CONF"),
+            ("STEP @0 : (Code BV32 BV32) := (c_const (bv BV32 N1))", "OK"),
+            ("TRY ?0 := (pair @0 (pair ?1 ?2))", "OK"),
+            ("CALL ?1 := O_SMT", "FAIL E_CONF WIT [ ^0 := (bv BV32 N2) ; ]"),
+            ("BACK @0", "BAN @0 : (Code BV32 BV32) := (c_const (bv BV32 N1)) FAIL E_CONF"),
+        ],
+        backend="track_a",
+        terminated=False,
+    )
+    assert c6["dup_ban_count"] == 0
+    assert "dup_ban_loop" not in c6["tags"]
+    assert c6["primary_cause"] == "oracle_fail_e_conf"
+    assert c6["first_fail_cause"] == "oracle_fail_e_conf"
+
+    # 7. Late post-BACK cross_track_bleed does not mask an earlier E_TYPE root cause
+    c7 = classify_trace_failure(
+        [
+            ("INTRO", "OK"),
+            ("TRY ?1 := (pair $0 $0)", "FAIL E_TYPE"),
+            ("BACK ?0", "BAN ?0 := INTRO FAIL E_TYPE"),
+            ("TRY ?0 := (pair concat (bv BV16 N0))", "FAIL E_TYPE"),
+        ],
+        backend="lean",
+        terminated=True,
+    )
+    assert c7["primary_cause"] == "elaborator_e_type"
+    assert c7["first_fail_cause"] == "elaborator_e_type"
+    assert c7["late_collapse_bleed"] is True
+    assert "cross_track_bleed" in c7["tags"]
+
+    # 8. Axiom violation vs clean greedy re-capture solve
+    c8_ax = classify_trace_failure(
+        [("CALL ?0 := O_SMT", "OK"), ("QED", "OK")],
+        backend="lean",
+        succeeded=True,
+        terminated=True,
+        tracked_axiom_count=1,
+        strict_zero_axioms=True,
+    )
+    assert c8_ax["primary_cause"] == "axiom_violation"
+
+    c8_ok = classify_trace_failure(
+        [("TRY ?0 := refl", "OK"), ("QED", "OK")],
+        backend="lean",
+        succeeded=True,
+        terminated=True,
+        tracked_axiom_count=0,
+        strict_zero_axioms=True,
+    )
+    assert c8_ok["primary_cause"] == "solved_on_recapture"
+
 
 def test_audit_failing_traces_deterministic_sampling_replay_and_markdown() -> None:
     setup_cmds = [

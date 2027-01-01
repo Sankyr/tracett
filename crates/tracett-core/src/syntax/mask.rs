@@ -658,20 +658,41 @@ fn mask_term_position(
             allow_general_term_start(machine, ctx, local_depth, holes_used_in_slice, slice.is_empty(), mask);
         }
         Some(FrameKind::Empty) => {
-            // Head after `(`: special forms, CodeExpr heads (Track A only), or term start
+            // Head after `(`: special forms, operator heads, CodeExpr heads (Track A only), or term start
+            let allow_bv_ops = machine.backend_kind != BackendKind::Lean || machine.has_bv_in_zone1();
             for tok in [
-                Token::Type, Token::BV, Token::Bv, Token::Zext, Token::Sext, Token::Extract,
-                Token::IntLit, Token::Lam, Token::Pi, Token::Arrow, Token::Let, Token::Sig,
-                Token::Ex, Token::Pair, Token::Fst, Token::Snd, Token::Inl, Token::Inr,
-                Token::Ite, Token::Eq, Token::Subst, Token::Absurd, Token::Dne,
+                Token::Type, Token::IntLit, Token::Lam, Token::Pi, Token::Arrow, Token::Let,
+                Token::Sig, Token::Ex, Token::Pair, Token::Fst, Token::Snd, Token::Inl,
+                Token::Inr, Token::Ite, Token::Eq, Token::Subst, Token::Absurd, Token::Dne,
+                Token::Succ, Token::Ipos, Token::Ineg,
+                Token::And, Token::Or, Token::Not, Token::Iff, Token::Cong, Token::Sym, Token::Trans, Token::Eqb,
+                Token::Add, Token::Sub, Token::Mul, Token::Div, Token::Mod,
+                Token::Lt, Token::Le, Token::Ltb, Token::Leb,
+                Token::Band, Token::Bor, Token::Bxor, Token::Bnot, Token::Concat, Token::Eqv,
             ] {
                 mask[tok as usize] = true;
             }
+            if allow_bv_ops {
+                for tok in [
+                    Token::BV, Token::Bv, Token::Zext, Token::Sext, Token::Extract,
+                    Token::SLt, Token::SLe, Token::SLtb, Token::SLeb,
+                    Token::Shl, Token::Lshr, Token::Ashr,
+                ] {
+                    mask[tok as usize] = true;
+                }
+            }
             if machine.backend_kind == BackendKind::Lean {
-                mask[Token::Nil as usize] = true;
-                mask[Token::Elim as usize] = true;
+                for tok in [
+                    Token::Nil, Token::Elim,
+                    Token::List, Token::Cons, Token::Len, Token::Get, Token::Set,
+                    Token::Map, Token::Fold, Token::Zip, Token::Slice,
+                    Token::StepRel, Token::Reach, Token::Inv,
+                ] {
+                    mask[tok as usize] = true;
+                }
             } else {
                 for tok in [
+                    Token::Code, Token::Run, Token::Cost,
                     Token::CVar, Token::CConst, Token::CLet, Token::COp, Token::CApp,
                 ] {
                     mask[tok as usize] = true;
@@ -858,29 +879,15 @@ fn allow_general_term_start(
 ) {
     mask[Token::LParen as usize] = true;
     mask[Token::Underscore as usize] = true;
+    // Standalone ground type/value atoms only (multi-arg/unary operators are head-only after `(`).
     for tok in [
         Token::Prop, Token::Bot, Token::Top, Token::Unit, Token::Bool, Token::True, Token::False,
-        Token::Refl, Token::Decide,
-        Token::BV8, Token::BV16, Token::BV32, Token::BV64,
-        Token::Nat, Token::Succ, Token::Int, Token::Ipos, Token::Ineg,
-        Token::And, Token::Or, Token::Not, Token::Iff, Token::Cong, Token::Sym, Token::Trans, Token::Eqb,
-        Token::Add, Token::Sub, Token::Mul, Token::Div, Token::Mod,
-        Token::Lt, Token::Le, Token::SLt, Token::SLe, Token::Ltb, Token::Leb, Token::SLtb, Token::SLeb,
-        Token::Band, Token::Bor, Token::Bxor, Token::Bnot, Token::Shl, Token::Lshr, Token::Ashr, Token::Concat,
-        Token::Eqv,
+        Token::Refl, Token::Decide, Token::Nat, Token::Int,
     ] {
         mask[tok as usize] = true;
     }
-    if machine.backend_kind == BackendKind::Lean {
-        for tok in [
-            Token::List, Token::Cons, Token::Len, Token::Get, Token::Set,
-            Token::Map, Token::Fold, Token::Zip, Token::Slice,
-            Token::StepRel, Token::Reach, Token::Inv,
-        ] {
-            mask[tok as usize] = true;
-        }
-    } else {
-        for tok in [Token::Code, Token::Run, Token::Cost] {
+    if machine.backend_kind != BackendKind::Lean || machine.has_bv_in_zone1() {
+        for tok in [Token::BV8, Token::BV16, Token::BV32, Token::BV64] {
             mask[tok as usize] = true;
         }
     }

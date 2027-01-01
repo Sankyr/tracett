@@ -61,6 +61,9 @@ def mkOracleSimpContext (sess : SessionState) : MetaM Simp.Context := do
     ``TraceTT.boolOr_eq,
     ``TraceTT.boolXor_eq,
     ``TraceTT.boolEqb_eq,
+    ``TraceTT.natEqb_eq,
+    ``TraceTT.natLtb_eq,
+    ``TraceTT.natLeb_eq,
     ``TraceTT.boolIte_eq,
     ``TraceTT.natDivAddMod
   ]

@@ -19,6 +19,7 @@ from tracett_lm.session import make_session
 from tracett_lm.tokens import NEWLINE_ID
 
 FAILURE_CATEGORIES: tuple[str, ...] = (
+    "axiom_violation",
     "dup_ban_loop",
     "e_term",
     "cross_track_bleed",
@@ -29,10 +30,15 @@ FAILURE_CATEGORIES: tuple[str, ...] = (
     "oracle_fail_e_test",
     "oracle_fail_e_conf",
     "turn_budget_exhausted",
+    "solved_on_recapture",
 )
 
 # Priority order for assigning a single primary root cause to a failing trace.
-_PRIMARY_PRIORITY: tuple[str, ...] = (
+# Note: `cross_track_bleed` only takes top priority when it occurred BEFORE the first `BACK`
+# root collapse; late-stage collapse bleed stays in `tags` (`late_collapse_bleed=True`) so
+# earlier turn-3..7 failure causes are not masked.
+_PRIMARY_PRIORITY_EARLY_BLEED: tuple[str, ...] = (
+    "axiom_violation",
     "cross_track_bleed",
     "dup_ban_loop",
     "non_mutating_cap",
@@ -42,6 +48,20 @@ _PRIMARY_PRIORITY: tuple[str, ...] = (
     "unsup_fail",
     "oracle_fail_e_conf",
     "oracle_fail_e_test",
+    "turn_budget_exhausted",
+)
+
+_PRIMARY_PRIORITY_LATE_BLEED: tuple[str, ...] = (
+    "axiom_violation",
+    "dup_ban_loop",
+    "non_mutating_cap",
+    "e_term",
+    "elaborator_e_type",
+    "unif_fail",
+    "unsup_fail",
+    "oracle_fail_e_conf",
+    "oracle_fail_e_test",
+    "cross_track_bleed",
     "turn_budget_exhausted",
 )
 
@@ -89,6 +109,56 @@ def _is_non_mutating_turn(cmd: str, reply: str) -> bool:
     return False
 
 
+def _extract_ban_proposal(ban_reply: str) -> str:
+    """Extract canonical proposal body from `BAN <proposal> [FAIL ...]` for duplicate detection."""
+    s = ban_reply.strip()
+    if s.startswith("BAN "):
+        s = s[4:].strip()
+    fail_idx = s.find(" FAIL ")
+    if fail_idx >= 0:
+        s = s[:fail_idx].strip()
+    return s
+
+
+def _cmd_matches_ban_proposal(cmd: str, ban_proposals: set[str]) -> bool:
+    """Check whether a non-oracle mutation command directly repeats an active BAN proposal."""
+    if not ban_proposals:
+        return False
+    c = cmd.strip()
+    if c.startswith("CALL ") or c.startswith("EVAL ") or c.startswith("BACK "):
+        return False
+    # Track-A slot step: `STEP @0 : (Code ...) := <expr>` matches `BAN @0 : (Code ...) := <expr>`
+    if c.startswith("STEP ") and c[5:].strip() in ban_proposals:
+        return True
+    # Track-B tactic or TRY: `BAN ?h := IND $0` -> tactic suffix `IND $0`
+    for prop in ban_proposals:
+        if " := " in prop:
+            rhs = prop.split(" := ", 1)[1].strip()
+            if c == rhs or (c.startswith("TRY ") and c[4:].strip() == prop):
+                return True
+    return False
+
+
+def _reply_failure_kind(reply: str) -> str | None:
+    if not reply.startswith("FAIL"):
+        return None
+    if reply.startswith("FAIL E_TERM") or "E_TERM" in reply:
+        return "e_term"
+    if reply.startswith("FAIL E_TYPE"):
+        return "elaborator_e_type"
+    if reply.startswith("FAIL E_UNIF"):
+        return "unif_fail"
+    if reply.startswith("FAIL E_UNSUP"):
+        return "unsup_fail"
+    if reply.startswith("FAIL E_TEST"):
+        return "oracle_fail_e_test"
+    if reply.startswith("FAIL E_CONF"):
+        return "oracle_fail_e_conf"
+    if reply.startswith("FAIL E_FUEL") or "non_mutating" in reply.lower():
+        return "non_mutating_cap"
+    return None
+
+
 def classify_trace_failure(
     turns: Sequence[Any],
     *,
@@ -97,18 +167,24 @@ def classify_trace_failure(
     succeeded: bool = False,
     dup_ban_count: int | None = None,
     non_mutating_cap: int = 8,
+    tracked_axiom_count: int = 0,
+    strict_zero_axioms: bool = False,
 ) -> dict[str, Any]:
     """Classify a failing trace's root causes across `FAILURE_CATEGORIES`.
 
-    Returns a dictionary containing `primary_cause`, `tags`, and summary counters.
+    Returns a dictionary containing `primary_cause`, `first_fail_cause`, `tags`,
+    `late_collapse_bleed`, and summary counters.
     """
     norm_turns = _normalize_turns(turns)
     tags_set: set[str] = set()
 
-    seen_bans: set[str] = set()
-    inferred_dup_bans = 0
-    seen_failed_cmds: dict[str, int] = {}
-    had_ban = False
+    seen_ban_proposals: set[str] = set()
+    dup_ban_replies = 0
+    dup_ban_cmds = 0
+    saw_back = False
+    bleed_before_back = False
+    bleed_after_back = False
+    first_fail_cause: str | None = None
     e_term_count = 0
     fail_count = 0
     ban_count = 0
@@ -118,36 +194,34 @@ def classify_trace_failure(
     for cmd, reply in norm_turns:
         if _is_cross_track_bleed(cmd, backend):
             tags_set.add("cross_track_bleed")
+            if saw_back:
+                bleed_after_back = True
+            else:
+                bleed_before_back = True
+                if first_fail_cause is None:
+                    first_fail_cause = "cross_track_bleed"
 
         if reply.startswith("BAN"):
             ban_count += 1
-            had_ban = True
-            if reply in seen_bans:
-                inferred_dup_bans += 1
+            saw_back = True
+            prop = _extract_ban_proposal(reply)
+            if prop in seen_ban_proposals:
+                dup_ban_replies += 1
             else:
-                seen_bans.add(reply)
+                seen_ban_proposals.add(prop)
             non_mut_streak = 0
         elif reply.startswith("FAIL"):
             fail_count += 1
-            seen_failed_cmds[cmd] = seen_failed_cmds.get(cmd, 0) + 1
-            if had_ban and seen_failed_cmds[cmd] >= 2:
-                inferred_dup_bans += 1
+            if _cmd_matches_ban_proposal(cmd, seen_ban_proposals):
+                dup_ban_cmds += 1
 
-            if reply.startswith("FAIL E_TERM") or "E_TERM" in reply:
-                e_term_count += 1
-                tags_set.add("e_term")
-            if reply.startswith("FAIL E_TYPE"):
-                tags_set.add("elaborator_e_type")
-            if reply.startswith("FAIL E_UNIF"):
-                tags_set.add("unif_fail")
-            if reply.startswith("FAIL E_UNSUP"):
-                tags_set.add("unsup_fail")
-            if reply.startswith("FAIL E_TEST"):
-                tags_set.add("oracle_fail_e_test")
-            if reply.startswith("FAIL E_CONF"):
-                tags_set.add("oracle_fail_e_conf")
-            if reply.startswith("FAIL E_FUEL") or "non_mutating" in reply.lower():
-                tags_set.add("non_mutating_cap")
+            fkind = _reply_failure_kind(reply)
+            if fkind is not None:
+                tags_set.add(fkind)
+                if fkind == "e_term":
+                    e_term_count += 1
+                if first_fail_cause is None:
+                    first_fail_cause = fkind
 
             non_mut_streak += 1
             max_non_mut_streak = max(max_non_mut_streak, non_mut_streak)
@@ -155,8 +229,11 @@ def classify_trace_failure(
             non_mut_streak += 1
             max_non_mut_streak = max(max_non_mut_streak, non_mut_streak)
         else:
+            if _cmd_matches_ban_proposal(cmd, seen_ban_proposals):
+                dup_ban_cmds += 1
             non_mut_streak = 0
 
+    inferred_dup_bans = max(dup_ban_replies, dup_ban_cmds)
     eff_dup_ban = max(int(dup_ban_count or 0), inferred_dup_bans)
     if eff_dup_ban > 0:
         tags_set.add("dup_ban_loop")
@@ -164,24 +241,36 @@ def classify_trace_failure(
     if terminated and not succeeded and max_non_mut_streak >= non_mutating_cap:
         tags_set.add("non_mutating_cap")
 
-    if not succeeded and (not terminated or not tags_set):
-        tags_set.add("turn_budget_exhausted")
-
-    primary = "turn_budget_exhausted"
-    for cat in _PRIMARY_PRIORITY:
-        if cat in tags_set:
-            primary = cat
-            break
+    # Distinguish traces that actually reached QED during greedy re-capture
+    if succeeded:
+        if strict_zero_axioms and int(tracked_axiom_count) > 0:
+            tags_set.add("axiom_violation")
+            primary = "axiom_violation"
+        else:
+            tags_set.add("solved_on_recapture")
+            primary = "solved_on_recapture"
+    else:
+        if not terminated or not tags_set:
+            tags_set.add("turn_budget_exhausted")
+        priority = _PRIMARY_PRIORITY_EARLY_BLEED if bleed_before_back else _PRIMARY_PRIORITY_LATE_BLEED
+        primary = "turn_budget_exhausted"
+        for cat in priority:
+            if cat in tags_set:
+                primary = cat
+                break
 
     ordered_tags = [c for c in FAILURE_CATEGORIES if c in tags_set]
     return {
         "primary_cause": primary,
+        "first_fail_cause": first_fail_cause,
+        "late_collapse_bleed": bool(bleed_after_back and not bleed_before_back),
         "tags": ordered_tags,
         "num_turns": len(norm_turns),
         "dup_ban_count": eff_dup_ban,
         "e_term_count": e_term_count,
         "fail_count": fail_count,
         "ban_count": ban_count,
+        "tracked_axiom_count": int(tracked_axiom_count),
         "last_reply": norm_turns[-1][1] if norm_turns else "",
     }
 
@@ -246,7 +335,7 @@ def audit_failing_traces(
     seed: int = 42,
     strict_zero_axioms: bool = False,
     max_turns: int = 16,
-    max_cmd_tokens: int = 140,
+    max_cmd_tokens: int = 200,
     non_mutating_cap: int = 8,
     max_trace_turns: int = 20,
     device: str | torch.device = "cpu",
@@ -281,6 +370,7 @@ def audit_failing_traces(
                     "terminated": bool(ep.terminated),
                     "succeeded": bool(ep.succeeded),
                     "dup_ban_count": int(getattr(ep, "dup_ban_count", 0)),
+                    "tracked_axiom_count": int(getattr(ep, "tracked_axiom_count", 0)),
                 }
             )
     elif search_report is not None:
@@ -299,7 +389,9 @@ def audit_failing_traces(
                 base["turns"] = out["turns"]
             elif "cmds" in out:
                 base["cmds"] = out["cmds"]
-            base["dup_ban_count"] = int(out.get("dup_ban_count", base.get("dup_ban_count", 0)))
+            # Only preserve search_report's dup_ban_count if we are NOT re-capturing fresh turns via `model`
+            if "turns" in base or "cmds" in base or model is None:
+                base["dup_ban_count"] = int(out.get("dup_ban_count", base.get("dup_ban_count", 0)))
             candidates.append(base)
     elif unsolved_problems is not None:
         for row in unsolved_problems:
@@ -373,14 +465,13 @@ def audit_failing_traces(
                 "turns": _normalize_turns(ep.turns),
                 "terminated": bool(ep.terminated),
                 "succeeded": bool(ep.succeeded),
-                "dup_ban_count": max(
-                    int(sampled[idx].get("dup_ban_count", 0)),
-                    int(ep.dup_ban_count),
-                ),
+                "dup_ban_count": int(ep.dup_ban_count),
+                "tracked_axiom_count": int(ep.tracked_axiom_count),
             }
 
     overall_primary: dict[str, int] = {c: 0 for c in FAILURE_CATEGORIES}
     overall_tags: dict[str, int] = {c: 0 for c in FAILURE_CATEGORIES}
+    overall_first_fail: dict[str, int] = {c: 0 for c in FAILURE_CATEGORIES}
     per_family_stats: dict[str, dict[str, Any]] = {}
     traces_out: list[dict[str, Any]] = []
 
@@ -391,6 +482,7 @@ def audit_failing_traces(
                 "unsolved_total": family_totals.get(fam, 0),
                 "sampled": 0,
                 "primary_counts": {c: 0 for c in FAILURE_CATEGORIES},
+                "first_fail_counts": {c: 0 for c in FAILURE_CATEGORIES},
                 "tag_counts": {c: 0 for c in FAILURE_CATEGORIES},
             }
 
@@ -399,6 +491,7 @@ def audit_failing_traces(
             terminated = bool(row.get("terminated", False))
             succeeded = bool(row.get("succeeded", False))
             dup_ban = int(row.get("dup_ban_count", 0))
+            ax_cnt = int(row.get("tracked_axiom_count", 0))
         elif ("cmds" in row or "cmd_history" in row) and "setup_cmds" in row:
             hist = row.get("cmds", row.get("cmd_history", ()))
             replayed = _replay_turns_for_problem(
@@ -412,17 +505,20 @@ def audit_failing_traces(
             terminated = bool(replayed["terminated"])
             succeeded = bool(replayed["succeeded"])
             dup_ban = int(row.get("dup_ban_count", 0))
+            ax_cnt = int(replayed["tracked_axiom_count"])
         elif replay_fn is not None:
             cap = replay_fn(row)
             turns = _normalize_turns(cap.get("turns", ()))
             terminated = bool(cap.get("terminated", False))
             succeeded = bool(cap.get("succeeded", False))
             dup_ban = int(cap.get("dup_ban_count", row.get("dup_ban_count", 0)))
+            ax_cnt = int(cap.get("tracked_axiom_count", row.get("tracked_axiom_count", 0)))
         else:
             turns = []
             terminated = bool(row.get("terminated", False))
             succeeded = bool(row.get("succeeded", False))
             dup_ban = int(row.get("dup_ban_count", 0))
+            ax_cnt = int(row.get("tracked_axiom_count", 0))
 
         cls = classify_trace_failure(
             turns,
@@ -431,11 +527,17 @@ def audit_failing_traces(
             succeeded=succeeded,
             dup_ban_count=dup_ban,
             non_mutating_cap=non_mutating_cap,
+            tracked_axiom_count=ax_cnt,
+            strict_zero_axioms=strict_zero_axioms,
         )
         p_cause = cls["primary_cause"]
+        ff_cause = cls["first_fail_cause"]
         overall_primary[p_cause] += 1
         per_family_stats[fam]["sampled"] += 1
         per_family_stats[fam]["primary_counts"][p_cause] += 1
+        if ff_cause and ff_cause in overall_first_fail:
+            overall_first_fail[ff_cause] += 1
+            per_family_stats[fam]["first_fail_counts"][ff_cause] += 1
         for tag in cls["tags"]:
             overall_tags[tag] += 1
             per_family_stats[fam]["tag_counts"][tag] += 1
@@ -446,12 +548,16 @@ def audit_failing_traces(
                 "family": fam,
                 "backend": backend,
                 "primary_cause": p_cause,
+                "first_fail_cause": ff_cause,
+                "late_collapse_bleed": cls["late_collapse_bleed"],
                 "tags": cls["tags"],
                 "num_turns": cls["num_turns"],
                 "dup_ban_count": cls["dup_ban_count"],
                 "e_term_count": cls["e_term_count"],
                 "fail_count": cls["fail_count"],
                 "ban_count": cls["ban_count"],
+                "tracked_axiom_count": cls["tracked_axiom_count"],
+                "succeeded": succeeded,
                 "terminated": terminated,
                 "turns": [
                     {"cmd": c, "reply": r}
@@ -468,6 +574,7 @@ def audit_failing_traces(
         "total_unsolved": len(candidates),
         "sampled_count": len(traces_out),
         "overall_primary_counts": overall_primary,
+        "overall_first_fail_counts": overall_first_fail,
         "overall_tag_counts": overall_tags,
         "per_family": per_family_stats,
         "traces": traces_out,
@@ -492,22 +599,24 @@ def format_failure_audit_markdown(
             f"**Unsolved:** `{total_u}` (audited `{n}` stratified, cap `{audit.get('per_family_cap')}`/family, seed `{audit.get('seed')}`)"
         ),
         "",
-        "| Failure Category | Primary Count | Primary Share | Any-Turn Tag Count |",
-        "| --- | ---: | ---: | ---: |",
+        "| Failure Category | Primary Count | Primary Share | First-Fail Count | Any-Turn Tag Count |",
+        "| --- | ---: | ---: | ---: | ---: |",
     ]
 
     prim = audit.get("overall_primary_counts", {})
+    ff = audit.get("overall_first_fail_counts", {})
     tags = audit.get("overall_tag_counts", {})
     for cat in FAILURE_CATEGORIES:
         pc = int(prim.get(cat, 0))
+        fc = int(ff.get(cat, 0))
         tc = int(tags.get(cat, 0))
-        if pc == 0 and tc == 0:
+        if pc == 0 and fc == 0 and tc == 0:
             continue
         pct = (100.0 * pc / n) if n > 0 else 0.0
-        lines.append(f"| `{cat}` | {pc} | {pct:.1f}% | {tc} |")
+        lines.append(f"| `{cat}` | {pc} | {pct:.1f}% | {fc} | {tc} |")
 
     if n == 0:
-        lines.append("| *(none — 0 unsolved problems)* | 0 | 0.0% | 0 |")
+        lines.append("| *(none — 0 unsolved problems)* | 0 | 0.0% | 0 | 0 |")
 
     per_fam = audit.get("per_family", {})
     if per_fam:
@@ -529,8 +638,9 @@ def format_failure_audit_markdown(
         lines.extend(["", "#### Sample Failing Traces", ""])
         for tr in traces[:max_sample_traces]:
             tag_str = ", ".join(f"`{t}`" for t in tr.get("tags", []))
+            ff_str = f", first_fail=`{tr['first_fail_cause']}`" if tr.get("first_fail_cause") else ""
             lines.append(
-                f"- **`{tr['id']}`** (`{tr['family']}`): primary=`{tr['primary_cause']}` "
+                f"- **`{tr['id']}`** (`{tr['family']}`): primary=`{tr['primary_cause']}`{ff_str} "
                 f"(tags: {tag_str}; turns={tr['num_turns']}, dup_ban={tr['dup_ban_count']}, e_term={tr['e_term_count']})"
             )
             for idx, turn in enumerate(tr.get("turns", [])[:6], start=1):

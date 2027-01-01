@@ -1448,7 +1448,7 @@ class WorkbenchState:
         eff_budget = max(4, min(512, int(budget)))
         eff_branch = max(2, min(8, int(branch_factor)))
         eff_max_turns = max(4, min(32, int(max_turns)))
-        eff_max_cmd_toks = max(16, min(160, int(max_cmd_tokens)))
+        eff_max_cmd_toks = max(16, min(256, int(max_cmd_tokens)))
         eff_wit = wit_policy if wit_policy in ("all", "latest_1", "none") else ("none" if strip_wit else self.wit_policy)
         eff_seed = int(seed) if seed is not None else random.randint(1, 2**31 - 1)
         eff_restart_budget = max(4, min(256, int(restart_budget)))

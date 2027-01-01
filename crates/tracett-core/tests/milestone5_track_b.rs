@@ -723,3 +723,30 @@ fn lean_mask_exact_ban_blocks_duplicate_ind_and_unblocks_after_unfold() {
     let m_ind = compute_logit_mask(&m, &[Token::Ind]);
     assert!(m_ind[Token::Ctx0 as usize], "IND $0 must be legal on new hole ?2");
 }
+
+#[test]
+fn lean_mask_blocks_bare_op_atoms_bv_bleed_and_nat_eqb_osmt_zero_axioms() {
+    // 1. Non-BV Lean goal blocks BV tokens and bare head-only operators (e.g. `pair concat`, `pair BV16`)
+    let mut m = new_lean();
+    assert_masked_step(&mut m, "GOAL ?0 : (pi Prop (pi Prop (And ^1 ^0)))", "OK");
+    let pref_pair = tokenize("TRY ?0 := (pair").unwrap();
+    let mp = compute_logit_mask(&m, &pref_pair);
+    assert!(!mp[Token::Concat as usize], "bare `concat` must not be legal in atom position");
+    assert!(!mp[Token::Add as usize], "bare `add` must not be legal in atom position");
+    assert!(!mp[Token::BV16 as usize], "BV16 must be gated off on non-BV Lean goals");
+    assert!(mp[Token::LParen as usize], "`(` must stay legal for nested expressions");
+
+    let pref_lp = tokenize("TRY ?0 := (pair (").unwrap();
+    let mlp = compute_logit_mask(&m, &pref_lp);
+    assert!(mlp[Token::Concat as usize], "`concat` stays legal in head position right after `(`");
+    assert!(!mlp[Token::Bv as usize], "`bv` literal head must be gated off on non-BV Lean goals");
+    assert!(!mlp[Token::BV as usize], "`BV` type head must be gated off on non-BV Lean goals");
+
+    // 2. `Init.Data.Nat.eqb_refl` via O_SMT now produces a strict 0-axiom proof (`natEqb_eq` + `grind`/`omega`)
+    let mut m_eqb = new_lean();
+    assert_masked_step(&mut m_eqb, "GOAL ?0 : (pi Nat (Eq _ (eqb ^0 ^0) true))", "OK");
+    assert_eq!(reply_to_string(&m_eqb.step_str("CALL ?0 := O_SMT")), "OK");
+    assert_eq!(reply_to_string(&m_eqb.step_str("QED")), "OK");
+    assert!(m_eqb.succeeded);
+    assert_eq!(m_eqb.tracked_axiom_count(), 0, "natEqb_refl via O_SMT must carry 0 tracked axioms");
+}

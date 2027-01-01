@@ -288,6 +288,27 @@ theorem boolAnd_eq (a b : Bool) : boolAnd a b = (a && b) := by cases a <;> rfl
 theorem boolOr_eq (a b : Bool) : boolOr a b = (a || b) := by cases a <;> rfl
 theorem boolXor_eq (a b : Bool) : boolXor a b = (a ^^ b) := by cases a <;> cases b <;> rfl
 theorem boolEqb_eq (a b : Bool) : boolEqb a b = (a == b) := by cases a <;> cases b <;> rfl
+theorem natEqb_eq (a b : Nat) : natEqb a b = (a == b) := by
+  induction a generalizing b with
+  | zero => cases b <;> rfl
+  | succ a ih =>
+    cases b with
+    | zero => rfl
+    | succ b => simp [natEqb, ih]
+theorem natLtb_eq (a b : Nat) : natLtb a b = decide (a < b) := by
+  induction a generalizing b with
+  | zero => cases b <;> rfl
+  | succ a ih =>
+    cases b with
+    | zero => rfl
+    | succ b => simp [natLtb, ih]
+theorem natLeb_eq (a b : Nat) : natLeb a b = decide (a ≤ b) := by
+  induction a generalizing b with
+  | zero => cases b <;> rfl
+  | succ a ih =>
+    cases b with
+    | zero => rfl
+    | succ b => simp [natLeb, ih]
 theorem boolIte_eq {α : Sort u} (c : Bool) (t e : α) : boolIte c t e = if c = true then t else e := by
   cases c <;> rfl
 

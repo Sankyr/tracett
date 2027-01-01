@@ -1561,6 +1561,22 @@ impl SearchMachine {
         self.lemmas.keys().copied().collect()
     }
 
+    /// Return `true` iff any Zone-1 entry mentions a BitVec type or literal (`BV`, `bv`, `BV8..BV64`).
+    pub fn has_bv_in_zone1(&self) -> bool {
+        self.zone1.iter().any(|entry| {
+            let toks: &[Token] = match entry {
+                ZoneEntry::Turn { cmd_tokens, .. } => cmd_tokens,
+                ZoneEntry::Ban { ban_tokens } => ban_tokens,
+            };
+            toks.iter().any(|t| {
+                matches!(
+                    t,
+                    Token::BV | Token::Bv | Token::BV8 | Token::BV16 | Token::BV32 | Token::BV64
+                )
+            })
+        })
+    }
+
     /// Return `(rollback_holes, rollback_slots)`: the exact sets of hole and slot IDs
     /// that currently have an active rollback mark in `zone3` (matching `exec_back`).
     pub fn rollback_targets(&self) -> (BTreeSet<usize>, BTreeSet<usize>) {
