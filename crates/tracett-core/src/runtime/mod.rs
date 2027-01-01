@@ -2,4 +2,5 @@
 
 pub mod backend;
 pub mod ban;
+mod lean_dispatch;
 pub mod machine;
