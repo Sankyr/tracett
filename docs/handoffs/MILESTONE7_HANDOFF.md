@@ -1,6 +1,8 @@
-# TraceTT — Milestone 7 Implementation Handoff (External Anchors, Looped Depth & Value MCTS, `v3` Verified Flywheel, & `v1.0` Zero-Axiom Systems)
+# TraceTT — Milestone 7 Implementation Handoff *(COMPLETE — Phases 7.1–7.4 + Exp 21b/21c; Optional Phase 7.5 Promoted to Milestone 8 Phase 8.4)*
 
-> **Purpose:** Self-contained engineering & research blueprint so an agent (or developer) can pick up **Milestone 7** cleanly after Milestones 0–6 (Experiments `01–15`, `13b`, `14b`) without re-deriving settled empirical laws, benchmark schemas, statistical protocols, or kernel invariants.
+> **Status:** **COMPLETE.** All four core Milestone 7 phases (`Experiments 16–21`, plus post-Exp 21 kernel/mask hardening `Exp 21b` and KV-cache Arm B audit `Exp 21c`) are complete and committed to `main`. Optional Phase 7.5 (Sudoku-Extreme & Maze-Hard vs. `7M` TRM) has been promoted to **Milestone 8 Phase 8.4** in [`docs/handoffs/MILESTONE8_HANDOFF.md`](MILESTONE8_HANDOFF.md) so it runs on the upgraded Milestone 8 looped/RLVR stack.
+>
+> **Purpose:** Historical engineering & research blueprint for **Milestone 7** (kept intact for provenance). For next steps, see [`docs/handoffs/MILESTONE8_HANDOFF.md`](MILESTONE8_HANDOFF.md) (frozen-`v11` ceiling push) and [`docs/handoffs/MILESTONE9_HANDOFF.md`](MILESTONE9_HANDOFF.md) (`v12` placeholder).
 >
 > **Authoritative Frozen Spec:** [`docs/tracett_v11_spec.md`](../tracett_v11_spec.md) — **do NOT iterate to v12 unless explicitly triggered in Phase 7.2 (optional spare-slot scratchpad check)**. Keep the 252-token 1-byte vocabulary, LL(2) grammar, and 3-zone transactional semantics frozen across all core Milestone 7 work.
 >
@@ -205,7 +207,7 @@ Combines **Backlog §3** (Expert Iteration, Longer RL, Zero-Support Gaps) + **Ba
 
 ---
 
-### Optional Phase 7.5 — Deep-Branching Combinatorial Puzzle Stress Test: Sudoku-Extreme & Maze-Hard vs. `7M` TRM (`Experiment 22` — Backlog §4, Critique §5)
+### Optional Phase 7.5 — Deep-Branching Combinatorial Puzzle Stress Test: Sudoku-Extreme & Maze-Hard vs. `7M` TRM *(Promoted to Milestone 8 Phase 8.4 — See [`MILESTONE8_HANDOFF.md`](MILESTONE8_HANDOFF.md))*
 **Goal:** *(Optional side-branch / standalone neural-reasoning architecture benchmark — framing per Exp 16: compares explicit 3-zone symbolic backtracking + weight-tied Looped Depth against latent-recursive **TRM `~7M`** [[arXiv:2510.04871](https://arxiv.org/abs/2510.04871): `87.4%` Sudoku-Extreme, `85.3%` Maze-Hard] and matched Flat CoT, strictly forbidding `O_SMT` or classical CSP solvers inside the agent; zero spec/vocab changes!)*
 
 0. **Mandatory NbE Fuel, Compact `BAN` Context Budget, & `per_loop` VRAM Pre-Check *(before generating shards)*:**

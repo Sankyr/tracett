@@ -2,13 +2,15 @@
 
 Append-only log of protocol, architecture, training, and benchmark ideas—recording both **resolved decisions** adopted across Milestones 5–6 and **active post-Milestone 6 backlog items** queued for future work.
 
-> **Milestone Roadmaps:** See [`docs/handoffs/MILESTONE5_HANDOFF.md`](handoffs/MILESTONE5_HANDOFF.md) (Track-B Lean 4 `MetaM` backend, complete), [`docs/handoffs/MILESTONE6_HANDOFF.md`](handoffs/MILESTONE6_HANDOFF.md) (Joint RLVR, search, mid-branch `LEARN`/witness `EVAL`, & `3M→28M` scaling, complete), [`docs/handoffs/MILESTONE7_HANDOFF.md`](handoffs/MILESTONE7_HANDOFF.md) (Phases 7.1–7.4 complete, Optional Phase 7.5 queued), and [`docs/REPORT.md`](REPORT.md) (unified Experiments `01`–`21c` technical report).
+> **Milestone Roadmaps:** See [`docs/handoffs/MILESTONE5_HANDOFF.md`](handoffs/MILESTONE5_HANDOFF.md) (Track-B Lean 4 `MetaM` backend, complete), [`docs/handoffs/MILESTONE6_HANDOFF.md`](handoffs/MILESTONE6_HANDOFF.md) (Joint RLVR, search, mid-branch `LEARN`/witness `EVAL`, & `3M→28M` scaling, complete), [`docs/handoffs/MILESTONE7_HANDOFF.md`](handoffs/MILESTONE7_HANDOFF.md) (Phases 7.1–7.4 + Exp 21b/21c complete), [`docs/handoffs/MILESTONE8_HANDOFF.md`](handoffs/MILESTONE8_HANDOFF.md) (**Active Next Milestone:** Frozen-`v11` Ceiling Push — Phases `8.1–8.4`), [`docs/handoffs/MILESTONE9_HANDOFF.md`](handoffs/MILESTONE9_HANDOFF.md) (Placeholder: `TraceTT v12` spec & beyond-`v11` extensions), and [`docs/REPORT.md`](REPORT.md) (unified Experiments `01`–`21c` technical report).
 >
-> **Milestone 7 Tracks Summary:**
-> - **Track A (Pure From-Scratch `v3_self` Data Flywheel):** [§3](#3-self-improving-data-flywheel-for-10m28m-expert-iteration-longer-rl--corpus-scaling) *(done: Exp 20; §5.2 frontier distillation dropped from M7 and deferred to revisit later)*
-> - **Track B (External Credibility & Public Leaderboard Anchors):** [§4](#4-combinatorial-puzzle-benchmarks-sudoku-extreme--maze-hard-arxiv251004871--trm) *(Optional Phase 7.5)* + [§5.1](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3) *(done: Exp 17)* + [§6](#6-classical-enumerative--random-search-oracle-baselines-at-matched-budget-b--16-64-256) *(done: Exp 16)*
-> - **Track C (Looped Depth & Learned Value-Guided Tree Search / `Arm D`):** [§7](#7-learned-value-guided-tree-search-fixing-arm-c--ban-sharing-verifier-mcts) *(done: Exp 19)* + [§8b](#8b-10m-looped--recurrent-depth-transformer-ablation-matching-or-beating-284m-plain-at-10m-params) *(core done: Exp 18, adopted as flagship in Exp 20–21c; InfiLoop/DiscoLoop/probe queued)*
-> - **Track D (Real-World Compiler & Zero-Axiom Proof-Carrying Kernel):** [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track) *(done: Exp 21 + Exp 21b/21c)*
+> **Milestone 7 (COMPLETE) → Milestone 8 (Queued, Frozen `v11`) Summary:**
+> - **M7 Track A (`v3_self` Data Flywheel):** [§3](#3-self-improving-data-flywheel-for-10m28m-expert-iteration-longer-rl--corpus-scaling) *(done: Exp 20; §5.2 frontier distillation deferred)*
+> - **M7 Track B (External Credibility Anchors):** [§5.1](#5-frontier--open-weight-llm-upper-bound-benchmark--kernel-verified-distillation-v3) *(done: Exp 17)* + [§6](#6-classical-enumerative--random-search-oracle-baselines-at-matched-budget-b--16-64-256) *(done: Exp 16)*
+> - **M7 Track C (Looped Depth & `Arm D` Value-MCTS):** [§7](#7-learned-value-guided-tree-search-fixing-arm-c--ban-sharing-verifier-mcts) *(done: Exp 19)* + Looped core *(done: Exp 18, flagship in Exp 20–21c)*
+> - **M7 Track D (Real-World Compiler & Zero-Axiom Kernel):** [§8](#8-real-world-compiler-integration--zero-axiom-proof-carrying-kernel-v10-systems-track) *(done: Exp 21 + Exp 21b/21c)*
+> - **M8 Phases `8.1–8.4` (`MILESTONE8_HANDOFF.md`):** `8.1` Loop Probe + `DiscoLoop`/`InfiLoop` ([§8b.4–5](#7-10m-looped--recurrent-depth-transformer-ablation-matching-or-beating-284m-plain-at-10m-params), [§9.2](#9-high-leverage-research-queue-20252026-papers-ranked-by-effort-to-payoff)) → `8.2` `Pass@k` + PBA RLVR ([§9.1](#9-high-leverage-research-queue-20252026-papers-ranked-by-effort-to-payoff)) → `8.3` `v4_self` Cliffs & Frozen Oracles ([§11](#11-closing-remaining-v11-native-synthesis-proof--oracle-gaps-zero-spec-changes), opt. [§9.3](#9-high-leverage-research-queue-20252026-papers-ranked-by-effort-to-payoff) / [§10](#10-optional-3m--28m-scaling-revisit-with-all-cumulative-upgrades-active-at-execution-time)) → `8.4` Sudoku-Extreme & Maze-Hard vs. `7M` TRM ([§4](#4-combinatorial-puzzle-benchmarks-sudoku-extreme--maze-hard-arxiv251004871--trm), promoted from Optional Phase 7.5)
+> - **M9 Placeholder (`MILESTONE9_HANDOFF.md`):** `TraceTT v12` Spec & Beyond-`v11` Expressiveness ([§12](#12-expanding-real-world-coverage-via-v11-compatible-encodings-zero-spec-changes), [§13](#13-v12--v2-spec--kernel-extensions-v11-pain-points--beyond-v11-expressiveness))
 
 ---
 
@@ -84,7 +86,7 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 4. Combinatorial Puzzle Benchmarks: Sudoku-Extreme & Maze-Hard ([arXiv:2510.04871](https://arxiv.org/abs/2510.04871) / TRM)
 
-- **Status:** Queued — **Optional Phase 7.5** (`docs/handoffs/MILESTONE7_HANDOFF.md`; zero spec/vocab changes required)
+- **Status:** Queued — **Milestone 8 Phase 8.4** ([`docs/handoffs/MILESTONE8_HANDOFF.md`](handoffs/MILESTONE8_HANDOFF.md), promoted from Optional Phase 7.5; zero spec/vocab changes required)
 - **Trigger to revisit:** Standalone neural-reasoning architecture benchmark comparing TraceTT's explicit 3-zone symbolic backtracking (`STEP` / `FAIL` / `BACK` / `BAN`) + weight-tied Looped Depth against latent-recursive `~7M` TRM (`87.4%` Sudoku-Extreme, `85.3%` Maze-Hard) and matched Flat CoT — strictly zero `O_SMT` and zero classical CSP solver inside the agent (framing per Exp 16: neural architecture comparison, not competing with millisecond classical backtracking).
 - **Key Guardrails from Prior Experiments (`Exp 02, 06–07, 13b, 18–21c`):**
   - *Prevent `O(turns)` Zone-2 `BAN` context blowup (`Exp 06/07`):* `wit_policy="latest_1"` bounds `WIT` to `O(1)`, not `BAN` tombstones themselves; keep incremental Sudoku/Maze `STEP` payloads ultra-compact (`<= 16–24` tokens, well under `BAN_TOKEN_BUDGET = 64`) so `50` dead-ends stay cleanly under `block_size = 2048` and Exact-`BAN` blocking stays 100% verbatim.
@@ -259,7 +261,7 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 9. High-Leverage Research Queue (2025–2026 Papers, Ranked by Effort-to-Payoff)
 
-- **Status:** Queued (post-Phase 7.3 upgrades targeting TraceTT's empirically diagnosed bottlenecks; zero spec/vocab changes required; ordered strictly from highest effort-to-payoff downward). *(See also **DiscoLoop**, [arXiv:2607.00341](https://arxiv.org/abs/2607.00341), in Looped §5 above.)*
+- **Status:** Queued — **Milestone 8 Phases `8.1–8.3`** ([`docs/handoffs/MILESTONE8_HANDOFF.md`](handoffs/MILESTONE8_HANDOFF.md); targeting TraceTT's empirically diagnosed bottlenecks; zero spec/vocab changes required; ordered strictly from highest effort-to-payoff downward). *(See also **DiscoLoop**, [arXiv:2607.00341](https://arxiv.org/abs/2607.00341), in Looped §5 above.)*
 
 1. **`Pass@k` GRPO Advantage ([arXiv:2508.10751](https://arxiv.org/abs/2508.10751)) + Per-Problem Base Anchoring / PBA ([arXiv:2607.20543](https://arxiv.org/abs/2607.20543)) *(Highest leverage — ~30 lines in `train/rollouts.py` & `train/grpo.py`)***
    - **Core ideas:**
@@ -306,7 +308,7 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 11. Closing Remaining v11-Native Synthesis, Proof, & Oracle Gaps (Zero Spec Changes)
 
-- **Status:** Queued (post-Phase 7.3 model/data/oracle coverage; 100% representable in frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
+- **Status:** Queued — **Milestone 8 Phase 8.3** ([`docs/handoffs/MILESTONE8_HANDOFF.md`](handoffs/MILESTONE8_HANDOFF.md); 100% representable in frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
 - **Motivation ([Experiment 20](experiments/20_v3_flywheel_and_lemmas.md), [Experiment 21](experiments/21_v1_systems_and_zero_axiom.md), Exp 21b, & Exp 21c):**
   - After Exp 21b + Exp 21c's zero-retraining kernel/mask hardening and paired `per_loop` KV-cache audit pushed `grpo_joint_ab_v3_self_looped_10m.pt` to **`80/105` (`76.2%`, `0` axioms; `+9` above Classical BFS)** on `Lean 105` (`B=256`), **`168/180` (`93.3%`)** on `Track-A OOD 180` (`0 dup_ban`, `0.02% E_TERM`), **`29–30/52`** on `Souper 52`, and **`77/120` (`64.2%`, `+35/-0, p = 5.82e-11` vs. `shared_last`)** on `Souper 520` `cost_ge3_bithacks_ite` (implied hybrid **`238/520 = 45.8%`**), the remaining v11-native gaps are sharply isolated: **`0/100`** on `cross_width_zext_sext_trunc` and **`20/100` (flat `B=16→64`)** on `c_let_dag_sharing` (Track A), plus **`25/105`** unsolved on `Lean 105` where **19/25 (`76%`)** sit in `Init.Core.Prop` (`9/28`) alongside `5` `Init.Data.List` (`18/23`) and `1` `Init.Data.Nat` (`23/24`) theorem (`Bool 10/10`, `Int 4/4`, `StateSpace.Inv 8/8`, `miniF2F.Algebra 8/8`). Closing these requires targeted disjoint data/flywheel coverage (retrained against the sound `Exp 21b` `TRY` elaborator) and wiring the remaining v11-frozen oracle certifiers—not changing the spec.
 
@@ -354,7 +356,7 @@ Compare matched-training models across `k_fail ∈ {0..4+}`:
 
 ## 13. v12 / v2 Spec & Kernel Extensions (v11 Pain Points & Beyond-v11 Expressiveness)
 
-- **Status:** Future Spec Track (requires a new `v12`/`v2` specification, vocab/mask update, and kernel/Lean backend revision; **never** mutate frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
+- **Status:** Future Spec Track — **Milestone 9 Placeholder** ([`docs/handoffs/MILESTONE9_HANDOFF.md`](handoffs/MILESTONE9_HANDOFF.md); requires a new `v12`/`v2` specification, vocab/mask update, and kernel/Lean backend revision; **never** mutate frozen [`docs/tracett_v11_spec.md`](tracett_v11_spec.md))
 - **Motivation:** Consolidates both (A) the concrete **v11 protocol, context, indexing, and mask pain points** surfaced empirically across Experiments `01–21c`, and (B) the real-world **language and domain expressiveness extensions** genuinely unrepresentable or deliberately excluded in v11—leveraging v11's 4 reserved spare byte slots (`252..255`) and a follow-on v12/v2 vocabulary revision.
 
 ### A. Protocol, Context, Indexing, & Mask Ergonomics (v11 Empirical Pain Points)
