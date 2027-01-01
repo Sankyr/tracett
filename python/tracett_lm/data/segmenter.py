@@ -427,39 +427,69 @@ def strip_wit_from_tokens(tokens: list[int]) -> list[int]:
 
 
 
+def write_sft_segments_shard(
+    out_path: str | Path,
+    *,
+    meta: dict[str, Any],
+    segments: Sequence[tuple[Sequence[int], Sequence[float]]] | None = None,
+    tokens: torch.Tensor | Sequence[int] | None = None,
+    weights: torch.Tensor | Sequence[float] | None = None,
+    segment_offsets: torch.Tensor | Sequence[int] | None = None,
+    extra_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write `<BOS>`-prefixed SFT `(tokens, weights, segment_offsets)` into TraceTT's `.pt` shard schema.
+
+    Accepts either `segments=[(seg_toks, seg_wts), ...]` or pre-concatenated
+    `(tokens, weights, segment_offsets)` tensors/lists, preserving exact dtypes and metadata keys.
+    """
+    if segments is not None:
+        all_tokens: list[int] = []
+        all_weights: list[float] = []
+        offsets: list[int] = [0]
+        for seg_toks, seg_wts in segments:
+            all_tokens.extend(seg_toks)
+            all_weights.extend(seg_wts)
+            offsets.append(len(all_tokens))
+        tok_t = torch.tensor(all_tokens, dtype=torch.uint8)
+        wt_t = torch.tensor(all_weights, dtype=torch.float32)
+        off_t = torch.tensor(offsets, dtype=torch.int64)
+    else:
+        if tokens is None or weights is None or segment_offsets is None:
+            raise ValueError("Provide either `segments` or `(tokens, weights, segment_offsets)`")
+        tok_t = tokens.to(dtype=torch.uint8) if isinstance(tokens, torch.Tensor) else torch.tensor(tokens, dtype=torch.uint8)
+        wt_t = weights.to(dtype=torch.float32) if isinstance(weights, torch.Tensor) else torch.tensor(weights, dtype=torch.float32)
+        off_t = (
+            segment_offsets.to(dtype=torch.int64)
+            if isinstance(segment_offsets, torch.Tensor)
+            else torch.tensor(segment_offsets, dtype=torch.int64)
+        )
+
+    full_meta = dict(meta)
+    full_meta.setdefault("num_segments", max(0, int(off_t.numel()) - 1))
+    full_meta.setdefault("num_tokens", int(tok_t.numel()))
+    full_meta.setdefault("positive_weight_tokens", int((wt_t > 0.0).sum().item()))
+    full_meta.setdefault("vocab_size", tracett_core.VOCAB_SIZE)
+    full_meta.setdefault("used_vocab_size", tracett_core.USED_VOCAB_SIZE)
+
+    payload: dict[str, Any] = {
+        "tokens": tok_t,
+        "weights": wt_t,
+        "segment_offsets": off_t,
+    }
+    if extra_fields:
+        payload.update(extra_fields)
+    payload["meta"] = full_meta
+
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, p)
+    return full_meta
+
+
 def write_shard(
     out_path: str | Path,
     segments: Sequence[tuple[Sequence[int], Sequence[float]]],
     meta: dict[str, Any],
 ) -> dict[str, Any]:
     """Write `<BOS>`-prefixed `(tokens, weights)` segments into TraceTT's `.pt` shard schema."""
-    all_tokens: list[int] = []
-    all_weights: list[float] = []
-    offsets: list[int] = [0]
-    for seg_toks, seg_wts in segments:
-        all_tokens.extend(seg_toks)
-        all_weights.extend(seg_wts)
-        offsets.append(len(all_tokens))
-
-    tok_t = torch.tensor(all_tokens, dtype=torch.uint8)
-    wt_t = torch.tensor(all_weights, dtype=torch.float32)
-    off_t = torch.tensor(offsets, dtype=torch.int64)
-    full_meta = dict(meta)
-    full_meta.setdefault("num_segments", len(offsets) - 1)
-    full_meta.setdefault("num_tokens", len(all_tokens))
-    full_meta.setdefault("positive_weight_tokens", int((wt_t > 0.0).sum().item()))
-    full_meta.setdefault("vocab_size", tracett_core.VOCAB_SIZE)
-    full_meta.setdefault("used_vocab_size", tracett_core.USED_VOCAB_SIZE)
-
-    p = Path(out_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "tokens": tok_t,
-            "weights": wt_t,
-            "segment_offsets": off_t,
-            "meta": full_meta,
-        },
-        p,
-    )
-    return full_meta
+    return write_sft_segments_shard(out_path, segments=segments, meta=meta)

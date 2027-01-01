@@ -23,7 +23,7 @@ import torch
 import tracett_core
 
 from tracett_lm.data.lemma_bank import VerifiedLemmaBank
-from tracett_lm.data.segmenter import extract_sft_segments
+from tracett_lm.data.segmenter import extract_sft_segments, write_sft_segments_shard
 from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
 from tracett_lm.session import make_session
 
@@ -260,36 +260,23 @@ def write_harvest_shard(
             offsets.append(len(all_tokens))
             seg_backends.append(tr.backend)
 
-    tok_t = torch.tensor(all_tokens, dtype=torch.uint8)
-    wt_t = torch.tensor(all_weights, dtype=torch.float32)
-    off_t = torch.tensor(offsets, dtype=torch.int64)
     meta = {
         "split": "harvest_train",
         "backend": "joint_ab",
         "trace_format": "three_zone",
         "wit_policy": wit_policy,
         "num_traces": len(verified_items),
-        "num_segments": len(offsets) - 1,
-        "num_tokens": len(all_tokens),
-        "positive_weight_tokens": int((wt_t > 0.0).sum().item()),
         "zero_llm_distillation": True,
-        "vocab_size": tracett_core.VOCAB_SIZE,
-        "used_vocab_size": tracett_core.USED_VOCAB_SIZE,
         "harvest_stats": stats or {},
     }
-    p = Path(out_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "tokens": tok_t,
-            "weights": wt_t,
-            "segment_offsets": off_t,
-            "segment_backends": seg_backends,
-            "meta": meta,
-        },
-        p,
+    return write_sft_segments_shard(
+        out_path,
+        tokens=all_tokens,
+        weights=all_weights,
+        segment_offsets=offsets,
+        extra_fields={"segment_backends": seg_backends},
+        meta=meta,
     )
-    return meta
 
 
 def merge_v3_self_dataset(
@@ -384,9 +371,6 @@ def merge_v3_self_dataset(
             "backend": "joint_ab",
             "wit_policy": "latest_1",
             "zero_llm_distillation": True,
-            "num_segments": len(segments),
-            "num_tokens": int(all_toks.numel()),
-            "positive_weight_tokens": int((all_wts > 0).sum().item()),
             "segment_counts": seg_counts,
             "token_counts": tok_counts,
             "weight_mass": {k: round(v, 2) for k, v in wt_mass.items()},
@@ -395,19 +379,14 @@ def merge_v3_self_dataset(
             "harvest_weight_scale": harvest_weight_scale if include_harvest else 0.0,
             "harvest_repeat": harvest_repeat if include_harvest else 0,
             "seed": split_seed,
-            "vocab_size": tracett_core.VOCAB_SIZE,
-            "used_vocab_size": tracett_core.USED_VOCAB_SIZE,
         }
-        torch.save(
-            {
-                "tokens": all_toks,
-                "weights": all_wts,
-                "segment_offsets": seg_offs,
-                "meta": meta,
-            },
+        return write_sft_segments_shard(
             out / f"{split}.pt",
+            tokens=all_toks,
+            weights=all_wts,
+            segment_offsets=seg_offs,
+            meta=meta,
         )
-        return meta
 
     train_meta = _merge_split("train", tb_scale=track_b_weight_scale, include_harvest=True, split_seed=seed)
     val_meta = _merge_split("val", tb_scale=1.0, include_harvest=False, split_seed=seed + 1)

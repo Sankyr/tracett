@@ -29,6 +29,7 @@ import re
 from typing import Any, Sequence
 
 from tracett_lm.session import make_session
+from tracett_lm.tokens import parse_sexp as _parse_sexp
 
 # Generic structural tokens ignored during AST symbol-overlap scoring
 _STOP_SYMBOLS: frozenset[str] = frozenset({
@@ -91,23 +92,6 @@ def extract_goal_prop(setup_cmds: Sequence[str]) -> str:
         if c.startswith("GOAL ?0 :"):
             return c[len("GOAL ?0 :") :].strip()
     return setup_cmds[-1].strip() if setup_cmds else ""
-
-
-def _parse_sexp(text: str) -> Any:
-    """Minimal recursive S-expression parser for TraceTT v11 terms."""
-    toks = text.replace("(", " ( ").replace(")", " ) ").split()
-    stack: list[list[Any]] = [[]]
-    for tok in toks:
-        if tok == "(":
-            node: list[Any] = []
-            stack[-1].append(node)
-            stack.append(node)
-        elif tok == ")":
-            if len(stack) > 1:
-                stack.pop()
-        else:
-            stack[-1].append(tok)
-    return stack[0][0] if len(stack[0]) == 1 else stack[0]
 
 
 def extract_ast_features(expr: str) -> Counter[str]:

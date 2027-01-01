@@ -418,6 +418,34 @@ impl SearchMachine {
         reply
     }
 
+    pub(super) fn push_lemma_entry(&mut self, entry: ZoneEntry) {
+        if !self.state.goal_started {
+            self.zone1.push(entry);
+        } else {
+            self.zone2.push(entry);
+            self.mid_branch_learn_epoch += 1;
+        }
+    }
+
+    fn record_smt_certificate(
+        &mut self,
+        prop: &CoreTerm,
+        slots: &BTreeMap<usize, Binding>,
+        ctx: &[CoreTerm],
+    ) {
+        let cert_idx = self.state.smt_certificates.len();
+        if let Ok(cert) = export_smt_and_lean_certificate(
+            prop,
+            &self.lemmas,
+            slots,
+            ctx,
+            self.config.smt_timeout_ms,
+            &format!("tracett_track_a_cert_{}", cert_idx),
+        ) {
+            self.state.smt_certificates.push(cert);
+        }
+    }
+
     fn exec_learn(&mut self, cmd_toks: Vec<Token>, lemma: usize, ty: SurfaceTerm, def: SurfaceTerm) -> Reply {
         if self.lemmas.contains_key(&lemma) {
             return self.push_fail(cmd_toks, ErrCode::Term, None);
@@ -437,12 +465,7 @@ impl SearchMachine {
         let rep_toks = reply_tokens(&reply);
         self.history.push((cmd_toks.clone(), rep_toks.clone()));
         let entry = ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks };
-        if !self.state.goal_started {
-            self.zone1.push(entry);
-        } else {
-            self.zone2.push(entry);
-            self.mid_branch_learn_epoch += 1;
-        }
+        self.push_lemma_entry(entry);
         self.bump_mutating();
         reply
     }
@@ -863,17 +886,7 @@ impl SearchMachine {
                 match solve_smt(&cur.goal, &self.lemmas, &cur.slots, &cur.ctx, self.config.smt_timeout_ms) {
                     Ok(SmtOutcome::Unsat) => {
                         let pre_state = self.state.clone();
-                        let cert_idx = self.state.smt_certificates.len();
-                        if let Ok(cert) = export_smt_and_lean_certificate(
-                            &cur.goal,
-                            &self.lemmas,
-                            &cur.slots,
-                            &cur.ctx,
-                            self.config.smt_timeout_ms,
-                            &format!("tracett_track_a_cert_{}", cert_idx),
-                        ) {
-                            self.state.smt_certificates.push(cert);
-                        }
+                        self.record_smt_certificate(&cur.goal, &cur.slots, &cur.ctx);
                         self.state.tracked_axioms.push(cur.goal.clone());
                         let proof = CoreTerm::OracleProof(Oracle::Smt, Box::new(cur.goal.clone()));
                         let reply = self.close_hole(cur_id, proof);
@@ -941,29 +954,14 @@ impl SearchMachine {
                         }
                         match solve_smt(&cprop, &self.lemmas, &empty_slots, &[], self.config.smt_timeout_ms) {
                             Ok(SmtOutcome::Unsat) => {
-                                let cert_idx = self.state.smt_certificates.len();
-                                if let Ok(cert) = export_smt_and_lean_certificate(
-                                    &cprop,
-                                    &self.lemmas,
-                                    &empty_slots,
-                                    &[],
-                                    self.config.smt_timeout_ms,
-                                    &format!("tracett_track_a_cert_{}", cert_idx),
-                                ) {
-                                    self.state.smt_certificates.push(cert);
-                                }
+                                self.record_smt_certificate(&cprop, &empty_slots, &[]);
                                 self.state.tracked_axioms.push(cprop.clone());
                                 self.lemmas.insert(lem, Binding { ty: cprop, def: None, locked: false });
                                 let reply = Reply::Ok(Vec::new());
                                 let rep_toks = reply_tokens(&reply);
                                 self.history.push((cmd_toks.clone(), rep_toks.clone()));
                                 let entry = ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks };
-                                if !self.state.goal_started {
-                                    self.zone1.push(entry);
-                                } else {
-                                    self.zone2.push(entry);
-                                    self.mid_branch_learn_epoch += 1;
-                                }
+                                self.push_lemma_entry(entry);
                                 self.bump_mutating();
                                 reply
                             }
@@ -1001,17 +999,7 @@ impl SearchMachine {
                         match solve_smt(&cprop, &self.lemmas, &cur.slots, &cur.ctx, self.config.smt_timeout_ms) {
                             Ok(SmtOutcome::Unsat) => {
                                 let pre_state = self.state.clone();
-                                let cert_idx = self.state.smt_certificates.len();
-                                if let Ok(cert) = export_smt_and_lean_certificate(
-                                    &cprop,
-                                    &self.lemmas,
-                                    &cur.slots,
-                                    &cur.ctx,
-                                    self.config.smt_timeout_ms,
-                                    &format!("tracett_track_a_cert_{}", cert_idx),
-                                ) {
-                                    self.state.smt_certificates.push(cert);
-                                }
+                                self.record_smt_certificate(&cprop, &cur.slots, &cur.ctx);
                                 self.state.tracked_axioms.push(cprop.clone());
                                 if let Some(h) = self.state.holes.get_mut(&cur_id) {
                                     h.slots.insert(slot, Binding { ty: cprop.clone(), def: None, locked: false });

@@ -28,7 +28,12 @@ import torch
 import tracett_core
 
 from tracett_lm.session import make_session, replay_session
-from tracett_lm.tokens import NEWLINE_ID, fmt_nat_tok as fmt_nat
+from tracett_lm.tokens import (
+    NEWLINE_ID,
+    fmt_bv_lit,
+    fmt_bv_type,
+    fmt_nat_tok as fmt_nat,
+)
 
 BV_WIDTHS: tuple[int, ...] = (8, 16, 32, 64)
 BV_TYPE_NAMES: dict[int, str] = {8: "BV8", 16: "BV16", 32: "BV32", 64: "BV64"}
@@ -44,18 +49,13 @@ FAMILIES: tuple[str, ...] = (
 # Canonical v11 Syntax Formatting Helpers
 # ---------------------------------------------------------------------------
 
-def fmt_bv_type(width: int) -> str:
-    """Return canonical BVStdWidth token for 8/16/32/64."""
-    return BV_TYPE_NAMES[width]
-
-
 def bv_mask(width: int) -> int:
     return (1 << width) - 1
 
 
 def fmt_bv(width: int, val: int) -> str:
     """Format a canonical BV literal `(bv BVw NatLit)`."""
-    return f"(bv {fmt_bv_type(width)} {fmt_nat(val & bv_mask(width))})"
+    return fmt_bv_lit(width, val)
 
 
 def c_const_bv(width: int, val: int) -> str:

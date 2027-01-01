@@ -40,7 +40,7 @@ import torch
 from tracett_lm.bridges.llvm_souper import build_llvm_souper_520_benchmark
 from tracett_lm.eval.benchmarks.lean_transfer import LEAN_EXTENDED_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
-from tracett_lm.eval.metrics import mcnemar_exact, wilson_ci
+from tracett_lm.eval.metrics import compare_search_reports, mcnemar_exact
 from tracett_lm.eval.runner import load_eval_problems
 from tracett_lm.model.checkpoint import load_checkpoint
 from tracett_lm.search.ban_escalation import run_arm_b_ban_escalation
@@ -124,43 +124,7 @@ def _pair_reports(
     strict_zero_axioms: bool = False,
 ) -> dict[str, Any]:
     """Pair `rep_a` (treatment) vs. `rep_b` (baseline) at every budget `B`."""
-    ids = [o["id"] for o in rep_a["problem_outcomes"]]
-    n = len(ids)
-    by_b: dict[str, Any] = {}
-    for B in budgets:
-        fa = _flags_at_budget(rep_a["problem_outcomes"], B, strict_zero_axioms=strict_zero_axioms)
-        fb = _flags_at_budget(rep_b["problem_outcomes"], B, strict_zero_axioms=strict_zero_axioms)
-        va = [fa[i] for i in ids]
-        vb = [fb[i] for i in ids]
-        mc = mcnemar_exact(va, vb)
-        ka, kb = sum(va), sum(vb)
-        by_b[str(B)] = {
-            "budget": B,
-            "n": n,
-            "a_solved": ka,
-            "a_rate": round(ka / max(1, n), 4),
-            "a_wilson_95": [round(x, 4) for x in wilson_ci(ka, n)],
-            "b_solved": kb,
-            "b_rate": round(kb / max(1, n), 4),
-            "b_wilson_95": [round(x, 4) for x in wilson_ci(kb, n)],
-            "delta_pp": round((ka - kb) / max(1, n) * 100.0, 2),
-            "mcnemar_b_gained": mc["b"],
-            "mcnemar_c_lost": mc["c"],
-            "mcnemar_p": mc["p_value"],
-        }
-    return {
-        "at_budget": by_b,
-        "a_dup_ban": int(rep_a.get("total_dup_ban_count", 0)),
-        "b_dup_ban": int(rep_b.get("total_dup_ban_count", 0)),
-        "a_e_term_rate": float(rep_a.get("e_term_rate", 0.0)),
-        "b_e_term_rate": float(rep_b.get("e_term_rate", 0.0)),
-        "a_elapsed_s": float(rep_a.get("elapsed_s", 0.0)),
-        "b_elapsed_s": float(rep_b.get("elapsed_s", 0.0)),
-        "a_steps_per_sec": float(rep_a.get("steps_per_sec", 0.0)),
-        "b_steps_per_sec": float(rep_b.get("steps_per_sec", 0.0)),
-        "a_peak_vram_gb": float(rep_a.get("peak_vram_gb", 0.0)),
-        "b_peak_vram_gb": float(rep_b.get("peak_vram_gb", 0.0)),
-    }
+    return compare_search_reports(rep_a, rep_b, budgets, strict_zero_axioms=strict_zero_axioms)
 
 
 def _print_arm_line(tag: str, rep: dict[str, Any], budgets: tuple[int, ...]) -> None:

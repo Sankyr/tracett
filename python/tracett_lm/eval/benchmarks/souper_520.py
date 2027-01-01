@@ -14,24 +14,13 @@ import re
 from typing import Any
 
 from tracett_lm.eval.benchmarks.firewall import load_all_eval_exclusion_keys
-from tracett_lm.tokens import fmt_nat_tok
-
-
-def _parse_sexp_tokens(text: str) -> list[Any]:
-    """Lightweight S-expression parser for TraceTT `Code` cost accounting."""
-    toks = text.replace("(", " ( ").replace(")", " ) ").split()
-    stack: list[list[Any]] = [[]]
-    for tok in toks:
-        if tok == "(":
-            lst: list[Any] = []
-            stack[-1].append(lst)
-            stack.append(lst)
-        elif tok == ")":
-            if len(stack) > 1:
-                stack.pop()
-        else:
-            stack[-1].append(tok)
-    return stack[0]
+from tracett_lm.tokens import (
+    fmt_bv_lit,
+    fmt_bv_type,
+    fmt_bv_width_arg,
+    fmt_nat_tok,
+    parse_sexp_tokens as _parse_sexp_tokens,
+)
 
 
 # ============================================================================
@@ -63,31 +52,15 @@ _RE_SOUPER_INFER = re.compile(r"^\s*(?:infer|cand|result)\s+(%[A-Za-z0-9_.]+|-?\
 
 
 def _fmt_bv_ty(w: int) -> str:
-    if w == 1:
-        return "Bool"
-    if w in (8, 16, 32, 64):
-        return f"BV{w}"
-    return f"(BV {fmt_nat_tok(w)})"
+    return fmt_bv_type(w, bool_for_i1=True)
 
 
 def _fmt_bv_w(w: int) -> str:
-    if w in (8, 16, 32, 64):
-        return f"BV{w}"
-    return fmt_nat_tok(w)
+    return fmt_bv_width_arg(w)
 
 
 def _fmt_bv_const_tracett(w: int, val: int) -> str:
-    if w == 1:
-        return "true" if (val & 1) else "false"
-    mask = (1 << w) - 1
-    v = val & mask
-    if v <= 15:
-        return f"(bv {_fmt_bv_w(w)} N{v})"
-    hex_digits = max(1, (w + 3) // 4)
-    h = f"{v:X}"
-    if len(h) > hex_digits:
-        h = h[-hex_digits:]
-    return f"(bv {_fmt_bv_w(w)} <{h}>)"
+    return fmt_bv_lit(w, val, bool_for_i1=True)
 
 
 def _parse_int_val(tok: str) -> int:

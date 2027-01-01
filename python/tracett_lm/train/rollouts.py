@@ -488,6 +488,8 @@ def collect_batched_rollouts(
     backend: str = "track_a",
     wit_policy: str = "all",
     dup_ban_penalty: float = 0.12,
+    num_loops: int | None = None,
+    kv_cache_mode: str | None = None,
 ) -> list[list[EpisodeRollout]]:
     """Collect `group_size` rollouts per problem using batched left-padded KV-cache decoding.
 
@@ -593,6 +595,8 @@ def collect_batched_rollouts(
                 zone3_empties=zone3_empties,
                 already_trimmed=True,
                 return_packed_masks=True,
+                num_loops=num_loops,
+                kv_cache_mode=kv_cache_mode,
             )
 
             # Step each active session with its sampled command (parallelized across warm Lean pool)

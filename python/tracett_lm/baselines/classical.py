@@ -43,8 +43,13 @@ from tracett_lm.tokens import (
     NEWLINE_ID,
     O_SMT_ID,
     Z3_ID,
+    fmt_bv_lit as _fmt_bv_lit,
+    fmt_bv_type as _fmt_bv_type,
+    fmt_bv_width_arg as _fmt_bv_width_arg,
     fmt_nat_tok,
     parse_nat_tok,
+    parse_sexp_tokens as _parse_sexp_tokens,
+    to_signed as _to_signed,
 )
 
 
@@ -54,32 +59,6 @@ DEFAULT_WALLCLOCK_LIMITS: tuple[float, ...] = (0.5, 2.0, 10.0)
 # ============================================================================
 # S-expression helpers & Track-A BV Evaluator (for in-memory OE / CEGIS)
 # ============================================================================
-
-def _parse_sexp_tokens(text: str) -> list[Any]:
-    """Minimal S-expression parser over canonical TraceTT v11 surface syntax."""
-    tokens = re.findall(r"\(|\)|<[^>]+>|[^\s()]+", text)
-    pos = 0
-
-    def parse_one() -> Any:
-        nonlocal pos
-        if pos >= len(tokens):
-            raise ValueError("Unexpected EOF")
-        tok = tokens[pos]
-        pos += 1
-        if tok == "(":
-            items: list[Any] = []
-            while pos < len(tokens) and tokens[pos] != ")":
-                items.append(parse_one())
-            if pos < len(tokens) and tokens[pos] == ")":
-                pos += 1
-            return items
-        return tok
-
-    out: list[Any] = []
-    while pos < len(tokens):
-        out.append(parse_one())
-    return out
-
 
 def _width_from_tok(tok: Any) -> int | None:
     if isinstance(tok, str):
@@ -96,30 +75,6 @@ def _width_from_tok(tok: Any) -> int | None:
     if isinstance(tok, list) and len(tok) == 2 and tok[0] == "BV":
         return parse_nat_tok(str(tok[1]))
     return None
-
-
-def _fmt_bv_type(w: int) -> str:
-    if w in (8, 16, 32, 64):
-        return f"BV{w}"
-    return f"(BV {fmt_nat_tok(w)})"
-
-
-def _fmt_bv_width_arg(w: int) -> str:
-    if w in (8, 16, 32, 64):
-        return f"BV{w}"
-    return fmt_nat_tok(w)
-
-
-def _fmt_bv_lit(w: int, val: int) -> str:
-    mask = (1 << w) - 1
-    return f"(bv {_fmt_bv_width_arg(w)} {fmt_nat_tok(val & mask)})"
-
-
-def _to_signed(val: int, w: int) -> int:
-    mask = (1 << w) - 1
-    v = val & mask
-    sign = 1 << (w - 1)
-    return v - (1 << w) if (v & sign) else v
 
 
 def _eval_bv_sexp(expr: Any, env: list[Any]) -> Any:

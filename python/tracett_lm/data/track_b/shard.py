@@ -15,6 +15,7 @@ import tracett_core
 from tracett_lm.data.segmenter import (
     TRACE_FORMATS,
     extract_sft_segments,
+    write_sft_segments_shard,
 )
 from tracett_lm.data.track_a.families import _split_counts
 from tracett_lm.data.track_b.families import (
@@ -149,36 +150,25 @@ def _write_track_b_shard(
             all_weights.extend(seg_wts)
             offsets.append(len(all_tokens))
 
-    tok_t = torch.tensor(all_tokens, dtype=torch.uint8)
-    wt_t = torch.tensor(all_weights, dtype=torch.float32)
-    off_t = torch.tensor(offsets, dtype=torch.int64)
     meta = {
         "split": split_name,
         "backend": "lean",
         "trace_format": trace_format,
         "wit_policy": wit_policy,
         "num_problems": len(specs),
-        "num_segments": len(offsets) - 1,
         "num_mistake_traces": num_mistake_traces,
-        "num_tokens": len(all_tokens),
-        "positive_weight_tokens": int((wt_t > 0.0).sum().item()),
         "seed": seed,
         "mistake_prob": mistake_prob,
         "rolled_back_weight": rolled_back_weight,
         "family_counts": family_counts,
-        "vocab_size": tracett_core.VOCAB_SIZE,
-        "used_vocab_size": tracett_core.USED_VOCAB_SIZE,
     }
-    torch.save(
-        {
-            "tokens": tok_t,
-            "weights": wt_t,
-            "segment_offsets": off_t,
-            "meta": meta,
-        },
+    return write_sft_segments_shard(
         out_path,
+        tokens=all_tokens,
+        weights=all_weights,
+        segment_offsets=offsets,
+        meta=meta,
     )
-    return meta
 
 
 def generate_track_b_dataset(

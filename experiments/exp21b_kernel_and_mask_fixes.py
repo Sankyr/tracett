@@ -30,24 +30,17 @@ from tracett_lm.eval.benchmarks.lean_transfer import (
 from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
 from tracett_lm.eval.benchmarks.spec import get_spec_problems
 from tracett_lm.eval.metrics import mcnemar_exact, wilson_ci
-from tracett_lm.eval.runner import evaluate_policy_batched, load_eval_problems
+from tracett_lm.eval.runner import (
+    evaluate_policy_batched,
+    load_eval_problems,
+    load_eval_problems_stratified,
+)
 from tracett_lm.model.checkpoint import load_checkpoint
 
 EVAL_SEED = 202707
 CKPT_PATH = Path("checkpoints/grpo_joint_ab_v3_self_looped_10m.pt")
 EXP20_PATH = Path("checkpoints/exp20_v3_flywheel_and_lemmas.json")
 OUT_JSON = Path("checkpoints/exp21b_kernel_and_mask_fixes.json")
-
-
-def _load_stratified(path: str, per_family: int) -> list[dict[str, Any]]:
-    rows = load_eval_problems(path)
-    by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        by_fam[r["family"]].append(r)
-    out: list[dict[str, Any]] = []
-    for fam in sorted(by_fam.keys()):
-        out.extend(by_fam[fam][:per_family])
-    return out
 
 
 def _eval_greedy(
@@ -58,34 +51,25 @@ def _eval_greedy(
     max_turns: int,
     device: str = "cuda",
 ) -> dict[str, Any]:
-    raw = getattr(model, "_orig_mod", model)
-    orig_loops = getattr(raw.config, "num_loops", 1)
-    orig_kv = getattr(raw.config, "kv_cache_mode", "per_loop")
-    raw.config.num_loops = 4
-    # Match the checkpoint's native & exp20 greedy KV-cache mode (`per_loop`).
-    raw.config.kv_cache_mode = "per_loop"
-
     if str(device).startswith("cuda") and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
-    try:
-        res = evaluate_policy_batched(
-            model,
-            problems,
-            k=1,
-            temperature=0.0,
-            device=device,
-            max_turns=max_turns,
-            max_cmd_tokens=140,
-            batch_problems=25 if backend == "track_a" else 16,
-            return_outcomes=True,
-            backend=backend,
-            wit_policy="latest_1",
-            seed=EVAL_SEED,
-        )
-    finally:
-        raw.config.num_loops = orig_loops
-        raw.config.kv_cache_mode = orig_kv
+    res = evaluate_policy_batched(
+        model,
+        problems,
+        k=1,
+        temperature=0.0,
+        device=device,
+        max_turns=max_turns,
+        max_cmd_tokens=140,
+        batch_problems=25 if backend == "track_a" else 16,
+        return_outcomes=True,
+        backend=backend,
+        wit_policy="latest_1",
+        seed=EVAL_SEED,
+        num_loops=4,
+        kv_cache_mode="per_loop",
+    )
 
     elapsed_s = round(time.time() - t0, 2)
     peak_vram = (
@@ -183,7 +167,7 @@ def main() -> None:
     jobs = [
         ("spec_ta_4", get_spec_problems(backend="track_a"), "track_a", 16),
         ("spec_tb_5", get_spec_problems(backend="lean"), "lean", 24),
-        ("tb_id_500", _load_stratified("data/track_b_v1/eval_problems.jsonl", 125), "lean", 24),
+        ("tb_id_500", load_eval_problems_stratified("data/track_b_v1/eval_problems.jsonl", 125), "lean", 24),
         ("lean_105", list(LEAN_EXTENDED_TRANSFER_BENCHMARK), "lean", 24),
         ("ta_ood_180", load_eval_problems("data/sft_v2/ood_eval_problems.jsonl"), "track_a", 14),
         ("souper_52", list(SOUPER_TRANSFER_BENCHMARK), "track_a", 14),

@@ -79,6 +79,21 @@ def load_eval_problems(
     return problems
 
 
+def load_eval_problems_stratified(
+    eval_jsonl_path: str | Path,
+    per_family: int,
+) -> list[dict[str, Any]]:
+    """Load up to `per_family` problems per sorted family from an eval JSONL file."""
+    rows = load_eval_problems(eval_jsonl_path)
+    by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_fam[r["family"]].append(r)
+    out: list[dict[str, Any]] = []
+    for fam in sorted(by_fam.keys()):
+        out.extend(by_fam[fam][:per_family])
+    return out
+
+
 def get_track_b_spec_problems() -> list[dict[str, Any]]:
     """Return the 5 Track-B Spec Worked Examples formatted for `evaluate_policy_batched`."""
     return get_spec_problems(backend="lean")
@@ -188,6 +203,8 @@ def evaluate_policy_batched(
     return_outcomes: bool = False,
     backend: str = "track_a",
     wit_policy: str = "all",
+    num_loops: int | None = None,
+    kv_cache_mode: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a policy across `problems` in GPU/CPU-batched chunks."""
     all_groups: list[list[EpisodeRollout]] = []
@@ -211,6 +228,8 @@ def evaluate_policy_batched(
             seed=seed + start,
             backend=backend,
             wit_policy=wit_policy,
+            num_loops=num_loops,
+            kv_cache_mode=kv_cache_mode,
         )
         for p, g in zip(chunk, groups):
             all_groups.append(g)

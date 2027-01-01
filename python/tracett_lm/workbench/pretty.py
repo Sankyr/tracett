@@ -16,6 +16,7 @@ from tracett_lm.tokens import (
     PAD_ID,
     Z2_ID,
     Z3_ID,
+    parse_sexp_tokens,
 )
 
 
@@ -42,35 +43,9 @@ _BINOPS: dict[str, str] = {
     "sLe": "<=s",
 }
 
-_SEXPR_LEX_RE = re.compile(r"\s*(\(|\)|\[|\]|:=|;|<[^>]+>|[^\s\(\)\[\];]+)")
-
-
-def _lex_sexpr(text: str) -> list[str]:
-    return _SEXPR_LEX_RE.findall(text)
-
-
-def _parse_sexpr_node(toks: list[str], pos: int) -> tuple[Any, int]:
-    if pos >= len(toks):
-        return ("", pos)
-    tok = toks[pos]
-    if tok == "(":
-        items: list[Any] = []
-        pos += 1
-        while pos < len(toks) and toks[pos] != ")":
-            node, pos = _parse_sexpr_node(toks, pos)
-            items.append(node)
-        if pos < len(toks) and toks[pos] == ")":
-            pos += 1
-        return (items, pos)
-    return (tok, pos + 1)
-
-
 def _parse_single_expr(text: str) -> Any:
-    toks = _lex_sexpr(text.strip())
-    if not toks:
-        return ""
-    node, _ = _parse_sexpr_node(toks, 0)
-    return node
+    items = parse_sexp_tokens(text.strip(), include_brackets=True)
+    return items[0] if items else ""
 
 
 def _parse_nat_atom(atom: str) -> int | None:
@@ -449,13 +424,12 @@ def pretty_print_cmd(cmd_text: str) -> str:
         return f"unfold({s[7:].strip()})"
 
     if s.startswith("RW "):
-        toks_rw = _lex_sexpr(s[3:].strip())
-        if toks_rw:
-            eq_node, pos = _parse_sexpr_node(toks_rw, 0)
-            eq_h = pretty_print_term(eq_node, [])
-            if pos < len(toks_rw):
-                occ_v = _parse_nat_atom(toks_rw[pos])
-                occ_s = str(occ_v) if occ_v is not None else toks_rw[pos]
+        nodes_rw = parse_sexp_tokens(s[3:].strip(), include_brackets=True)
+        if nodes_rw:
+            eq_h = pretty_print_term(nodes_rw[0], [])
+            if len(nodes_rw) > 1 and isinstance(nodes_rw[1], str):
+                occ_v = _parse_nat_atom(nodes_rw[1])
+                occ_s = str(occ_v) if occ_v is not None else nodes_rw[1]
                 return f"rewrite({eq_h}, occ={occ_s})"
             return f"rewrite({eq_h})"
         return s

@@ -17,6 +17,7 @@ from tracett_lm.data.segmenter import (
     extract_sft_segments,
     strip_wit_from_tokens,
     trace_to_segments,
+    write_sft_segments_shard,
     write_shard,
 )
 from tracett_lm.data.track_a.families import (
@@ -263,27 +264,19 @@ def _write_sft_shard(
         "trace_format": trace_format,
         "wit_policy": wit_policy,
         "num_problems": len(specs),
-        "num_segments": len(offsets) - 1,
         "num_mistake_traces": num_mistake_traces,
-        "num_tokens": n_toks,
-        "positive_weight_tokens": int((wt_t > 0.0).sum().item()),
         "seed": seed,
         "mistake_prob": mistake_prob,
         "rolled_back_weight": rolled_back_weight,
         "family_counts": family_counts,
-        "vocab_size": tracett_core.VOCAB_SIZE,
-        "used_vocab_size": tracett_core.USED_VOCAB_SIZE,
     }
-    torch.save(
-        {
-            "tokens": tok_t,
-            "weights": wt_t,
-            "segment_offsets": off_t,
-            "meta": meta,
-        },
+    return write_sft_segments_shard(
         out_path,
+        tokens=tok_t,
+        weights=wt_t,
+        segment_offsets=off_t,
+        meta=meta,
     )
-    return meta
 
 
 def generate_dataset(

@@ -153,6 +153,72 @@ def compact_outcomes(outcomes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"id": o["id"], "family": o["family"], "passed": bool(o["passed"])} for o in outcomes]
 
 
+def compare_search_reports(
+    rep_a: dict[str, Any],
+    rep_b: dict[str, Any],
+    budgets: tuple[int, ...] | list[int],
+    *,
+    strict_zero_axioms: bool = False,
+) -> dict[str, Any]:
+    """Compare two `SearchReport` dicts (`rep_a` treatment vs. `rep_b` baseline) across `budgets`.
+
+    Returns per-budget Wilson 95% CIs, exact two-sided paired McNemar stats (`+b/-c, p`),
+    and overall `dup_ban`, `e_term_rate`, wall-clock, throughput, and peak VRAM deltas.
+    """
+    outs_a = rep_a.get("problem_outcomes") or []
+    outs_b = rep_b.get("problem_outcomes") or []
+    ids = [o["id"] for o in outs_a]
+    n = len(ids)
+
+    def _flags(outcomes: list[dict[str, Any]], budget: int) -> dict[str, bool]:
+        flags: dict[str, bool] = {}
+        for o in outcomes:
+            ok = bool(o["passed"]) and (o.get("steps_to_solve") is not None) and int(o["steps_to_solve"]) <= budget
+            if ok and strict_zero_axioms:
+                ax = int(o.get("tracked_axiom_count", o.get("pure_tracked_axioms", 0)))
+                if ax > 0:
+                    ok = False
+            flags[o["id"]] = ok
+        return flags
+
+    by_b: dict[str, Any] = {}
+    for B in budgets:
+        fa = _flags(outs_a, int(B))
+        fb = _flags(outs_b, int(B))
+        va = [fa[i] for i in ids]
+        vb = [fb[i] for i in ids]
+        mc = mcnemar_exact(va, vb)
+        ka, kb = sum(va), sum(vb)
+        by_b[str(B)] = {
+            "budget": int(B),
+            "n": n,
+            "a_solved": ka,
+            "a_rate": round(ka / max(1, n), 4),
+            "a_wilson_95": [round(x, 4) for x in wilson_ci(ka, n)],
+            "b_solved": kb,
+            "b_rate": round(kb / max(1, n), 4),
+            "b_wilson_95": [round(x, 4) for x in wilson_ci(kb, n)],
+            "delta_pp": round((ka - kb) / max(1, n) * 100.0, 2),
+            "mcnemar_b_gained": mc["b"],
+            "mcnemar_c_lost": mc["c"],
+            "mcnemar_p": mc["p_value"],
+        }
+
+    return {
+        "at_budget": by_b,
+        "a_dup_ban": int(rep_a.get("total_dup_ban_count", 0)),
+        "b_dup_ban": int(rep_b.get("total_dup_ban_count", 0)),
+        "a_e_term_rate": float(rep_a.get("e_term_rate", 0.0)),
+        "b_e_term_rate": float(rep_b.get("e_term_rate", 0.0)),
+        "a_elapsed_s": float(rep_a.get("elapsed_s", 0.0)),
+        "b_elapsed_s": float(rep_b.get("elapsed_s", 0.0)),
+        "a_steps_per_sec": float(rep_a.get("steps_per_sec", 0.0)),
+        "b_steps_per_sec": float(rep_b.get("steps_per_sec", 0.0)),
+        "a_peak_vram_gb": float(rep_a.get("peak_vram_gb", 0.0)),
+        "b_peak_vram_gb": float(rep_b.get("peak_vram_gb", 0.0)),
+    }
+
+
 def save_json(path: str | Path, data: dict[str, Any]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)

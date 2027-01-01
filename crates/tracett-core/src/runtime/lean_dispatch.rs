@@ -117,12 +117,7 @@ impl SearchMachine {
                     Binding { ty: CoreTerm::Top, def: Some(CoreTerm::Top), locked: false },
                 );
                 let entry = ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks };
-                if !self.state.goal_started {
-                    self.zone1.push(entry);
-                } else {
-                    self.zone2.push(entry);
-                    self.mid_branch_learn_epoch += 1;
-                }
+                self.push_lemma_entry(entry);
                 self.bump_mutating();
             }
             Cmd::Goal { .. } => {
@@ -337,12 +332,7 @@ impl SearchMachine {
                         let rep_toks = reply_tokens(&reply);
                         self.history.push((cmd_toks.clone(), rep_toks.clone()));
                         let entry = ZoneEntry::Turn { cmd_tokens: cmd_toks, reply_tokens: rep_toks };
-                        if !self.state.goal_started {
-                            self.zone1.push(entry);
-                        } else {
-                            self.zone2.push(entry);
-                            self.mid_branch_learn_epoch += 1;
-                        }
+                        self.push_lemma_entry(entry);
                         self.bump_mutating();
                         reply
                     }

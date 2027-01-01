@@ -6,6 +6,7 @@ Imported downward by ``model/``, ``data/``, ``train/``, ``search/``, ``eval/``, 
 
 from __future__ import annotations
 
+import re
 from typing import Any, Sequence
 
 import tracett_core
@@ -184,3 +185,69 @@ def parse_nat_tok(tok: str) -> int:
     if tok.startswith("N"):
         return int(tok[1:])
     return int(tok[1:-1], 16)
+
+
+# ---------------------------------------------------------------------------
+# Shared Canonical Bitvector Formatters & Lightweight S-Expression Parsers
+# ---------------------------------------------------------------------------
+
+def fmt_bv_type(width: int, *, bool_for_i1: bool = False) -> str:
+    """Format a TraceTT v11 bitvector type (`BV8/16/32/64`, `(BV <w>)`, or `Bool` for `i1`)."""
+    if bool_for_i1 and width == 1:
+        return "Bool"
+    if width in (8, 16, 32, 64):
+        return f"BV{width}"
+    return f"(BV {fmt_nat_tok(width)})"
+
+
+def fmt_bv_width_arg(width: int) -> str:
+    """Format a TraceTT v11 bitvector width argument (`BV8/16/32/64` or NatLit)."""
+    if width in (8, 16, 32, 64):
+        return f"BV{width}"
+    return fmt_nat_tok(width)
+
+
+def fmt_bv_lit(width: int, val: int, *, bool_for_i1: bool = False) -> str:
+    """Format an integer as a canonical TraceTT v11 bitvector literal `(bv <W> <NatLit>)`."""
+    if bool_for_i1 and width == 1:
+        return "true" if (val & 1) else "false"
+    mask = (1 << width) - 1
+    return f"(bv {fmt_bv_width_arg(width)} {fmt_nat_tok(val & mask)})"
+
+
+def to_signed(val: int, width: int) -> int:
+    """Interpret an unsigned `width`-bit integer `val` as a signed two's-complement Python int."""
+    mask = (1 << width) - 1
+    v = val & mask
+    sign = 1 << (width - 1)
+    return v - (1 << width) if (v & sign) else v
+
+
+_SEXP_BASIC_RE = re.compile(r"\(|\)|<[^>]+>|[^\s()]+")
+_SEXP_BRACKET_RE = re.compile(r"\(|\)|\[|\]|:=|;|<[^>]+>|[^\s()\[\];]+")
+
+
+def parse_sexp_tokens(text: str, *, include_brackets: bool = False) -> list[Any]:
+    """Parse canonical TraceTT v11 S-expression text into nested Python lists/strings."""
+    lex_re = _SEXP_BRACKET_RE if include_brackets else _SEXP_BASIC_RE
+    toks = lex_re.findall(text)
+    stack: list[list[Any]] = [[]]
+    for tok in toks:
+        if tok == "(":
+            node: list[Any] = []
+            stack[-1].append(node)
+            stack.append(node)
+        elif tok == ")":
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            stack[-1].append(tok)
+    return stack[0]
+
+
+def parse_sexp(text: str, *, include_brackets: bool = False) -> Any:
+    """Parse a single S-expression (returning `""` on empty input, or the list if multiple roots)."""
+    items = parse_sexp_tokens(text.strip(), include_brackets=include_brackets)
+    if not items:
+        return ""
+    return items[0] if len(items) == 1 else items
