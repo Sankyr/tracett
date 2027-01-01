@@ -14,7 +14,7 @@ Provides:
      strictly disjoint from all frozen evals via `load_all_eval_exclusion_keys()`.
   4. `<100ms` Classical-First Hybrid Router (`solve_souper_classical_fast`, `run_souper_hybrid_router`)
      combining `<100ms` RAM OE+CEGIS with our sole neural flagship (`10.87M Looped v3_self`,
-     `shared_last`, `R=4` greedy or `R=2->6` Arm B).
+     `per_loop` KV cache per Exp 21c, `R=4` greedy or `R=2->6` Arm B).
 """
 
 from __future__ import annotations
