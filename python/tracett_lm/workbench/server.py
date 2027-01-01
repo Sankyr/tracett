@@ -19,6 +19,7 @@ from tracett_lm.baselines.classical import (  # noqa: F401
     run_classical_track_b_bfs,
     run_random_mask_search,
 )
+from tracett_lm.baselines.llm_harness import discover_external_models  # noqa: F401
 from tracett_lm.search import (  # noqa: F401
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
@@ -36,6 +37,7 @@ from tracett_lm.workbench.catalog import (  # noqa: F401
 )
 from tracett_lm.workbench.pretty import pretty_print_cmd
 from tracett_lm.workbench.state import (  # noqa: F401
+    ExternalModelManager,
     ModelManager,
     ValueHeadManager,
     WorkbenchState,
@@ -302,7 +304,40 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         self._send_json(res)
                         return
 
+                    if path == "/api/external/models":
+                        assert state.external_model_manager is not None
+                        res = state.external_model_manager.discover(
+                            api=str(body.get("api", "auto")),
+                            base_url=str(body.get("base_url", "http://127.0.0.1:8080/v1")),
+                            api_key=str(body.get("api_key", "local")),
+                            timeout_s=float(body.get("timeout_s", 5.0)),
+                        )
+                        self._send_json(res)
+                        return
+
                     if path == "/api/model/suggest":
+                        provider = str(body.get("provider", "local")).strip().lower()
+                        if provider == "external":
+                            assert state.external_model_manager is not None
+                            pred = state.external_model_manager.predict_next_command(
+                                state.session,
+                                problem=state.problem,
+                                backend=state.backend,
+                                turn_log=state.turn_log,
+                                api=str(body.get("api", "openai")),
+                                base_url=str(body.get("base_url", "http://127.0.0.1:8080/v1")),
+                                model=str(body.get("model", "")),
+                                api_key=str(body.get("api_key", "local")),
+                                memory_mode=str(body.get("memory_mode", "three_zone")),
+                                think=bool(body.get("think", False)),
+                                temperature=float(body.get("temperature", 0.0)),
+                                max_tokens=int(body.get("max_tokens", 256)),
+                                seed=body.get("seed"),
+                                timeout_s=float(body.get("timeout_s", 180.0)),
+                                max_turns=int(body.get("max_turns", 16)),
+                            )
+                            self._send_json({"suggestion": pred, "state": state.get_state()})
+                            return
                         assert state.model_manager is not None
                         ckpt = body.get("checkpoint")
                         if not ckpt:
@@ -330,6 +365,33 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         return
 
                     if path == "/api/model/step":
+                        provider = str(body.get("provider", "local")).strip().lower()
+                        if provider == "external":
+                            assert state.external_model_manager is not None
+                            if state.session.terminated:
+                                self._send_json({"suggestion": None, "state": state.get_state()})
+                                return
+                            pred = state.external_model_manager.predict_next_command(
+                                state.session,
+                                problem=state.problem,
+                                backend=state.backend,
+                                turn_log=state.turn_log,
+                                api=str(body.get("api", "openai")),
+                                base_url=str(body.get("base_url", "http://127.0.0.1:8080/v1")),
+                                model=str(body.get("model", "")),
+                                api_key=str(body.get("api_key", "local")),
+                                memory_mode=str(body.get("memory_mode", "three_zone")),
+                                think=bool(body.get("think", False)),
+                                temperature=float(body.get("temperature", 0.0)),
+                                max_tokens=int(body.get("max_tokens", 256)),
+                                seed=body.get("seed"),
+                                timeout_s=float(body.get("timeout_s", 180.0)),
+                                max_turns=int(body.get("max_turns", 16)),
+                            )
+                            cmd_to_exec = pred["cmd"] or "INVALID_EMPTY_CMD"
+                            new_state = state.execute_command(cmd_str=cmd_to_exec)
+                            self._send_json({"suggestion": pred, "state": new_state})
+                            return
                         assert state.model_manager is not None
                         ckpt = body.get("checkpoint")
                         if not ckpt:

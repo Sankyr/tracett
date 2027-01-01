@@ -1360,3 +1360,153 @@ def test_workbench_stage2_bridges_lemma_bank_certificates_and_hybrid_router(tmp_
         if wb_state.value_head_manager is not None:
             wb_state.value_head_manager.unload()
 
+
+def test_workbench_external_llm_discovery_and_interactive_stepping(tmp_path: Path) -> None:
+    """Verify /api/external/models auto-discovery and external /api/model/{suggest,step} over HTTP."""
+    from http import HTTPStatus
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    scripted_replies = [
+        ("[THINK]introduce n[/THINK]\nINTRO", "introduce n"),
+        ("TRY ?1 := refl", "reflexivity"),
+        ("QED", ""),
+        ("NOT_A_VALID_CMD", ""),
+    ]
+    call_idx = {"i": 0}
+
+    class _FakeExternalLLM(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "data": [
+                            {"id": "deepseek-v4.1-flash", "owned_by": "friend"},
+                            {"id": "muse-glimmer-1.5", "owned_by": "friend"},
+                        ]
+                    },
+                )
+                return
+            self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            _ = json.loads(self.rfile.read(n).decode("utf-8"))
+            if self.path == "/v1/chat/completions":
+                idx = min(call_idx["i"], len(scripted_replies) - 1)
+                content, reasoning = scripted_replies[idx]
+                call_idx["i"] += 1
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "choices": [{"message": {"content": content, "reasoning_content": reasoning}}],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 8},
+                    },
+                )
+                return
+            self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    llm_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeExternalLLM)
+    llm_port = llm_srv.server_address[1]
+    llm_base = f"http://127.0.0.1:{llm_port}/v1"
+    llm_th = threading.Thread(target=llm_srv.serve_forever, daemon=True)
+    llm_th.start()
+
+    wb_srv, wb_state = create_workbench_server(
+        host="127.0.0.1", port=0, root_dir=tmp_path, checkpoints_dir=tmp_path
+    )
+    wb_port = wb_srv.server_address[1]
+    wb_base = f"http://127.0.0.1:{wb_port}"
+    wb_th = threading.Thread(target=wb_srv.serve_forever, daemon=True)
+    wb_th.start()
+
+    def _post(path: str, payload: dict) -> dict:
+        req = Request(
+            f"{wb_base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        # 1. Workbench HTML includes External LLM API controls
+        with urlopen(f"{wb_base}/", timeout=10) as r:
+            html = r.read().decode("utf-8")
+        assert 'id="prov-external"' in html
+        assert 'id="btn-ext-fetch"' in html
+        assert 'id="sel-ext-model"' in html
+        assert 'id="sel-ext-mem"' in html
+        assert 'id="chk-ext-think"' in html
+
+        # 2. Auto-discover external models via /api/external/models
+        disc = _post("/api/external/models", {"api": "auto", "base_url": f"http://127.0.0.1:{llm_port}"})
+        assert disc["api"] == "openai"
+        assert disc["base_url"] == llm_base
+        assert [m["id"] for m in disc["models"]] == ["deepseek-v4.1-flash", "muse-glimmer-1.5"]
+
+        # 3. Load a Lean theorem and drive Suggest + Step to QED with provider='external'
+        _post(
+            "/api/problem/load",
+            {
+                "source": "custom",
+                "title": "External Lean Refl",
+                "backend": "lean",
+                "setup_cmds": ["GOAL ?0 : (pi Nat (Eq _ ^0 ^0))"],
+            },
+        )
+        ext_common = {
+            "provider": "external",
+            "api": "openai",
+            "base_url": llm_base,
+            "model": "deepseek-v4.1-flash",
+            "memory_mode": "three_zone",
+            "think": True,
+            "max_tokens": 2048,
+        }
+        # Suggest does not mutate session and strips [THINK]...[/THINK]
+        sug = _post("/api/model/suggest", ext_common)
+        assert sug["suggestion"]["provider"] == "external"
+        assert sug["suggestion"]["cmd"] == "INTRO"
+        assert sug["suggestion"]["thinking"] == "introduce n"
+        assert sug["suggestion"]["use_mask"] is False
+        assert sug["state"]["turn"] == 0
+
+        # Step through INTRO -> TRY ?1 := refl -> QED
+        call_idx["i"] = 0
+        s1 = _post("/api/model/step", ext_common)
+        assert s1["state"]["turn"] == 1
+        s2 = _post("/api/model/step", {**ext_common, "memory_mode": "flat_cot"})
+        assert s2["state"]["turn"] == 2
+        s3 = _post("/api/model/step", ext_common)
+        assert s3["state"]["succeeded"] is True
+        assert s3["state"]["tracked_axiom_count"] == 0
+
+        # 4. Malformed unmasked external output surfaces cleanly as FAIL E_TERM
+        _post("/api/session/reset", {})
+        call_idx["i"] = 3
+        s_bad = _post("/api/model/step", ext_common)
+        assert s_bad["state"]["last_event"]["kind"] == "fail"
+        assert "FAIL E_TERM" in s_bad["state"]["last_event"]["reply"]
+    finally:
+        wb_srv.shutdown()
+        wb_srv.server_close()
+        wb_th.join(timeout=2)
+        llm_srv.shutdown()
+        llm_srv.server_close()
+        llm_th.join(timeout=2)
+        wb_state.model_manager.unload()
+
+

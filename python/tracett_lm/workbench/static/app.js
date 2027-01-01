@@ -8,6 +8,7 @@ let LAST_EXPORT = null;
 let LAST_CERTS = null;
 let EXPORT_TAB = "v11"; // "v11" | "lean" | "smt"
 let IMPORT_TAB = "v11"; // "v11" | "souper" | "lean"
+let MODEL_PROVIDER = "local"; // "local" | "external"
 let LEMMA_BANK = null;
 let AUTO_STOP = false;
 let BUSY = false;
@@ -82,7 +83,7 @@ function setBusy(flag) {
   [
     "btn-suggest", "btn-model-step", "btn-autosolve", "btn-run-search",
     "comp-exec", "btn-run-hint", "btn-reset", "btn-random",
-    "btn-seed-fail", "btn-apply-kernel-cfg",
+    "btn-seed-fail", "btn-apply-kernel-cfg", "btn-ext-fetch",
   ].forEach(id => {
     const el = $(id);
     if (el) el.disabled = flag;
@@ -330,7 +331,13 @@ function renderState() {
   `;
 
   // Loaded model status
-  if (s.loaded_model && s.loaded_model.name) {
+  if (MODEL_PROVIDER === "external") {
+    const extId = getExternalModelId();
+    const extApi = $("sel-ext-api") ? $("sel-ext-api").value : "auto";
+    $("model-status").textContent = extId
+      ? `External (${extApi}): ${extId}`
+      : "External LLM: enter endpoint & click Fetch Models";
+  } else if (s.loaded_model && s.loaded_model.name) {
     $("model-status").textContent = `Loaded: ${s.loaded_model.name} on ${s.loaded_model.device.toUpperCase()}`;
   } else {
     $("model-status").textContent = "No checkpoint loaded (loads lazily on first suggest/step)";
@@ -399,7 +406,14 @@ async function refreshLemmaBank() {
 async function refreshNextProbs(tokens) {
   const strip = $("comp-prob-strip");
   const showOverlay = $("chk-prob-overlay") && $("chk-prob-overlay").checked;
-  if (!showOverlay || !STATE || !STATE.loaded_model || !STATE.loaded_model.name || STATE.terminated) {
+  if (
+    MODEL_PROVIDER === "external" ||
+    !showOverlay ||
+    !STATE ||
+    !STATE.loaded_model ||
+    !STATE.loaded_model.name ||
+    STATE.terminated
+  ) {
     NEXT_PROBS = {};
     if (strip) strip.style.display = "none";
     return;
@@ -637,6 +651,10 @@ async function loadSelectedProblem(randomPick = false, backendOverride = null) {
 function updateModelBackendWarning() {
   const warnEl = $("model-backend-warn");
   if (!warnEl || !CATALOG || !STATE) return;
+  if (MODEL_PROVIDER === "external") {
+    warnEl.style.display = "none";
+    return;
+  }
   const ckptName = $("sel-ckpt").value;
   const meta = (CATALOG.checkpoints || []).find(c => c.name === ckptName);
   const ckptBackend = meta ? (meta.backend || "track_a") : "track_a";
@@ -749,13 +767,122 @@ function syncCheckpointDefaults() {
   updateModelBackendWarning();
 }
 
+function getExternalModelId() {
+  const manual = $("inp-ext-model-manual") ? $("inp-ext-model-manual").value.trim() : "";
+  if (manual) return manual;
+  return $("sel-ext-model") ? $("sel-ext-model").value.trim() : "";
+}
+
+function setModelProvider(provider) {
+  MODEL_PROVIDER = provider === "external" ? "external" : "local";
+  const isExt = MODEL_PROVIDER === "external";
+  if ($("prov-local")) $("prov-local").classList.toggle("active", !isExt);
+  if ($("prov-external")) $("prov-external").classList.toggle("active", isExt);
+  if ($("local-model-select-row")) $("local-model-select-row").style.display = isExt ? "none" : "flex";
+  if ($("local-decoding-row")) $("local-decoding-row").style.display = isExt ? "none" : "flex";
+  if ($("external-model-select-row")) $("external-model-select-row").style.display = isExt ? "flex" : "none";
+  if ($("external-decoding-row")) $("external-decoding-row").style.display = isExt ? "block" : "none";
+  if ($("btn-unload")) $("btn-unload").style.display = isExt ? "none" : "inline-block";
+  if ($("model-tags")) {
+    if (isExt) {
+      $("model-tags").innerHTML = `<span class="badge badge-warn mono">External · Unmasked</span>`;
+    } else {
+      syncCheckpointDefaults();
+    }
+  }
+  if (isExt) {
+    renderValueMeter(null);
+    NEXT_PROBS = {};
+    if ($("comp-prob-strip")) $("comp-prob-strip").style.display = "none";
+    renderPalette();
+  }
+  updateModelBackendWarning();
+  if (STATE) renderState();
+}
+
+async function fetchExternalModels() {
+  showError("");
+  const apiMode = $("sel-ext-api") ? $("sel-ext-api").value : "auto";
+  const baseUrl = $("inp-ext-url") ? $("inp-ext-url").value.trim() : "";
+  const apiKey = $("inp-ext-key") ? $("inp-ext-key").value.trim() : "";
+  if (!baseUrl) {
+    showError("Enter an external endpoint URL (e.g. http://127.0.0.1:8080/v1 or http://127.0.0.1:11434).");
+    return;
+  }
+  setBusy(true);
+  $("model-status").textContent = `Fetching models from ${baseUrl}…`;
+  try {
+    const res = await api("/api/external/models", "POST", {
+      api: apiMode,
+      base_url: baseUrl,
+      api_key: apiKey || "local",
+      timeout_s: 6.0,
+    });
+    if ($("sel-ext-api") && res.api) $("sel-ext-api").value = res.api;
+    if ($("inp-ext-url") && res.base_url) $("inp-ext-url").value = res.base_url;
+    const models = res.models || [];
+    const sel = $("sel-ext-model");
+    if (sel) {
+      if (models.length) {
+        const prev = sel.value;
+        sel.innerHTML = models
+          .map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`)
+          .join("");
+        if (prev && models.some(m => m.id === prev)) sel.value = prev;
+        if ($("inp-ext-model-manual")) $("inp-ext-model-manual").value = "";
+      } else {
+        sel.innerHTML = `<option value="">No models reported by server (enter ID →)</option>`;
+      }
+    }
+    $("model-status").textContent = `Discovered ${models.length} model(s) via ${res.api} (${res.base_url})`;
+  } catch (e) {
+    showError(e.message);
+    $("model-status").textContent = "External model discovery failed";
+  } finally {
+    setBusy(false);
+  }
+}
+
+function renderExternalThinking(thinkingText) {
+  const box = $("ext-thinking-box");
+  if (!box) return;
+  const txt = String(thinkingText || "").trim();
+  if (!txt || MODEL_PROVIDER !== "external") {
+    box.style.display = "none";
+    box.textContent = "";
+    return;
+  }
+  box.style.display = "block";
+  box.textContent = "💭 Model reasoning:\n" + txt;
+}
+
 function getModelParams() {
+  if (MODEL_PROVIDER === "external") {
+    const maxTok = parseInt($("inp-ext-max-tok").value, 10);
+    const seedRaw = $("inp-ext-seed").value.trim();
+    const out = {
+      provider: "external",
+      api: $("sel-ext-api").value || "auto",
+      base_url: $("inp-ext-url").value.trim(),
+      api_key: $("inp-ext-key").value.trim() || "local",
+      model: getExternalModelId(),
+      memory_mode: $("sel-ext-mem").value || "three_zone",
+      think: $("chk-ext-think").checked,
+      max_tokens: Number.isFinite(maxTok) ? maxTok : 256,
+      temperature: parseFloat($("rng-ext-temp").value) || 0.0,
+    };
+    if (seedRaw !== "" && Number.isFinite(parseInt(seedRaw, 10))) {
+      out.seed = parseInt(seedRaw, 10);
+    }
+    return out;
+  }
   const meta = getSelectedCkptMeta();
   const topP = parseFloat($("inp-top-p").value);
   const pbtRaw = $("inp-post-ban-temp").value.trim();
   const seedRaw = $("inp-model-seed").value.trim();
   const maxCmd = parseInt($("inp-search-max-cmd").value, 10);
   const out = {
+    provider: "local",
     checkpoint: $("sel-ckpt").value,
     device: $("sel-device").value,
     temperature: parseFloat($("rng-temp").value),
@@ -786,11 +913,22 @@ async function doModelSuggest() {
     STATE = res.state;
     renderState();
     const sug = res.suggestion;
-    $("comp-input").value = sug.cmd;
-    await refreshMaskFromTokens(sug.tokens);
-    const maskTag = sug.use_mask ? "masked" : "unmasked";
-    const tempTag = sug.effective_temperature !== undefined ? `, T=${sug.effective_temperature.toFixed(2)}` : "";
-    $("model-status").textContent = `Suggested (${sug.elapsed_ms} ms on ${sug.device.toUpperCase()}, ${sug.prompt_tokens} prompt tok, ${maskTag}${tempTag})`;
+    $("comp-input").value = sug.cmd || "";
+    if (sug.tokens && sug.tokens.length) {
+      await refreshMaskFromTokens(sug.tokens);
+    } else {
+      await refreshMaskFromText(sug.cmd || "");
+    }
+    if (sug.provider === "external") {
+      renderExternalThinking(sug.thinking);
+      $("model-status").textContent =
+        `Suggested via ${sug.model} (${sug.elapsed_ms} ms, ${sug.prompt_tokens}p/${sug.completion_tokens}c tok, ${sug.memory_mode})`;
+    } else {
+      renderExternalThinking("");
+      const maskTag = sug.use_mask ? "masked" : "unmasked";
+      const tempTag = sug.effective_temperature !== undefined ? `, T=${sug.effective_temperature.toFixed(2)}` : "";
+      $("model-status").textContent = `Suggested (${sug.elapsed_ms} ms on ${sug.device.toUpperCase()}, ${sug.prompt_tokens} prompt tok, ${maskTag}${tempTag})`;
+    }
   } catch (e) {
     showError(e.message);
   } finally {
@@ -808,7 +946,14 @@ async function doModelStep() {
     await refreshMaskFromTokens([]);
     await refreshSnapshotValue(false);
     if (res.suggestion) {
-      $("model-status").textContent = `Stepped (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()}, ${res.suggestion.use_mask ? "masked" : "unmasked"})`;
+      if (res.suggestion.provider === "external") {
+        renderExternalThinking(res.suggestion.thinking);
+        $("model-status").textContent =
+          `Stepped via ${res.suggestion.model} (${res.suggestion.elapsed_ms} ms, ${res.suggestion.prompt_tokens}p/${res.suggestion.completion_tokens}c tok)`;
+      } else {
+        renderExternalThinking("");
+        $("model-status").textContent = `Stepped (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()}, ${res.suggestion.use_mask ? "masked" : "unmasked"})`;
+      }
     }
   } catch (e) {
     showError(e.message);
@@ -830,7 +975,12 @@ async function doAutoSolve() {
       renderState();
       await refreshMaskFromTokens([]);
       if (res.suggestion) {
-        $("model-status").textContent = `Auto-solving… turn ${STATE.turn} (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()})`;
+        if (res.suggestion.provider === "external") {
+          renderExternalThinking(res.suggestion.thinking);
+          $("model-status").textContent = `Auto-solving (${res.suggestion.model})… turn ${STATE.turn} (${res.suggestion.elapsed_ms} ms)`;
+        } else {
+          $("model-status").textContent = `Auto-solving… turn ${STATE.turn} (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()})`;
+        }
       }
       await new Promise(r => setTimeout(r, 80));
     }
@@ -1468,6 +1618,53 @@ $("btn-custom-load").addEventListener("click", async () => {
 });
 
 // Model Assistant controls
+if ($("prov-local")) $("prov-local").addEventListener("click", () => setModelProvider("local"));
+if ($("prov-external")) $("prov-external").addEventListener("click", () => setModelProvider("external"));
+if ($("btn-ext-fetch")) $("btn-ext-fetch").addEventListener("click", fetchExternalModels);
+if ($("inp-ext-url")) {
+  $("inp-ext-url").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); fetchExternalModels(); }
+  });
+}
+if ($("sel-ext-api")) {
+  $("sel-ext-api").addEventListener("change", () => {
+    const mode = $("sel-ext-api").value;
+    const urlEl = $("inp-ext-url");
+    if (!urlEl) return;
+    const cur = urlEl.value.trim();
+    if (mode === "ollama" && (cur === "" || cur === "http://127.0.0.1:8080/v1")) {
+      urlEl.value = "http://127.0.0.1:11434";
+    } else if (mode === "openai" && (cur === "" || cur === "http://127.0.0.1:11434")) {
+      urlEl.value = "http://127.0.0.1:8080/v1";
+    }
+  });
+}
+if ($("chk-ext-think")) {
+  $("chk-ext-think").addEventListener("change", () => {
+    const tokEl = $("inp-ext-max-tok");
+    if (!tokEl) return;
+    const cur = parseInt(tokEl.value, 10);
+    if ($("chk-ext-think").checked && (!Number.isFinite(cur) || cur <= 256)) {
+      tokEl.value = "2048";
+    }
+  });
+}
+if ($("rng-ext-temp")) {
+  $("rng-ext-temp").addEventListener("input", () => {
+    $("ext-temp-val").textContent = parseFloat($("rng-ext-temp").value).toFixed(2);
+  });
+}
+if ($("sel-ext-model")) {
+  $("sel-ext-model").addEventListener("change", () => {
+    if ($("inp-ext-model-manual")) $("inp-ext-model-manual").value = "";
+    if (STATE) renderState();
+  });
+}
+if ($("inp-ext-model-manual")) {
+  $("inp-ext-model-manual").addEventListener("input", () => {
+    if (STATE) renderState();
+  });
+}
 $("sel-ckpt").addEventListener("change", () => {
   syncCheckpointDefaults();
   renderValueMeter(null);

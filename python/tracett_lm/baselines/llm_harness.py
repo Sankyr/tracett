@@ -173,8 +173,10 @@ def extract_single_command(raw_content: str) -> str:
     """Extract exactly one canonical TraceTT v11 command line from an LLM response."""
     if not raw_content:
         return ""
-    # Strip any inline <think>...</think> tags if the backend didn't separate them
-    cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+    # Strip any inline thinking/reasoning blocks if the backend didn't separate them
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL)
+    cleaned = re.sub(r"\[THINK\].*?\[/THINK\]", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<thought>.*?</thought>", "", cleaned, flags=re.DOTALL).strip()
     # Strip markdown fences while keeping interior lines
     lines: list[str] = []
     for raw_line in cleaned.splitlines():
@@ -207,14 +209,14 @@ class ChatTurnResponse:
 
 
 class OllamaChatClient:
-    """Zero-dependency stdlib HTTP client for Ollama `/api/chat` (with native `think` toggle)."""
+    """Zero-dependency stdlib HTTP client for Ollama `/api/chat` (with optional native `think` toggle)."""
 
     def __init__(
         self,
         *,
         model: str,
         base_url: str = "http://127.0.0.1:11434",
-        think: bool = False,
+        think: bool | None = False,
         temperature: float = 0.0,
         num_ctx: int = 8192,
         num_predict: int = 256,
@@ -224,7 +226,7 @@ class OllamaChatClient:
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.think = bool(think)
+        self.think = None if think is None else bool(think)
         self.temperature = float(temperature)
         self.num_ctx = int(num_ctx)
         self.num_predict = int(num_predict)
@@ -236,7 +238,6 @@ class OllamaChatClient:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "think": self.think,
             "stream": False,
             "keep_alive": self.keep_alive,
             "options": {
@@ -246,6 +247,8 @@ class OllamaChatClient:
                 "seed": self.seed,
             },
         }
+        if self.think is not None:
+            payload["think"] = self.think
         req = Request(
             f"{self.base_url}/api/chat",
             data=json.dumps(payload).encode("utf-8"),
@@ -256,7 +259,24 @@ class OllamaChatClient:
         try:
             with urlopen(req, timeout=self.timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-        except (HTTPError, URLError) as exc:
+        except HTTPError as exc:
+            # Some Ollama models reject the native `think` field with HTTP 400; retry once without it.
+            if exc.code == 400 and "think" in payload:
+                fallback_payload = {k: v for k, v in payload.items() if k != "think"}
+                retry_req = Request(
+                    f"{self.base_url}/api/chat",
+                    data=json.dumps(fallback_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urlopen(retry_req, timeout=self.timeout_s) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                except (HTTPError, URLError) as exc2:
+                    raise RuntimeError(f"Ollama /api/chat failed ({self.model}): {exc2}") from exc2
+            else:
+                raise RuntimeError(f"Ollama /api/chat failed ({self.model}): {exc}") from exc
+        except URLError as exc:
             raise RuntimeError(f"Ollama /api/chat failed ({self.model}): {exc}") from exc
         dt_ms = (time.perf_counter() - t0) * 1000.0
         msg = body.get("message") or {}
@@ -278,6 +298,7 @@ class OpenAICompatChatClient:
         model: str,
         base_url: str = "http://127.0.0.1:8080/v1",
         api_key: str = "local",
+        think: bool = False,
         temperature: float = 0.0,
         max_tokens: int = 256,
         seed: int = 42,
@@ -286,42 +307,226 @@ class OpenAICompatChatClient:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+        self.think = bool(think)
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.seed = int(seed)
         self.timeout_s = float(timeout_s)
 
     def chat(self, messages: list[dict[str, str]]) -> ChatTurnResponse:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "seed": self.seed,
         }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
+            headers=headers,
             method="POST",
         )
         t0 = time.perf_counter()
-        with urlopen(req, timeout=self.timeout_s) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urlopen(req, timeout=self.timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except (HTTPError, URLError) as exc:
+            raise RuntimeError(f"OpenAI-compat /chat/completions failed ({self.model}): {exc}") from exc
         dt_ms = (time.perf_counter() - t0) * 1000.0
         choice = (body.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         usage = body.get("usage") or {}
         return ChatTurnResponse(
             content=str(msg.get("content") or ""),
-            thinking=str(msg.get("reasoning_content") or ""),
+            thinking=str(msg.get("reasoning_content") or msg.get("reasoning") or ""),
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             completion_tokens=int(usage.get("completion_tokens") or 0),
             elapsed_ms=round(dt_ms, 2),
         )
+
+
+def _http_get_json(url: str, *, api_key: str = "", timeout_s: float = 5.0) -> dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = Request(url, headers=headers, method="GET")
+    with urlopen(req, timeout=float(timeout_s)) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _probe_openai_models(base_url: str, *, api_key: str = "", timeout_s: float = 5.0) -> dict[str, Any]:
+    clean = base_url.rstrip("/")
+    candidates = [clean]
+    if not clean.endswith("/v1"):
+        candidates.append(f"{clean}/v1")
+    last_exc: Exception | None = None
+    for cand in candidates:
+        try:
+            body = _http_get_json(f"{cand}/models", api_key=api_key, timeout_s=timeout_s)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        raw_items = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(raw_items, list):
+            last_exc = ValueError(f"Unexpected /models payload from {cand}/models")
+            continue
+        models: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if not mid:
+                continue
+            owned_by = str(item.get("owned_by") or "")
+            models.append(
+                {
+                    "id": mid,
+                    "label": f"{mid} ({owned_by})" if owned_by else mid,
+                    "owned_by": owned_by or None,
+                }
+            )
+        models.sort(key=lambda m: m["id"].lower())
+        return {"api": "openai", "base_url": cand, "models": models}
+    raise RuntimeError(f"Could not query OpenAI-compatible /models at {base_url}: {last_exc}")
+
+
+def _probe_ollama_models(base_url: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
+    clean = base_url.rstrip("/")
+    if clean.endswith("/v1"):
+        clean = clean[:-3].rstrip("/")
+    try:
+        body = _http_get_json(f"{clean}/api/tags", timeout_s=timeout_s)
+    except Exception as exc:
+        raise RuntimeError(f"Could not query Ollama /api/tags at {clean}: {exc}") from exc
+    raw_items = body.get("models") if isinstance(body, dict) else None
+    if not isinstance(raw_items, list):
+        raise RuntimeError(f"Unexpected /api/tags payload from {clean}/api/tags")
+    models: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("name") or item.get("model") or "").strip()
+        if not mid:
+            continue
+        size_bytes = item.get("size")
+        size_gb = round(float(size_bytes) / (1024**3), 2) if isinstance(size_bytes, (int, float)) and size_bytes > 0 else None
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        param_sz = str(details.get("parameter_size") or "")
+        quant = str(details.get("quantization_level") or "")
+        meta_bits = [b for b in (param_sz, quant, f"{size_gb} GB" if size_gb else "") if b]
+        models.append(
+            {
+                "id": mid,
+                "label": f"{mid} [{', '.join(meta_bits)}]" if meta_bits else mid,
+                "size_gb": size_gb,
+                "parameter_size": param_sz or None,
+                "quantization": quant or None,
+            }
+        )
+    models.sort(key=lambda m: m["id"].lower())
+    return {"api": "ollama", "base_url": clean, "models": models}
+
+
+def discover_external_models(
+    *,
+    api: str = "auto",
+    base_url: str = "http://127.0.0.1:8080/v1",
+    api_key: str = "local",
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Auto-discover models from an OpenAI-compatible (`/v1/models`) or Ollama (`/api/tags`) server."""
+    mode = str(api or "auto").strip().lower()
+    url = str(base_url or "").strip()
+    if not url:
+        raise ValueError("Provide a base_url (e.g. http://127.0.0.1:8080/v1 or http://127.0.0.1:11434).")
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+
+    if mode == "openai":
+        return _probe_openai_models(url, api_key=api_key, timeout_s=timeout_s)
+    if mode == "ollama":
+        return _probe_ollama_models(url, timeout_s=timeout_s)
+    if mode == "auto":
+        # Prefer Ollama first if port 11434 and no `/v1` suffix, else try OpenAI first then Ollama
+        prefer_ollama = ":11434" in url and not url.rstrip("/").endswith("/v1")
+        order = ("ollama", "openai") if prefer_ollama else ("openai", "ollama")
+        errors: list[str] = []
+        for choice in order:
+            try:
+                if choice == "ollama":
+                    return _probe_ollama_models(url, timeout_s=timeout_s)
+                return _probe_openai_models(url, api_key=api_key, timeout_s=timeout_s)
+            except Exception as exc:
+                errors.append(f"{choice}: {exc}")
+        raise RuntimeError("Auto-discovery failed (" + " | ".join(errors) + ")")
+    raise ValueError(f"Unsupported external API mode {api!r} (expected 'openai', 'ollama', or 'auto').")
+
+
+def build_llm_turn_messages(
+    *,
+    backend: str,
+    family: str,
+    setup_cmds: list[str],
+    snapshot_text: str,
+    focus: int | None,
+    turn_log: list[dict[str, Any]] | None = None,
+    memory_mode: str = "three_zone",
+    turn_idx: int = 0,
+    max_turns: int = 16,
+    think: bool = False,
+) -> list[dict[str, str]]:
+    """Build the chat messages list for a single interactive TraceTT turn (`three_zone` or `flat_cot`)."""
+    if memory_mode not in ("three_zone", "flat_cot"):
+        raise ValueError(f"Unsupported memory_mode: {memory_mode!r}")
+    sys_prompt = _select_system_prompt(backend, family)
+    think_note = (
+        "Keep your thinking brief (3-6 short lines), then emit ONLY the single next TraceTT v11 command:"
+        if think
+        else "Emit ONLY the single next TraceTT v11 command:"
+    )
+    focus_hint = f"Active focus: ?{focus}" if focus is not None else "All goals solved — emit QED."
+    if memory_mode == "three_zone":
+        return [
+            {"role": "system", "content": sys_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Current 3-Zone kernel snapshot (turn {turn_idx + 1}/{max_turns}; {focus_hint}):\n"
+                    f"{snapshot_text}\n"
+                    f"{think_note}"
+                ),
+            },
+        ]
+
+    msgs: list[dict[str, str]] = [
+        {"role": "system", "content": sys_prompt},
+        {
+            "role": "user",
+            "content": (
+                "Problem setup loaded into kernel:\n"
+                + "\n".join(setup_cmds)
+                + f"\n({focus_hint}) {think_note}"
+            ),
+        },
+    ]
+    turns = list(turn_log or [])
+    for idx, entry in enumerate(turns):
+        cmd = str(entry.get("cmd") or "")
+        rep = str(entry.get("reply") or "")
+        msgs.append({"role": "assistant", "content": cmd})
+        is_last = idx == len(turns) - 1
+        tail_hint = f"({focus_hint}) " if is_last else ""
+        msgs.append(
+            {
+                "role": "user",
+                "content": f"Kernel reply: {rep}\n{tail_hint}{think_note}",
+            }
+        )
+    return msgs
 
 
 # ============================================================================

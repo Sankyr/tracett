@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+
 from tracett_lm.baselines.llm_harness import (
     ChatTurnResponse,
+    OllamaChatClient,
+    OpenAICompatChatClient,
+    build_llm_turn_messages,
+    discover_external_models,
     evaluate_llm_suite,
     extract_single_command,
     solve_problem_with_llm,
@@ -43,6 +52,8 @@ def test_extract_single_command_strips_think_fences_and_commentary() -> None:
     assert extract_single_command("<think>let me check x+0=x</think>\nSure:\n`TRY ?2 := decide`") == (
         "TRY ?2 := decide"
     )
+    assert extract_single_command("[THINK]mistral reasoning\nline2[/THINK]\nINTRO") == "INTRO"
+    assert extract_single_command("<thought>brief note</thought>\nQED") == "QED"
     assert extract_single_command("Command: BACK @0\nextra line ignored") == "BACK @0"
 
 
@@ -116,4 +127,137 @@ def test_solve_problem_with_llm_max_consecutive_empty_early_stop() -> None:
     assert res["passed"] is False
     assert res["total_steps"] == 3
     assert res["e_term_count"] == 3
+
+
+def test_discover_external_models_and_ollama_think_fallback() -> None:
+    """Verify OpenAI /v1/models, Ollama /api/tags discovery, auto-detect, and Ollama 400 fallback."""
+    seen_ollama_payloads: list[dict] = []
+
+    class _MockLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "deepseek-v4.1-flash", "owned_by": "local"},
+                            {"id": "mistral-nemochonk-nano", "owned_by": "local"},
+                        ],
+                    },
+                )
+                return
+            if self.path == "/api/tags":
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "models": [
+                            {
+                                "name": "muse-glimmer:1.5",
+                                "size": 4 * 1024**3,
+                                "details": {"parameter_size": "7B", "quantization_level": "Q4_K_M"},
+                            }
+                        ]
+                    },
+                )
+                return
+            self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            if self.path == "/api/chat":
+                seen_ollama_payloads.append(body)
+                if "think" in body:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": "model does not support thinking"})
+                    return
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "message": {"content": "INTRO", "thinking": ""},
+                        "prompt_eval_count": 40,
+                        "eval_count": 2,
+                    },
+                )
+                return
+            if self.path == "/v1/chat/completions":
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "choices": [{"message": {"content": "QED", "reasoning_content": "done"}}],
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 1},
+                    },
+                )
+                return
+            self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockLLMHandler)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # OpenAI discovery (with automatic /v1 suffix fallback)
+        oa = discover_external_models(api="openai", base_url=base)
+        assert oa["api"] == "openai"
+        assert oa["base_url"] == f"{base}/v1"
+        assert [m["id"] for m in oa["models"]] == ["deepseek-v4.1-flash", "mistral-nemochonk-nano"]
+
+        # Ollama discovery
+        ol = discover_external_models(api="ollama", base_url=base)
+        assert ol["api"] == "ollama"
+        assert ol["models"][0]["id"] == "muse-glimmer:1.5"
+        assert "Q4_K_M" in ol["models"][0]["label"]
+
+        # Auto-detect picks OpenAI on non-11434 port
+        au = discover_external_models(api="auto", base_url=base)
+        assert au["api"] == "openai" and len(au["models"]) == 2
+
+        # Ollama HTTP 400 retry without `think`
+        c_ol = OllamaChatClient(model="muse-glimmer:1.5", base_url=base, think=False)
+        r_ol = c_ol.chat([{"role": "user", "content": "hi"}])
+        assert r_ol.content == "INTRO"
+        assert len(seen_ollama_payloads) == 2
+        assert "think" in seen_ollama_payloads[0] and "think" not in seen_ollama_payloads[1]
+
+        # OpenAI chat smoke
+        c_oa = OpenAICompatChatClient(model="deepseek-v4.1-flash", base_url=f"{base}/v1")
+        r_oa = c_oa.chat([{"role": "user", "content": "hi"}])
+        assert r_oa.content == "QED" and r_oa.thinking == "done"
+
+        # build_llm_turn_messages for 3-zone vs flat_cot
+        m_3z = build_llm_turn_messages(
+            backend="lean",
+            family="Init.Data.Nat",
+            setup_cmds=["GOAL ?0 : (pi Nat (Eq _ ^0 ^0))"],
+            snapshot_text="<BOS> GOAL ?0 : (pi Nat (Eq _ ^0 ^0)) <Z2> <Z3>",
+            focus=0,
+            memory_mode="three_zone",
+        )
+        assert len(m_3z) == 2
+        m_flat = build_llm_turn_messages(
+            backend="lean",
+            family="Init.Data.Nat",
+            setup_cmds=["GOAL ?0 : (pi Nat (Eq _ ^0 ^0))"],
+            snapshot_text="",
+            focus=1,
+            turn_log=[{"cmd": "INTRO", "reply": "OK [ ?1 ]"}],
+            memory_mode="flat_cot",
+        )
+        assert len(m_flat) == 4
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
 

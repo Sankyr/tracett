@@ -23,6 +23,13 @@ from tracett_lm.baselines.classical import (
     run_classical_track_b_bfs,
     run_random_mask_search,
 )
+from tracett_lm.baselines.llm_harness import (
+    OllamaChatClient,
+    OpenAICompatChatClient,
+    build_llm_turn_messages,
+    discover_external_models,
+    extract_single_command,
+)
 from tracett_lm.bridges.lean_io import lean_to_tracett
 from tracett_lm.bridges.llvm_souper import (
     certify_lean_bv_certificate,
@@ -772,6 +779,172 @@ class ValueHeadManager:
         }
 
 
+@dataclass
+class ExternalModelManager:
+    """Discovers and queries external OpenAI-compatible (`/v1/models`) or Ollama (`/api/tags`) LLMs."""
+
+    last_api: str = "openai"
+    last_base_url: str = "http://127.0.0.1:8080/v1"
+    last_model: str | None = None
+    last_models: list[dict[str, Any]] = field(default_factory=list)
+
+    def discover(
+        self,
+        *,
+        api: str = "auto",
+        base_url: str = "http://127.0.0.1:8080/v1",
+        api_key: str = "local",
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        fn = _resolve_search_fn("discover_external_models", discover_external_models)
+        res = fn(
+            api=api,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_s=float(timeout_s),
+        )
+        self.last_api = str(res.get("api") or api)
+        self.last_base_url = str(res.get("base_url") or base_url)
+        self.last_models = list(res.get("models") or [])
+        if self.last_models and (
+            not self.last_model or not any(m["id"] == self.last_model for m in self.last_models)
+        ):
+            self.last_model = str(self.last_models[0]["id"])
+        return {
+            "api": self.last_api,
+            "base_url": self.last_base_url,
+            "models": self.last_models,
+        }
+
+    def make_client(
+        self,
+        *,
+        api: str,
+        base_url: str,
+        model: str,
+        api_key: str = "local",
+        think: bool = False,
+        temperature: float = 0.0,
+        max_tokens: int = 256,
+        seed: int = 42,
+        timeout_s: float = 180.0,
+    ) -> Any:
+        mode = str(api or "openai").strip().lower()
+        url = str(base_url or "").strip()
+        if not url:
+            raise ValueError("Provide an external LLM base_url.")
+        if not url.startswith(("http://", "https://")):
+            url = "http://" + url
+        if mode == "auto":
+            mode = "ollama" if (":11434" in url and not url.rstrip("/").endswith("/v1")) else "openai"
+        if mode == "ollama":
+            clean = url.rstrip("/")
+            if clean.endswith("/v1"):
+                clean = clean[:-3].rstrip("/")
+            return OllamaChatClient(
+                model=model,
+                base_url=clean,
+                think=bool(think),
+                temperature=float(temperature),
+                num_predict=max(16, min(16384, int(max_tokens))),
+                seed=int(seed),
+                timeout_s=float(timeout_s),
+            )
+        if mode == "openai":
+            return OpenAICompatChatClient(
+                model=model,
+                base_url=url.rstrip("/"),
+                api_key=api_key,
+                think=bool(think),
+                temperature=float(temperature),
+                max_tokens=max(16, min(16384, int(max_tokens))),
+                seed=int(seed),
+                timeout_s=float(timeout_s),
+            )
+        raise ValueError(f"Unsupported external LLM api {api!r} (expected 'openai', 'ollama', or 'auto').")
+
+    def predict_next_command(
+        self,
+        session: Any,
+        *,
+        problem: dict[str, Any],
+        backend: str,
+        turn_log: list[dict[str, Any]],
+        api: str = "openai",
+        base_url: str = "http://127.0.0.1:8080/v1",
+        model: str = "",
+        api_key: str = "local",
+        memory_mode: str = "three_zone",
+        think: bool = False,
+        temperature: float = 0.0,
+        max_tokens: int = 256,
+        seed: int | None = None,
+        timeout_s: float = 180.0,
+        max_turns: int = 16,
+    ) -> dict[str, Any]:
+        """Request one unmasked TraceTT v11 command from an external LLM chat endpoint."""
+        model_id = str(model or "").strip()
+        if not model_id:
+            raise ValueError("Select or enter an external model ID first (click Fetch Models).")
+        eff_seed = int(seed) if seed is not None else 42
+        client = self.make_client(
+            api=api,
+            base_url=base_url,
+            model=model_id,
+            api_key=api_key,
+            think=think,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            seed=eff_seed,
+            timeout_s=timeout_s,
+        )
+        messages = build_llm_turn_messages(
+            backend=backend,
+            family=str(problem.get("family") or "custom"),
+            setup_cmds=list(problem.get("setup_cmds") or []),
+            snapshot_text=session.snapshot_text(),
+            focus=session.focus,
+            turn_log=turn_log,
+            memory_mode=memory_mode,
+            turn_idx=len(turn_log),
+            max_turns=max(1, int(max_turns)),
+            think=bool(think),
+        )
+        resp = client.chat(messages)
+        cmd_text = extract_single_command(resp.content)
+        cmd_tokens: list[int] = []
+        if cmd_text:
+            try:
+                cmd_tokens = list(tracett_core.py_tokenize(cmd_text))
+            except ValueError:
+                cmd_tokens = []
+
+        eff_api = "ollama" if isinstance(client, OllamaChatClient) else "openai"
+        self.last_api = eff_api
+        self.last_base_url = getattr(client, "base_url", base_url)
+        self.last_model = model_id
+        return {
+            "provider": "external",
+            "api": eff_api,
+            "base_url": self.last_base_url,
+            "model": model_id,
+            "cmd": cmd_text,
+            "human": pretty_print_cmd(cmd_text) if cmd_text else "",
+            "tokens": cmd_tokens,
+            "raw_content": resp.content,
+            "thinking": resp.thinking,
+            "prompt_tokens": int(resp.prompt_tokens),
+            "completion_tokens": int(resp.completion_tokens),
+            "elapsed_ms": float(resp.elapsed_ms),
+            "device": f"external:{eff_api}",
+            "use_mask": False,
+            "memory_mode": memory_mode,
+            "think": bool(think),
+            "temperature": float(temperature),
+            "effective_temperature": float(temperature),
+        }
+
+
 # ============================================================================
 # Live Workbench Session State & Problem Catalog
 # ============================================================================
@@ -797,6 +970,7 @@ class WorkbenchState:
     known_holes: dict[str, dict[str, Any]] = field(default_factory=dict)
     model_manager: ModelManager | None = None
     value_head_manager: ValueHeadManager | None = None
+    external_model_manager: ExternalModelManager | None = None
     _datasets_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     _lemma_bank: VerifiedLemmaBank | None = None
     _lemma_bank_source: str = "core_seeds"
@@ -807,6 +981,7 @@ class WorkbenchState:
         ckpt_dir = self.checkpoints_dir or (self.root_dir / "checkpoints")
         self.model_manager = ModelManager(checkpoints_dir=ckpt_dir)
         self.value_head_manager = ValueHeadManager(checkpoints_dir=ckpt_dir)
+        self.external_model_manager = ExternalModelManager()
         self.load_problem(SPEC_WORKED_EXAMPLES[0])
 
     def _get_lemma_bank(self) -> tuple[VerifiedLemmaBank, str]:
@@ -2129,6 +2304,18 @@ class WorkbenchState:
                     else None
                 ),
                 "device": self.value_head_manager.loaded_device if self.value_head_manager else "cpu",
+            },
+            "external_model": {
+                "api": self.external_model_manager.last_api if self.external_model_manager else "openai",
+                "base_url": (
+                    self.external_model_manager.last_base_url
+                    if self.external_model_manager
+                    else "http://127.0.0.1:8080/v1"
+                ),
+                "model": self.external_model_manager.last_model if self.external_model_manager else None,
+                "discovered_count": (
+                    len(self.external_model_manager.last_models) if self.external_model_manager else 0
+                ),
             },
         }
 
