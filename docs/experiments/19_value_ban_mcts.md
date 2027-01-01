@@ -14,7 +14,7 @@
 
 ## 1. Executive Summary
 
-Experiment 19 addresses two Phase 7.2 objectives from [`MILESTONE7_HANDOFF.md`](../handoffs/MILESTONE7_HANDOFF.md) and [`REVIEW_CRITIQUES7.md`](../REVIEW_CRITIQUES7.md) §2:
+Experiment 19 addresses two Phase 7.2 objectives from [`MILESTONE7_HANDOFF.md`](../handoffs/archive/MILESTONE7_HANDOFF.md) and [`REVIEW_CRITIQUES7.md`](../archive/REVIEW_CRITIQUES7.md) §2:
 1. Replace `Arm C (BFS-Tree)`'s raw log-prob ranking (which stalled at `49/105` on `9.71M` and `45/105` on `28.4M` in [`Exp 15b`](15b_failure_audit_and_mask_hardening.md)) with a **Shared-Backbone Process Value Head `V(snapshot)` + Stationary Multi-Restart `BAN`-PUCT (`Arm D`)** guaranteeing **zero stale-Zone-2 cache reads**, and
 2. Run a **strictly controlled 2-arm paired ablation** comparing **`ValueHead` (BCE-only)** against **`ValueHead` + Action-Conditioned Transition-JEPA + VICReg** (`P_phi(z_t, a_t) -> sg(z_{t+1}^{EMA})`) from identical initial weights, identical features, and identical batch schedules.
 

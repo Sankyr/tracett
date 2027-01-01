@@ -1,7 +1,7 @@
 # Experiment 13b: Reviewer Control Experiments (Unmasked Decoding & Step-Matched Track-B Transfer)
 
 **Date:** 2026-12-28  
-**Milestone:** Milestone 6, Phase 6.2b (addressing Critiques #1 and #2 in [`docs/REVIEW_CRITIQUES.md`](../REVIEW_CRITIQUES.md))  
+**Milestone:** Milestone 6, Phase 6.2b (addressing Critiques #1 and #2 in [`docs/archive/REVIEW_CRITIQUES.md`](../archive/REVIEW_CRITIQUES.md))  
 **Hardware:** Local NVIDIA RTX 2070 SUPER (8 GB VRAM, WSL2 Ubuntu 26.04)  
 **Checkpoints:**
 - Control 1 (Unmasked Decoding): `checkpoints/grpo_joint_ab_plain_12l_256d.pt` (`Plain 12l_256d`, `9.71M` params, `wit_policy="latest_1"`)

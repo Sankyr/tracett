@@ -1,4 +1,4 @@
-"""Static AST guardrail enforcing the downward-only Python dependency DAG (docs/REFACTOR_PLAN.md §3)."""
+"""Static AST guardrail enforcing the downward-only Python dependency DAG (docs/archive/REFACTOR_PLAN.md §3)."""
 
 from __future__ import annotations
 

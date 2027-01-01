@@ -14,7 +14,7 @@
 
 ## 1. Executive Summary
 
-To establish rigorous non-neural lower bounds on the **exact same `tracett_core.Session` verifier budgets (`B ∈ {16, 64, 256}`)** *and* **matched wall-clock time (`T ∈ {0.5s, 2.0s, 10.0s}` CPU vs. neural GPU latency)** (per [`REVIEW_CRITIQUES7.md`](../REVIEW_CRITIQUES7.md) §1), we evaluated three non-neural baselines across all four external/OOD suites (`n = 517` problems total):
+To establish rigorous non-neural lower bounds on the **exact same `tracett_core.Session` verifier budgets (`B ∈ {16, 64, 256}`)** *and* **matched wall-clock time (`T ∈ {0.5s, 2.0s, 10.0s}` CPU vs. neural GPU latency)** (per [`REVIEW_CRITIQUES7.md`](../archive/REVIEW_CRITIQUES7.md) §1), we evaluated three non-neural baselines across all four external/OOD suites (`n = 517` problems total):
 
 1. **Uniform Mask-Legal Random Search (`mask.rs` + Z3/Lean alone) solves ~0%:** **`0/52`** on `Souper 52`, **`0/180`** on `Track-A OOD 180`, **`7/105 (6.7%)`** on `Lean Extended 105` (`0` pure axioms), and **`23/180 (12.8%)`** on `Track-B OOD 180` (`p <= 4.9e-4` to `6.3e-30` vs. neural Arm B). This proves conclusively that the LL(2) logit mask + verifiers do zero solving by themselves.
 2. **Neural Arm B Decisively Beats Classical Synthesis on Compositional `Track-A OOD 180` — Even at Matched Wall-Clock:**

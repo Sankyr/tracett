@@ -1,7 +1,7 @@
 # Experiment 14: Mid-Branch `LEARN` Lemma Invention, Witness-Driven `EVAL` Probing, & External Benchmarks (`105` Lean 4 + `52` LLVM/Souper)
 
 **Date:** 2026-12-29  
-**Milestone:** Milestone 6, Phase 6.3 (addressing Critique #3 in [`docs/REVIEW_CRITIQUES.md`](../REVIEW_CRITIQUES.md) + Exp 13b powered follow-up)  
+**Milestone:** Milestone 6, Phase 6.3 (addressing Critique #3 in [`docs/archive/REVIEW_CRITIQUES.md`](../archive/REVIEW_CRITIQUES.md) + Exp 13b powered follow-up)  
 **Hardware:** Local NVIDIA RTX 2070 SUPER (8 GB VRAM, WSL2 Ubuntu 26.04)  
 **Checkpoints:**
 - `v2` Joint SFT: `checkpoints/sft_joint_ab_v2_plain_12l_256d.pt` (`Plain 12l_256d`, `9.71M` params, `4,608` steps / `8` epochs on `data/joint_ab_v2/`, `best_val_loss = 0.0190`, `46m 36s`, `2.38 GB` VRAM)

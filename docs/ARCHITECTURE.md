@@ -13,15 +13,13 @@ TraceTT/
 ├── pyproject.toml                      # Python package + maturin Rust extension config
 ├── docs/
 │   ├── ARCHITECTURE.md                 # You are here — file-by-file walkthrough & glossary
-│   ├── REPORT.md                       # Unified paper-style technical report (Exp 01–15)
-│   ├── REFACTOR_PLAN.md                # Layered architecture & dependency DAG specification
+│   ├── REPORT.md                       # Unified paper-style technical report (Exp 01–21c)
 │   ├── tracett_v11_spec.md             # Frozen v11 specification (252-token grammar & semantics)
-│   ├── REVIEW_CRITIQUES.md             # Methodological critiques & experimental responses
 │   ├── BACKLOG.md                      # Deferred design ideas & future ablations
 │   ├── figures/                        # Publication SVG figures generated from exp05–exp15 JSONs
-│   ├── experiments/                    # Individual experiment reports (01–15, 13b, 14b)
-│   ├── handoffs/                       # PROJECT_HANDOFF.md & MILESTONE5/6/7_HANDOFF.md
-│   └── archive/                        # Historical v2–v10 specs & reference model_template.py
+│   ├── experiments/                    # Individual experiment reports (01–21, 13b, 14b, 15b)
+│   ├── handoffs/                       # Active MILESTONE8/9_HANDOFF.md + archive/ (PROJECT & M5–M7)
+│   └── archive/                        # Historical v2–v10 specs, REFACTOR_PLAN.md, REVIEW_CRITIQUES*.md, & model_template.py
 ├── lean/                               # Pure Lean 4 core Track-B MetaM server (zero Mathlib)
 │   ├── lean-toolchain                  # Pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`)
 │   ├── lakefile.toml                   # Lake build config (`tracett-lean`, root = `TraceTT.Server`)
@@ -91,7 +89,8 @@ TraceTT/
 │       │       ├── firewall.py         # Single canonical `load_all_eval_exclusion_keys()` zero-contamination firewall
 │       │       ├── spec.py             # All 9 Spec Worked Examples (`6.1`–`6.9`)
 │       │       ├── lean_transfer.py    # 30 core + 105 extended real Lean 4 Init/miniF2F/Inv theorems
-│       │       └── souper.py           # 52 external LLVM InstCombine / Souper BV targets
+│       │       ├── souper.py           # 52 external LLVM InstCombine / Souper BV targets
+│       │       └── souper_520.py       # 520 stratified Souper `.opt` / LLVM IR benchmark & SSA frontend
 │       └── workbench/
 │           ├── __main__.py             # CLI entrypoint (`python -m tracett_lm.workbench`)
 │           ├── pretty.py               # General v11 S-expr pretty-printer & 3-zone snapshot parser
