@@ -12,7 +12,7 @@
 ```
 
 > **Deep Dives:**
-> - **Full Technical Report (Experiments 01–21):** [`docs/REPORT.md`](docs/REPORT.md)
+> - **Full Technical Report (Experiments 01–21c):** [`docs/REPORT.md`](docs/REPORT.md)
 > - **Codebase Walkthrough & Compiler/ML Glossary:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 > - **Frozen Language & Protocol Specification (v11):** [`docs/tracett_v11_spec.md`](docs/tracett_v11_spec.md)
 > - **Individual Experiment Reports:** [`docs/experiments/`](docs/experiments/) | **Future Ideas:** [`docs/BACKLOG.md`](docs/BACKLOG.md)
@@ -21,19 +21,19 @@
 
 ## Flagship Results (Single RTX 2070 SUPER, `wit_policy="latest_1"`)
 
-| Benchmark (`n`) | `9.71M` Plain `v2` GRPO (`B=256` Arm B) | `28.4M` Plain `v2` GRPO (`B=256` Arm B) | `10.87M` Looped `v2` GRPO (`B=256` Arm B) | **`10.87M` Looped `v3_self` GRPO (`B=256` Arm B)** | Key Verification / Statistical Highlight |
+| Benchmark (`n`) | `9.71M` Plain `v2` GRPO (`B=256` Arm B) | `28.4M` Plain `v2` GRPO (`B=256` Arm B) | `10.87M` Looped `v2` GRPO (`B=256` Arm B) | **`10.87M` Looped `v3_self` GRPO (`B=256` Arm B, post-21b/c)** | Key Verification / Statistical Highlight |
 |---|---:|---:|---:|---:|---|
 | **Track-A Frozen ID (`500`, greedy)** | `97.6%` (`488`) | `98.6%` (`493`) | `97.0%` (`485`) | **`99.0%` (`495/500`)** ★ | All-time record (`+13/-3`, `p = 0.0213` vs. `v2` Looped; `0.00% E_TERM`) |
 | **Track-A Disjoint Rung-1 (`140`, greedy)** | `80.0%` (`112`) | `79.3%` (`111`) | `75.0%` (`105`) | **`90.0%` (`126/140`)** ★ | `+22/-1` (`p = 5.72e-06`) vs. `v2` Looped; `+33/-0` vs. `v3` SFT |
-| **Track-A Frozen OOD (`180`)** | `43.3%` (`50.6%`) | `38.3%` (`48.9%`) | `43.9%` (`47.2%`) | **`85.6%` greedy / `90.0%` Arm B (`162/180`)** ★ | `162/162` live `EVAL`; crushes `28M v2` (`p=1.38e-16`) & Classical OE (`p=3.59e-43`) |
-| **LLVM / Souper BV (`52`)** | `19.2%` (`23.1%`) | `17.3%` (`23.1%`) | `21.2%` (`23.1%`) | **`40.4%` greedy / `53.8%` Arm B (`28/52`)** ★ | `souper_identity_algebra` `0/12 → 11/12`; `2.33×` over `v2` (`p=0.00040`); `43/52` hybrid union |
+| **Track-A Frozen OOD (`180`)** | `43.3%` (`50.6%`) | `38.3%` (`48.9%`) | `43.9%` (`47.2%`) | **`86.1%` greedy / `93.3%` Arm B (`168/180`)** ★ | `per_loop` (`0 dup_ban`, `0.61 GB`); crushes `28M v2` & Classical OE (`p < 1e-16`) |
+| **LLVM / Souper BV (`52`)** | `19.2%` (`23.1%`) | `17.3%` (`23.1%`) | `21.2%` (`23.1%`) | **`40.4%` greedy / `57.7%` Arm B (`29–30/52`)** ★ | `souper_identity_algebra` `0/12 → 11/12`; `2.5×` over `v2`; `43/52` hybrid union |
 | **Track-A Deep `k_fail = 4` (`200`, greedy)** | `97.5%` | **`99.0%` (`198`)** | — | **`97.0%` (`194/200`)** | `SFT→GRPO`: `172 → 194` (`+22/-0`, `p = 4.77e-07`, `0.0%` banned repeats) |
 | **Track-B Frozen ID (`500`, greedy)** | `94.8%` | **`96.2%` (`481`)** | — | `94.0%` (`470/500`) | `5/5` (`100%`) on Lean 4 Spec Worked Examples |
 | **Track-B Frozen OOD (`180`, greedy)** | `66.7%` | `66.7%` (`67.2%`) | **`73.9%` (`133`)** | `66.7%` (`120/180`) | `30/30` on `double_unfold_nat`, `len_concat_assoc`, `nested_add_zero`, `reach_3branch` |
-| **Real Lean 4 Extended (`105`, `0` pure ax)** | `46.7%` (`52.4%`) | `44.8%` (`53.3%`) | `47.6%` (`55.2%`) | **`60.0%` greedy / `65.7%` Arm B (`69/105`, `70/105` fallback bank)** ★ | **`58/89` pure `0`-ax**, beats `28M v2` (`p=0.0044`) & `Qwen3.5-9B` (`25/105`, `p=7e-8`), ties Classical BFS (`71/105`, `p=0.87`, **`89/105` union**) |
-| **Peak Eval VRAM (`Arm B`, `B=256`)** | `0.70–1.39 GB` | `1.59–2.97 GB` | `0.39–0.58 GB` | **`0.35–0.48 GB`** ★ | Weight-tied `looped_1p_4r_1c_384d` + `shared_last` KV cache (`4×` leaner than `28M`) |
-| **520 Souper/LLVM IR Peepholes ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md))** | — | — | — | **`41.9%` (`218/520`) Hybrid Router** ★ | `<100ms` OE → `v3_self` Arm B (`B=64`): `+10.0 pp` over OE `0.5s` (`p=5.9e-6`), **`218/218` Z3** + **`21/21` Lean `bv_decide` LRAT** |
-| **Zero-Axiom Kernel & Live `.lean` CLI ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md))** | — | — | — | **`0` external axioms (Track A & B)** ★ | `105/105` Lean gold + `65/105` `v3_self` (`8/8` `StateSpace.Inv`) + `14/16` live `.lean` files verified by `lean` CLI (`0` `smtAxiom` / `sorryAx`) |
+| **Real Lean 4 Extended (`105`, `0` axioms)** | `46.7%` (`52.4%`) | `44.8%` (`53.3%`) | `47.6%` (`55.2%`) | **`70.5%` greedy (`74/105`) / `76.2%` Arm B (`80/105`)** ★ | **`0` external axioms across all 80 solves** (`64/89` pure + `16/16` Inv/miniF2F); **`+9` above Classical BFS (`71/105`)** |
+| **Peak Eval VRAM (`Arm B`, `B=256`)** | `0.70–1.39 GB` | `1.59–2.97 GB` | `0.39–0.58 GB` | **`0.44 GB` (`shared_last` Lean) / `0.61 GB` (`per_loop` TA OOD)** ★ | Weight-tied `looped_1p_4r_1c_384d` (`3×–4×` leaner than `28M`) |
+| **520 Souper/LLVM IR Peepholes ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md), [21c](docs/REPORT.md#46-post-exp-21-kernelmask-hardening--paired-kv-cache-audit-exp-21b--exp-21c-zero-retraining))** | — | — | — | **`41.9%` (`218/520`) / `45.8%` (`238/520` `per_loop`) Hybrid** ★ | `<100ms` OE → `v3_self` Arm B (`B=64`): `cost_ge3_bithacks_ite` `77/120` (`64.2%`, `p=5.8e-11`), **`218/218` Z3** + **`21/21` Lean `bv_decide` LRAT** |
+| **Zero-Axiom Kernel & Live `.lean` CLI ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md))** | — | — | — | **`0` external axioms (Track A & B)** ★ | `105/105` Lean gold + `80/105` `v3_self` (`8/8` `StateSpace.Inv`, `8/8` `miniF2F`) + `14/16` live `.lean` files verified by `lean` CLI |
 
 ### Key Visual Findings
 
@@ -66,7 +66,7 @@
 (cd lean && lake build)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 2. Run the full verification suites (32 Rust kernel/soundness/Lean tests + 152 CPU Python tests)
+# 2. Run the full verification suites (36 Rust kernel/soundness/Lean tests + 169 CPU Python tests)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
@@ -83,14 +83,15 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 ### Training & Evaluation Entrypoints
 
 ```bash
-# Stage-1 Joint Track A+B SFT (presets: 8l_160d [3M], 12l_256d [9.71M], 16l_384d [28.4M])
-.venv/bin/python -m tracett_lm.train.sft --data-dir data/joint_ab_v2 --out checkpoints/sft_joint_ab_v2_plain_12l_256d.pt \
-  --arch 12l_256d --no-mudd --no-xsa --epochs 8 --batch-size 8 --grad-accum 2 --block-size 2048 --warmup-steps 350 --compile --device cuda
+# Stage-1 Joint Track A+B SFT (flagship: looped_1p_4r_1c_384d [10.87M]; Plain presets: 8l_160d [3M], 12l_256d [9.71M], 16l_384d [28.4M])
+.venv/bin/python -m tracett_lm.train.sft --data-dir data/joint_ab_v3_self --out checkpoints/sft_joint_ab_v3_self_looped_10m.pt \
+  --arch looped_1p_4r_1c_384d --no-mudd --no-xsa --grad-checkpoint --loop-choices 2,3,4 --loop-probs 0.2,0.2,0.6 \
+  --epochs 4 --batch-size 8 --grad-accum 2 --block-size 2048 --warmup-steps 350 --compile --device cuda
 
-# Stage-2 Joint Sign-Aware Rollback GRPO with Multi-BAN (1..4) Forced-Failure Seeding
-.venv/bin/python -m tracett_lm.train.grpo --sft-checkpoint checkpoints/sft_joint_ab_v2_plain_16l_384d.pt \
-  --out checkpoints/grpo_joint_ab_v2_plain_16l_384d.pt --rollback-mode sign_aware --curriculum joint_ab_ood \
-  --backend joint_ab --wit-policy latest_1 --forced-fail-prob 0.20 --max-forced-bans 4 --steps 60 --device cuda
+# Stage-2 Joint Sign-Aware Rollback GRPO with Multi-BAN (1..4) Forced-Failure Seeding & dup_ban Penalty
+.venv/bin/python -m tracett_lm.train.grpo --sft-checkpoint checkpoints/sft_joint_ab_v3_self_looped_10m.pt \
+  --out checkpoints/grpo_joint_ab_v3_self_looped_10m.pt --rollback-mode sign_aware --curriculum joint_ab_ood \
+  --backend joint_ab --wit-policy latest_1 --forced-fail-prob 0.20 --max-forced-bans 4 --dup-ban-penalty 0.12 --steps 180 --device cuda
 
 # Compute-Matched Test-Time Search (Best-of-N vs. BAN Escalation vs. BFS-Tree) & Scaling Matrix
 .venv/bin/python experiments/exp15_scaling_sweep.py eval_scaling --device cuda

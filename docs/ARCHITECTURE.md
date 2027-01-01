@@ -56,11 +56,11 @@ TraceTT/
 │   │   │   │   └── machine.rs          # 3-zone transactional search machine
 │   │   │   └── bin/diff_fuzz.rs        # 100K ground + 20K quantified differential fuzzer
 │   │   └── tests/
-│   │       ├── milestone1.rs           # Rust Track-A worked-example & mask invariant tests (12 tests)
+│   │       ├── milestone1.rs           # Rust Track-A worked-example & mask invariant tests (13 tests)
 │   │       ├── soundness_and_dos.rs    # Negative soundness, isolation, & anti-DoS gate (10 tests)
 │   │       └── milestone5_track_b.rs   # Rust Track-B Lean 4 gate (6.2/6.3/6.6/6.7/6.9, LEARN, WitPolicy; 13 tests)
 │   └── tracett-py/
-│       └── src/lib.rs                  # PyO3 Python bindings (`Session(backend=..., wit_policy=...)`, GIL-released)
+│       └── src/lib.rs                  # PyO3 Python bindings (`Session(backend, wit_policy, ban_blocking)`, cert exports)
 ├── python/
 │   └── tracett_lm/                     # Layered reusable ML, training, search, eval, & workbench library
 │       ├── tokens.py                   # Canonical v11 token-ID constants, predicates, & palette metadata
@@ -94,6 +94,7 @@ TraceTT/
 │       │   └── ban_mcts.py             # Arm D: Stationary Multi-Restart BAN-PUCT (zero stale cache reads)
 │       ├── eval/
 │       │   ├── metrics.py              # Exact Wilson CIs, paired McNemar's tests, & JSON helpers
+│       │   ├── audit.py                # Reusable post-eval failing-trace auditor (`audit_failing_traces`)
 │       │   ├── forced_recovery.py      # Forced-recovery problem construction & multi-failure depth scaling
 │       │   ├── runner.py               # Unified greedy/pass@k, 0-axiom, witness-EVAL, & latency audits
 │       │   └── benchmarks/
@@ -122,6 +123,15 @@ TraceTT/
 │   ├── exp13b_reviewer_controls.py     # Unmasked decoding & step-matched transfer controls
 │   ├── exp14_phase63_transfer.py       # Powered transfer, Joint v2 eval, & Exp 14b search/k4
 │   ├── exp15_scaling_sweep.py          # 3M->9.71M->28.4M scaling, 28M GRPO, & 28M search
+│   ├── exp15b_mask_hardening.py        # Mask hardening & Lean 105 baseline refresh
+│   ├── exp16_classical_baselines.py    # Classical OE+CEGIS, Track-B rule BFS, & random mask
+│   ├── exp17_llm_upper_bound.py        # Local Qwen3.5-4B/9B Pareto & 3-Zone vs. Flat-CoT
+│   ├── exp18_looped_depth.py           # 10.87M looped_1p_4r_1c_384d & adaptive R=2->8
+│   ├── exp19_value_ban_mcts.py         # ProcessValueHead, Transition-JEPA, & Arm D BAN-PUCT
+│   ├── exp20_v3_flywheel.py            # Pure from-scratch v3_self flywheel & lemma bank
+│   ├── exp21_v1_systems_and_zero_axiom.py # Souper 520 hybrid router, live .lean, & 0-ax certs
+│   ├── exp21b_kernel_and_mask_fixes.py # Lean TRY/constructor fix & Exact-BAN trie eval
+│   ├── exp21c_kv_cache_arm_b_audit.py  # Paired per_loop vs. shared_last Arm B ceiling audit
 │   └── make_figures.py                 # Zero-dependency SVG figure generator (`docs/figures/`)
 └── tests/
     ├── worked_examples/                # Python PyO3 replay tests (Track A: 6.1/6.4/6.5/6.8; Track B: 6.2/6.3/6.6/6.7/6.9)
@@ -186,12 +196,12 @@ In reverse—*before* the transformer samples its next byte—[`syntax/mask.rs`]
 
 ### Layer 3: Classical Oracles (`oracles/`)
 9. **[`oracles/fuzz.rs`](../crates/tracett-core/src/oracles/fuzz.rs):** Unfolds transparent definitions, eliminates defining equality premises `(Eq _ v expr)`, exhaustively enumerates domains `<= 2,048` or runs boundary-first deterministic sampling, returning `FAIL E_TEST WIT [...]` in microseconds on buggy candidates.
-10. **[`oracles/smt.rs`](../crates/tracett-core/src/oracles/smt.rs):** Sharing-preserving SMT-LIB2 encoder (`encode_smt_query` cleanly separated from `run_z3_check_and_model` for Phase 7.4 proof certification) calling `libz3.so` directly in-process via `libloading` with `(set-option :timeout ...)` and `(set-option :rlimit 1000000)` anti-hang guards and airtight `E_CONF` vs. `E_TEST` gating. Verified by **100,000 ground + 20,000 quantified differential fuzz tests** ([`bin/diff_fuzz.rs`](../crates/tracett-core/src/bin/diff_fuzz.rs)) with **0 discrepancies**.
+10. **[`oracles/smt.rs`](../crates/tracett-core/src/oracles/smt.rs) & [`oracles/smt_cert.rs`](../crates/tracett-core/src/oracles/smt_cert.rs):** Sharing-preserving SMT-LIB2 encoder (`encode_smt_query`) calling `libz3.so` directly in-process via `libloading` with `(set-option :timeout ...)` and `(set-option :rlimit 1000000)` anti-hang guards and airtight `E_CONF` vs. `E_TEST` gating, paired with proof-carrying Lean 4 `bv_decide`/`omega`/`grind` certificate export (`smt_cert.rs`) for `0`-axiom LRAT verification. Verified by **100,000 ground + 20,000 quantified differential fuzz tests** ([`bin/diff_fuzz.rs`](../crates/tracett-core/src/bin/diff_fuzz.rs)) with **0 discrepancies**.
 
 ### Layer 4: 3-Zone Runtime & Python Bindings (`runtime/` & `tracett-py`)
-11. **[`runtime/machine.rs`](../crates/tracett-core/src/runtime/machine.rs) & [`runtime/ban.rs`](../crates/tracett-core/src/runtime/ban.rs):** Unified transactional 3-zone search machine (`zone1` static problem spec, `zone2` append-only `LEARN` lemmas + root `BAN` tombstones, `zone3` active rollback stack storing `pre_state` snapshots) with `BACK @k` / 3-phase `BACK ?h`, diagnostic `BAN` compaction (`compact_to_surface`), `filter_wit()`, DFS hole focus, and configurable **`WitPolicy`** (`All` | `Latest(k)` | `None`).
+11. **[`runtime/machine.rs`](../crates/tracett-core/src/runtime/machine.rs), [`runtime/lean_dispatch.rs`](../crates/tracett-core/src/runtime/lean_dispatch.rs), & [`runtime/ban.rs`](../crates/tracett-core/src/runtime/ban.rs):** Unified transactional 3-zone search machine (`zone1` static problem spec, `zone2` append-only `LEARN` lemmas + root `BAN` tombstones, `zone3` active rollback stack storing `pre_state` snapshots) with `BACK @k` / 3-phase `BACK ?h`, diagnostic `BAN` compaction (`compact_to_surface`), `filter_wit()`, DFS hole focus, configurable **`WitPolicy`** (`All` | `Latest(k)` | `None`), and toggleable Exact-`BAN` prefix-trie blocking (`ban_blocking`).
 12. **[`runtime/backend.rs`](../crates/tracett-core/src/runtime/backend.rs):** `KernelBackend` trait + warm sharded `LeanWorkerPool` (default 4 workers, `13,080` tactic steps/sec in `1.24 GB` total RSS).
-13. **[`crates/tracett-py/src/lib.rs`](../crates/tracett-py/src/lib.rs):** Exposes `tracett_core.Session(backend="track_a"|"lean", wit_policy="all"|"latest_1"|"none")` with GIL-released stepping.
+13. **[`crates/tracett-py/src/lib.rs`](../crates/tracett-py/src/lib.rs):** Exposes `tracett_core.Session(backend="track_a"|"lean", wit_policy="all"|"latest_1"|"none", ban_blocking=True)` with GIL-released stepping and `export_lean_proof()` / `export_smt_scripts()` / `export_lean_bv_certificates()`.
 
 ---
 
@@ -199,9 +209,9 @@ In reverse—*before* the transformer samples its next byte—[`syntax/mask.rs`]
 
 - **[`lean/TraceTT/Prelude.lean`](../lean/TraceTT/Prelude.lean):** Zero-Mathlib closed v11 standard library (`leanprover/lean4:v4.37.1`) defining `Nat`/`Int`/`BV`/`List`/`Bool`/`Reach`/`Inv`/`Eqv`/`map`/`fold`, `Decidable` order instances, `noConfusion` discrimination/injectivity helpers, and tracked `smtAxiom`.
 - **[`lean/TraceTT/Codec.lean`](../lean/TraceTT/Codec.lean):** S-expression tokenizer/parser (`STerm`, `lexV11`, `parseSTermAt`) and canonical Lean `Expr → v11` printer (`printExprV11`).
-- **[`lean/TraceTT/Elaborate.lean`](../lean/TraceTT/Elaborate.lean):** `SessionState`/`HoleEntry`/`LemmaEntry`, beta-iota normalization preserving user `L*` & stdlib macros, and surface-to-Lean elaboration (`elabSTerm`).
-- **[`lean/TraceTT/Tactics.lean`](../lean/TraceTT/Tactics.lean):** Full Track-B tactic execution (`INTRO`/`IND`/`TRY`/`RW`/`UNFOLD`/`elim`/`subst`/transparent `Iff`), zero-axiom `Declaration.thmDecl` mid-branch `LEARN` theorems, and full Lean 4 kernel certification (`withoutModifyingEnv (addDecl decl)`) on `QED`.
-- **[`lean/TraceTT/OracleBridge.lean`](../lean/TraceTT/OracleBridge.lean):** Hybrid `QUERY_GOAL`/`ACCEPT_ORACLE*` bridge to Rust's `oracles/smt.rs` & `fuzz.rs`, isolating `TraceTT.smtAxiom` emission in a single `mkOracleProofTerm` helper for Phase 7.4 `omega`/`bv_decide` replacement.
+- **[`lean/TraceTT/Elaborate.lean`](../lean/TraceTT/Elaborate.lean):** `SessionState`/`HoleEntry`/`LemmaEntry`, beta-iota normalization preserving user `L*` & stdlib macros, and sound surface-to-Lean elaboration (`elabSTerm` + `verifyExprType` on constructors/eliminators).
+- **[`lean/TraceTT/Tactics.lean`](../lean/TraceTT/Tactics.lean):** Full Track-B tactic execution (`INTRO`/`IND`/`TRY`/`RW`/`UNFOLD`/`elim`/`subst`/transparent `Iff`) with `Lean.Meta.check` validation on `TRY`/`LEARN`, zero-axiom `Declaration.thmDecl` mid-branch `LEARN` theorems, and full Lean 4 kernel certification (`withoutModifyingEnv (addDecl decl)`) on `QED`.
+- **[`lean/TraceTT/OracleBridge.lean`](../lean/TraceTT/OracleBridge.lean):** Proof-producing Track-B `O_SMT` & `EXPORT_PROOF` bridge (`QUERY_GOAL`/`ACCEPT_ORACLE*`), discharging oracle-verified goals through Lean 4's native `omega` / `grind` / `bv_decide` tactics so Track-B `QED` proofs carry strictly **`0` external axioms** across all families.
 - **[`lean/TraceTT/Server.lean`](../lean/TraceTT/Server.lean):** Thin persistent multi-session `MetaM` stdio RPC server (`root = "TraceTT.Server"`) with O(1) `MetavarContext` `SAVE`/`RESTORE` and `withCurrHeartbeats`.
 
 ---
@@ -210,19 +220,19 @@ In reverse—*before* the transformer samples its next byte—[`syntax/mask.rs`]
 
 Python modules enforce a strict **downward-only dependency DAG** (verified by [`tests/lm/test_import_dag.py`](../tests/lm/test_import_dag.py)): `model/`, `data/`, `train/`, and `eval/benchmarks/` never import from `workbench/`, `bridges/`, `baselines/`, or `experiments/`.
 
-1. **Tokens & Model ([`tokens.py`](../python/tracett_lm/tokens.py), [`model/transformer.py`](../python/tracett_lm/model/transformer.py), [`model/optim.py`](../python/tracett_lm/model/optim.py), [`model/checkpoint.py`](../python/tracett_lm/model/checkpoint.py)):**
-   - Pre-norm decoder-only transformer over the 256-token 1-byte vocab (`< 0.7%` embedding params) with fp32-variance `RMSNorm`, per-head `QK-Norm`, `RoPE`, `SwiGLU`, `forward_hidden(...)` seam, document-packed block-diagonal causal attention (`build_doc_positions_and_mask`), exact incremental KV-caching, and toggleable `MUDD` + `XSA` (`Plain` `--no-mudd --no-xsa` is the flagship default).
-   - Scaling presets: `8l_160d` (`2.95M`), `12l_256d` (`9.71M`), `16l_384d` (`28.42M`), plus `8l_320d` (`10.4M`) and `tiny_test` (`101K`).
-   - Hybrid **`FastMuon` + `AdamW`** optimizer with WSD LR schedule and Muon momentum warmup (`0.85 → 0.95`).
-2. **Procedural Datagen & Stage-1 SFT ([`data/segmenter.py`](../python/tracett_lm/data/segmenter.py), [`data/track_a.py`](../python/tracett_lm/data/track_a.py), [`data/track_b.py`](../python/tracett_lm/data/track_b.py), [`data/joint.py`](../python/tracett_lm/data/joint.py), [`train/sft.py`](../python/tracett_lm/train/sft.py)):**
-   - Generates kernel-verified, 100% mask-legal clean + mistake-recovery traces across Track A and Track B, guarded by [`eval/benchmarks/firewall.py`](../python/tracett_lm/eval/benchmarks/firewall.py) (`load_all_eval_exclusion_keys()`).
+1. **Tokens, Session, & Model ([`tokens.py`](../python/tracett_lm/tokens.py), [`session.py`](../python/tracett_lm/session.py), [`model/transformer.py`](../python/tracett_lm/model/transformer.py), [`model/decode.py`](../python/tracett_lm/model/decode.py), [`model/value_head.py`](../python/tracett_lm/model/value_head.py), [`model/jepa.py`](../python/tracett_lm/model/jepa.py), [`model/optim.py`](../python/tracett_lm/model/optim.py), [`model/checkpoint.py`](../python/tracett_lm/model/checkpoint.py)):**
+   - Pre-norm decoder-only transformer over the 256-token 1-byte vocab (`< 0.7%` embedding params) with fp32-variance `RMSNorm`, per-head `QK-Norm`, `RoPE`, `SwiGLU`, `forward_hidden(...)` seam, `forward_loop_trajectory(...)` mechanistic probe hook, document-packed block-diagonal causal attention (`build_doc_positions_and_mask`), exact incremental KV-caching (`per_loop` / `shared_last`, routed via `default_kv_cache_mode`), and toggleable `MUDD` + `XSA` (`Plain` `--no-mudd --no-xsa` is the flagship default).
+   - Presets: flagship weight-tied recurrent-depth **`looped_1p_4r_1c_384d` (`10.87M`)**, `Plain` scaling presets `8l_160d` (`2.95M`), `12l_256d` (`9.71M`), `16l_384d` (`28.42M`), plus `8l_320d` (`10.4M`), `looped_tiny_test`, and `tiny_test` (`101K`).
+   - Auxiliary **`ProcessValueHead`** (`66.7K` params) for `V(snapshot)` scoring, optional `ActionConditionedJEPA`, and hybrid **`FastMuon` + `AdamW`** optimizer with WSD LR schedule and Muon momentum warmup (`0.85 → 0.95`).
+2. **Procedural Datagen, Lemma Bank, & Stage-1 SFT ([`data/segmenter.py`](../python/tracett_lm/data/segmenter.py), [`data/track_a/`](../python/tracett_lm/data/track_a/), [`data/track_b/`](../python/tracett_lm/data/track_b/), [`data/joint.py`](../python/tracett_lm/data/joint.py), [`data/lemma_bank.py`](../python/tracett_lm/data/lemma_bank.py), [`data/harvest.py`](../python/tracett_lm/data/harvest.py), [`train/sft.py`](../python/tracett_lm/train/sft.py)):**
+   - Generates kernel-verified, 100% mask-legal clean + mistake-recovery traces across Track A and Track B, harvests pure from-scratch verified `v3_self` trajectories, maintains the persistent `0`-axiom `VerifiedLemmaBank`, and guards every generator via [`eval/benchmarks/firewall.py`](../python/tracett_lm/eval/benchmarks/firewall.py) (`load_all_eval_exclusion_keys()`, including `Souper 520`).
    - Applies exact **mutation-boundary prefix-deduplicated loss masking** (`0.0` on framing, Zone 1, replies, rolled-back attempts, and already-trained surviving prefixes) and Worst-Fit Decreasing bin-packing (`98.6%` efficiency at `block_size = 2048`).
-3. **Stage-2 Sign-Aware Rollback GRPO ([`train/rollouts.py`](../python/tracett_lm/train/rollouts.py), [`train/curricula.py`](../python/tracett_lm/train/curricula.py), [`train/grpo.py`](../python/tracett_lm/train/grpo.py)):**
-   - Batched left-padded KV-cached rollouts recording exact per-turn packed 32-byte masks & sampling log-probs (`|new_lp - old_lp| < 1e-4`), 6-role `ActionRole` attribution, sign-aware credit assignment preventing `BACK` collapse, Schulman k3 KL regularization, domain-aware oracle gating, alternating 1:1 Track-A/Track-B `JointABGradualOODCurriculum` with AZR frontier replay, and `1–4` tombstone forced-failure seeding.
-4. **Test-Time Verifier Search ([`search/types.py`](../python/tracett_lm/search/types.py), [`search/decode.py`](../python/tracett_lm/search/decode.py), [`search/best_of_n.py`](../python/tracett_lm/search/best_of_n.py), [`search/ban_escalation.py`](../python/tracett_lm/search/ban_escalation.py), [`search/bfs_tree.py`](../python/tracett_lm/search/bfs_tree.py)):**
-   - Three compute-matched GPU-batched search algorithms (`B ∈ {16, 64, 256}`): **Arm A (`Best-of-N`)**, **Arm B (`BAN` Escalation)** carrying Zone-2 tombstones across attempts under `wit_policy="latest_1"`, and **Arm C (`BFS-Tree`)** verifier-pruned log-prob-guided best-first tree search, with strict surviving Zone-2 `LEARN` accounting (`has_surviving_zone2_learn`).
-5. **Evaluation & Interactive Workbench ([`eval/`](../python/tracett_lm/eval/), [`workbench/`](../python/tracett_lm/workbench/), [`experiments/`](../experiments/)):**
-   - Unified statistical metrics (`wilson_ci`, `mcnemar_exact`), failing-trace auditor (`eval/audit.py`), evaluation runners, frozen external benchmarks (`spec.py`, `lean_transfer.py`, `souper.py`, `souper_520.py`), zero-dependency local HTTP workbench (`http://127.0.0.1:8765`, static HTML/CSS/JS assets with looped `R`/KV-cache controls, `ProcessValueHead` + Arm D, classical & hybrid router baselines, Souper/LLVM IR & raw `.lean` import, `VerifiedLemmaBank` drawer, and zero-axiom Lean 4 / `bv_decide` / SMT-LIB2 certificate export + `lean` CLI check), and top-level runnable experiment drivers (`experiments/exp05..exp21*.py`, `experiments/make_figures.py`).
+3. **Stage-2 Sign-Aware Rollback GRPO ([`train/rollouts.py`](../python/tracett_lm/train/rollouts.py), [`train/curricula.py`](../python/tracett_lm/train/curricula.py), [`train/grpo.py`](../python/tracett_lm/train/grpo.py), [`train/value_trainer.py`](../python/tracett_lm/train/value_trainer.py)):**
+   - Batched left-padded KV-cached rollouts recording exact per-turn packed 32-byte masks & sampling log-probs (`|new_lp - old_lp| < 1e-4`), 6-role `ActionRole` attribution, sign-aware credit assignment preventing `BACK` collapse, explicit `dup_ban_penalty`, Schulman k3 KL regularization, domain-aware oracle gating, alternating 1:1 Track-A/Track-B `JointABGradualOODCurriculum` with AZR frontier replay, and `1–4` tombstone forced-failure seeding.
+4. **Test-Time Verifier Search ([`search/types.py`](../python/tracett_lm/search/types.py), [`search/decode.py`](../python/tracett_lm/search/decode.py), [`search/best_of_n.py`](../python/tracett_lm/search/best_of_n.py), [`search/ban_escalation.py`](../python/tracett_lm/search/ban_escalation.py), [`search/bfs_tree.py`](../python/tracett_lm/search/bfs_tree.py), [`search/ban_mcts.py`](../python/tracett_lm/search/ban_mcts.py)):**
+   - Four compute-matched GPU-batched search algorithms (`B ∈ {16, 64, 256}`): **Arm A (`Best-of-N`)**, **Arm B (`BAN` Escalation)** carrying Zone-2 tombstones across attempts under `wit_policy="latest_1"` with adaptive `R = 2→6`, **Arm C (`BFS-Tree`)** verifier-pruned log-prob-guided best-first tree search, and **Arm D (`ban_mcts.py`)** Stationary Multi-Restart Value-Guided `BAN`-PUCT (`0` stale cache reads), with strict surviving Zone-2 `LEARN` accounting (`has_surviving_zone2_learn`).
+5. **Evaluation, Baselines, Bridges, & Interactive Workbench ([`eval/`](../python/tracett_lm/eval/), [`baselines/`](../python/tracett_lm/baselines/), [`bridges/`](../python/tracett_lm/bridges/), [`workbench/`](../python/tracett_lm/workbench/), [`experiments/`](../experiments/)):**
+   - Unified statistical metrics (`wilson_ci`, `mcnemar_exact`), failing-trace auditor (`eval/audit.py`), evaluation runners, frozen external benchmarks (`spec.py`, `lean_transfer.py`, `souper.py`, `souper_520.py`), classical & local LLM baselines (`classical.py`, `llm_harness.py`), real-world Souper/LLVM IR & live `.lean` CLI bridges (`llvm_souper.py`, `lean_io.py`), zero-dependency local HTTP workbench (`http://127.0.0.1:8765`, static HTML/CSS/JS assets with looped `R`/KV-cache controls, `ProcessValueHead` + Arm D, classical & hybrid router baselines, Souper/LLVM IR & raw `.lean` import, `VerifiedLemmaBank` drawer, and zero-axiom Lean 4 / `bv_decide` / SMT-LIB2 certificate export + `lean` CLI check), and top-level runnable experiment drivers (`experiments/exp05..exp21c*.py`, `experiments/make_figures.py`).
 
 ---
 
