@@ -144,6 +144,17 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         self._send_json(state.get_sft_segments())
                     return
 
+                if path == "/api/session/certificates":
+                    with state._lock:
+                        self._send_json(state.export_certificates())
+                    return
+
+                if path == "/api/lemmas":
+                    top_k = int(qs.get("top_k", ["4"])[0])
+                    with state._lock:
+                        self._send_json(state.get_lemma_bank_info(top_k=top_k))
+                    return
+
                 self._send_json({"error": f"Not found: {path}"}, status=HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -162,6 +173,8 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             family=body.get("family") or None,
                             random_pick=bool(body.get("random", False)),
                             setup_cmds=body.get("setup_cmds"),
+                            source_text=body.get("source_text") or body.get("souper_text") or body.get("lean_source"),
+                            cost_bound=body.get("cost_bound"),
                             title=body.get("title"),
                             backend=body.get("backend") or None,
                             wit_policy=body.get("wit_policy") or None,
@@ -170,6 +183,21 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             non_mutating_cap=body.get("non_mutating_cap"),
                             ban_blocking=body.get("ban_blocking"),
                             seed=body.get("seed"),
+                        )
+                        self._send_json(res)
+                        return
+
+                    if path == "/api/lemmas/inject":
+                        res = state.inject_lemmas(
+                            lemma_names=body.get("lemmas") or None,
+                            top_k=int(body.get("top_k", 4)),
+                        )
+                        self._send_json(res)
+                        return
+
+                    if path == "/api/session/verify_lean_cli":
+                        res = state.verify_exported_lean_cli(
+                            timeout_s=float(body.get("timeout_s", 30.0)),
                         )
                         self._send_json(res)
                         return
@@ -335,7 +363,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                     if path == "/api/model/search":
                         strategy = str(body.get("strategy", "ban_escalation"))
                         ckpt = body.get("checkpoint") or None
-                        if strategy not in ("classical_solver", "random_mask") and not ckpt:
+                        if strategy not in ("classical_solver", "hybrid_router", "random_mask") and not ckpt:
                             raise ValueError("Select a checkpoint first")
                         nl_raw = body.get("num_loops")
                         pbl_raw = body.get("num_loops_post_ban")
@@ -356,6 +384,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             value_head=body.get("value_head") or None,
                             restart_budget=int(body.get("restart_budget", 48)),
                             c_puct=float(body.get("c_puct", 1.25)),
+                            fallback_lemma_bank=bool(body.get("fallback_lemma_bank", False)),
                         )
                         self._send_json(res)
                         return

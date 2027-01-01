@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import random
 import re
+import shutil
 import sys
 import threading
 import time
@@ -22,6 +23,15 @@ from tracett_lm.baselines.classical import (
     run_classical_track_b_bfs,
     run_random_mask_search,
 )
+from tracett_lm.bridges.lean_io import lean_to_tracett
+from tracett_lm.bridges.llvm_souper import (
+    certify_lean_bv_certificate,
+    parse_llvm_ir_snippet,
+    parse_souper_opt,
+    solve_souper_classical_fast,
+    souper_to_tracett,
+)
+from tracett_lm.data.lemma_bank import VerifiedLemmaBank
 from tracett_lm.data.segmenter import extract_sft_segments, strip_wit_from_tokens
 from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
 from tracett_lm.eval.forced_recovery import build_forced_recovery_problems
@@ -788,6 +798,8 @@ class WorkbenchState:
     model_manager: ModelManager | None = None
     value_head_manager: ValueHeadManager | None = None
     _datasets_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    _lemma_bank: VerifiedLemmaBank | None = None
+    _lemma_bank_source: str = "core_seeds"
     _gen_counter: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -796,6 +808,127 @@ class WorkbenchState:
         self.model_manager = ModelManager(checkpoints_dir=ckpt_dir)
         self.value_head_manager = ValueHeadManager(checkpoints_dir=ckpt_dir)
         self.load_problem(SPEC_WORKED_EXAMPLES[0])
+
+    def _get_lemma_bank(self) -> tuple[VerifiedLemmaBank, str]:
+        if self._lemma_bank is None:
+            bank_path = self.root_dir / "data" / "lemma_bank_v3.jsonl"
+            if bank_path.exists():
+                try:
+                    self._lemma_bank = VerifiedLemmaBank.load(bank_path, reverify=False)
+                    self._lemma_bank_source = str(bank_path.relative_to(self.root_dir))
+                except Exception:
+                    self._lemma_bank = VerifiedLemmaBank.with_core_seeds(verify=False)
+                    self._lemma_bank_source = "core_seeds"
+            else:
+                self._lemma_bank = VerifiedLemmaBank.with_core_seeds(verify=False)
+                self._lemma_bank_source = "core_seeds"
+        return self._lemma_bank, self._lemma_bank_source
+
+    def get_lemma_bank_info(self, *, top_k: int = 4) -> dict[str, Any]:
+        """Return persistent 0-axiom lemma bank entries + top-k AST-overlap matches for the active problem."""
+        bank, src = self._get_lemma_bank()
+        k_lim = max(1, min(16, int(top_k)))
+        setup_cmds = list(self.problem.get("setup_cmds") or [])
+
+        def _fmt_lemma(lem: Any, score: float | None = None) -> dict[str, Any]:
+            row = {
+                "name": lem.name,
+                "domain": lem.domain,
+                "prop_type": lem.prop_type,
+                "prop_human": pretty_print_term(_parse_single_expr(lem.prop_type), []),
+                "source": lem.source,
+                "tags": list(lem.tags),
+                "tracked_axiom_count": int(lem.tracked_axiom_count),
+            }
+            if score is not None:
+                row["score"] = round(float(score), 4)
+            return row
+
+        retrieved_rows: list[dict[str, Any]] = []
+        if self.backend == "lean" and setup_cmds:
+            for lem, sc in bank.retrieve(setup_cmds, top_k=k_lim):
+                retrieved_rows.append(_fmt_lemma(lem, score=sc))
+
+        return {
+            "source": src,
+            "backend": self.backend,
+            "total_lemmas": len(bank),
+            "retrieved": retrieved_rows,
+            "lemmas": [_fmt_lemma(lem) for lem in bank.lemmas],
+        }
+
+    def inject_lemmas(
+        self,
+        lemma_names: list[str] | None = None,
+        *,
+        top_k: int = 4,
+    ) -> dict[str, Any]:
+        """Reload the active Lean problem with selected (or top-k retrieved) 0-axiom lemmas in Zone 1."""
+        if self.backend != "lean":
+            raise ValueError("VerifiedLemmaBank injection is only supported on Track B (Lean 4) sessions.")
+        bank, _ = self._get_lemma_bank()
+        setup_cmds = list(self.problem.get("setup_cmds") or [])
+        if not setup_cmds:
+            raise ValueError("No Lean problem loaded.")
+
+        if lemma_names:
+            wanted = {str(nm) for nm in lemma_names}
+            chosen = [lem for lem in bank.lemmas if lem.name in wanted]
+            if not chosen:
+                raise ValueError(f"No matching lemmas found in bank for: {sorted(wanted)}")
+            used_ids: set[int] = set()
+            pre_goal: list[str] = []
+            goal_tail: list[str] = []
+            saw_goal = False
+            for cmd in setup_cmds:
+                m = re.match(r"^LEARN\s+L(\d+)\b", cmd.strip())
+                if m:
+                    used_ids.add(int(m.group(1)))
+                if cmd.strip().startswith("GOAL ") or saw_goal:
+                    saw_goal = True
+                    goal_tail.append(cmd)
+                else:
+                    pre_goal.append(cmd)
+            injected_cmds: list[str] = []
+            injected_meta: list[dict[str, Any]] = []
+            next_lid = 0
+            for lem in chosen:
+                while next_lid in used_ids:
+                    next_lid += 1
+                if next_lid >= 16:
+                    break
+                lname = f"L{next_lid}"
+                used_ids.add(next_lid)
+                injected_cmds.append(f"LEARN {lname} : {lem.prop_type} := {lem.proof_term}")
+                injected_meta.append({"binding": lname, "name": lem.name, "domain": lem.domain, "score": None})
+            aug_setup = pre_goal + injected_cmds + goal_tail
+            # Strictly verify augmented setup in Lean with 0 axioms
+            check_sess = make_session(aug_setup, backend="lean", check_setup=True)
+            if check_sess.tracked_axiom_count != 0:
+                raise ValueError("Selected lemmas violated strict 0-axiom verification.")
+        else:
+            aug_setup, bindings = bank.inject_lemmas_into_setup(
+                setup_cmds,
+                top_k=max(1, min(8, int(top_k))),
+                verify=True,
+            )
+            injected_meta = [
+                {"binding": lname, "name": lem.name, "domain": lem.domain, "score": round(float(sc), 4)}
+                for lname, lem, sc in bindings
+            ]
+
+        if not injected_meta:
+            return {"injected": [], "state": self.get_state()}
+
+        new_prob = {
+            **self.problem,
+            "setup_cmds": aug_setup,
+        }
+        new_state = self.load_problem(new_prob, backend="lean")
+        names_str = ", ".join(f"{m['binding']}={m['name']}" for m in injected_meta)
+        self.last_event["title"] = f"Injected {len(injected_meta)} Verified 0-Axiom Lemma(s) into Zone 1"
+        self.last_event["detail"] = f"Added {names_str} via VerifiedLemmaBank (strict 0-axiom verified)."
+        return {"injected": injected_meta, "state": self.get_state()}
 
     def _load_dataset_source(self, key: str) -> list[dict[str, Any]]:
         return _catalog_load_dataset_source(self.root_dir, key, cache=self._datasets_cache)
@@ -834,6 +967,8 @@ class WorkbenchState:
         family: str | None = None,
         random_pick: bool = False,
         setup_cmds: list[str] | None = None,
+        source_text: str | None = None,
+        cost_bound: int | None = None,
         title: str | None = None,
         backend: str | None = None,
         wit_policy: str | None = None,
@@ -853,6 +988,51 @@ class WorkbenchState:
         if source == "spec":
             match = next((ex for ex in SPEC_WORKED_EXAMPLES if ex["id"] == problem_id), SPEC_WORKED_EXAMPLES[0])
             return self.load_problem(match, backend=backend, **sess_kwargs)
+
+        if source == "import_souper":
+            raw_txt = (source_text or "").strip()
+            if not raw_txt:
+                raise ValueError("Provide a Souper `.opt` block or single-block LLVM IR `define` snippet.")
+            if re.search(r"\bdefine\s+i\d+\s+@", raw_txt):
+                ir = parse_llvm_ir_snippet(raw_txt)
+                kind_label = "LLVM IR"
+            else:
+                ir = parse_souper_opt(raw_txt)
+                kind_label = "Souper .opt"
+            eff_cb = max(1, min(12, int(cost_bound))) if cost_bound not in (None, "") else 5
+            cmds = souper_to_tracett(ir, cost_bound=eff_cb)
+            return self.load_problem(
+                {
+                    "id": "import_souper",
+                    "title": title or f"Imported {kind_label} (cost < {eff_cb})",
+                    "family": "imported_souper",
+                    "backend": "track_a",
+                    "description": f"Translated from {kind_label} ({len(ir.vars)} input(s), out=i{ir.root_width}, cost_bound={eff_cb}).",
+                    "setup_cmds": cmds,
+                    "walkthrough": [],
+                },
+                backend="track_a",
+                **sess_kwargs,
+            )
+
+        if source == "import_lean":
+            raw_txt = (source_text or "").strip()
+            if not raw_txt:
+                raise ValueError("Provide a Mathlib-free Lean 4 `theorem` / `def` snippet.")
+            parsed = lean_to_tracett(raw_txt)
+            return self.load_problem(
+                {
+                    "id": f"import_lean_{parsed.name}",
+                    "title": title or f"Imported Lean 4: {parsed.name}",
+                    "family": "imported_lean",
+                    "backend": "lean",
+                    "description": f"Translated from raw Lean 4 source (`{parsed.name}`) into clean Zone-1 TraceTT v11.",
+                    "setup_cmds": list(parsed.setup_cmds),
+                    "walkthrough": [],
+                },
+                backend="lean",
+                **sess_kwargs,
+            )
 
         if source == "custom":
             cmds = [c.strip() for c in (setup_cmds or []) if c.strip()]
@@ -1122,6 +1302,66 @@ class WorkbenchState:
             "turn_log": list(self.turn_log),
         }
 
+    def export_certificates(self) -> dict[str, Any]:
+        """Export zero-axiom Lean 4 proof / `bv_decide` certificates and SMT-LIB2 scripts after QED."""
+        if not self.session.succeeded:
+            raise ValueError("Reach QED (succeeded=True) before exporting proof-carrying certificates.")
+        axioms, lean_code = self.session.export_lean_proof()
+        smt_scripts = list(self.session.export_smt_scripts())
+        bv_certs = list(self.session.export_lean_bv_certificates())
+        ax_cnt = int(self.session.tracked_axiom_count)
+        ax_list = list(axioms)
+        if self.backend == "lean":
+            zero_untrusted = (
+                ax_cnt == 0
+                and "sorryAx" not in ax_list
+                and "TraceTT.smtAxiom" not in ax_list
+            )
+        else:
+            # On Track A, `tracked_axiom_count` counts Rust Z3 `O_SMT` calls, each discharged into
+            # a standalone zero-axiom Lean 4 `bv_decide` LRAT certificate in `bv_certificates`.
+            zero_untrusted = (
+                (ax_cnt == 0 or len(bv_certs) >= ax_cnt)
+                and "sorryAx" not in ax_list
+                and "TraceTT.smtAxiom" not in ax_list
+            )
+        return {
+            "problem_id": self.problem.get("id", ""),
+            "title": self.problem.get("title", ""),
+            "backend": self.backend,
+            "tracked_axiom_count": ax_cnt,
+            "zero_untrusted_axioms": zero_untrusted,
+            "lean_proof": {
+                "axioms": ax_list,
+                "lean_code": lean_code,
+            },
+            "smt_scripts": smt_scripts,
+            "bv_certificates": bv_certs,
+        }
+
+    def verify_exported_lean_cli(self, *, timeout_s: float = 30.0) -> dict[str, Any]:
+        """Independently check the exported standalone `.lean` proof/certificate via the `lean` CLI."""
+        certs = self.export_certificates()
+        elan_lean = Path.home() / ".elan" / "bin" / "lean"
+        lean_exe = str(elan_lean) if elan_lean.exists() else shutil.which("lean")
+        if not lean_exe:
+            return {
+                "available": False,
+                "certified": False,
+                "zero_untrusted_axioms": False,
+                "axioms": [],
+                "elapsed_s": 0.0,
+                "error": "Lean 4 CLI (`lean`) is not installed or not found under ~/.elan/bin/lean.",
+            }
+        lean_code = certs["lean_proof"]["lean_code"]
+        res = certify_lean_bv_certificate(lean_code, timeout_s=float(timeout_s), lean_bin=lean_exe)
+        return {
+            "available": True,
+            "backend": self.backend,
+            "tracked_axiom_count": certs["tracked_axiom_count"],
+            **res,
+        }
+
     def get_sft_segments(self) -> dict[str, Any]:
         """Extract Stage-1 SFT segments & per-token loss weights once the session reaches QED."""
         if not self.session.succeeded:
@@ -1184,8 +1424,9 @@ class WorkbenchState:
         value_head: str | None = None,
         restart_budget: int = 48,
         c_puct: float = 1.25,
+        fallback_lemma_bank: bool = False,
     ) -> dict[str, Any]:
-        """Run a neural (Arms A/B/C/D) or non-neural (classical / random_mask) search and replay if solved."""
+        """Run a neural (Arms A/B/C/D), hybrid_router, or non-neural (classical / random_mask) search and replay if solved."""
         assert self.model_manager is not None
         assert self.value_head_manager is not None
         valid_strategies = (
@@ -1194,12 +1435,16 @@ class WorkbenchState:
             "bfs_tree",
             "ban_mcts",
             "classical_solver",
+            "hybrid_router",
             "random_mask",
         )
         if strategy not in valid_strategies:
             raise ValueError(
                 f"Unknown search strategy {strategy!r} (expected one of {', '.join(valid_strategies)})."
             )
+        if strategy == "hybrid_router" and self.backend != "track_a":
+            raise ValueError("Hybrid Router (<100ms Classical OE -> Arm B) is only supported on Track A sessions.")
+
         eff_budget = max(4, min(512, int(budget)))
         eff_branch = max(2, min(8, int(branch_factor)))
         eff_max_turns = max(4, min(32, int(max_turns)))
@@ -1209,12 +1454,12 @@ class WorkbenchState:
         eff_restart_budget = max(4, min(256, int(restart_budget)))
         eff_c_puct = max(0.05, min(10.0, float(c_puct)))
 
-        prob = {
+        base_prob = {
             "id": str(self.problem.get("id") or "workbench"),
             "family": str(self.problem.get("family") or "custom"),
             "setup_cmds": list(self.problem.get("setup_cmds") or []),
         }
-        if not prob["setup_cmds"]:
+        if not base_prob["setup_cmds"]:
             raise ValueError("No problem loaded to search.")
 
         is_non_neural = strategy in ("classical_solver", "random_mask")
@@ -1224,8 +1469,9 @@ class WorkbenchState:
         eff_post_ban_loops: int | None = None
         eff_kv_mode: str | None = None
         vh_used_name: str | None = None
+        vh = None
 
-        if not is_non_neural:
+        if not is_non_neural and strategy != "hybrid_router":
             if not ckpt_name:
                 raise ValueError("Select a checkpoint first")
             model = self.model_manager.ensure_loaded(ckpt_name, device=device)
@@ -1250,64 +1496,8 @@ class WorkbenchState:
                     backend=self.backend,
                     is_looped=True,
                 )
-
-        t0 = time.time()
-        if strategy == "best_of_n":
-            if eff_budget <= 16:
-                k_ladder: tuple[int, ...] = (1, 4)
-            elif eff_budget <= 64:
-                k_ladder = (1, 4, 16)
-            else:
-                k_ladder = (1, 4, 16, 64)
-            rep = _resolve_search_fn("run_arm_a_best_of_n", run_arm_a_best_of_n)(
-                model,
-                [prob],
-                backend=self.backend,
-                wit_policy=eff_wit,
-                k_ladder=k_ladder,
-                budgets=(eff_budget,),
-                max_turns=eff_max_turns,
-                max_cmd_tokens=eff_max_cmd_toks,
-                batch_episodes=16,
-                stop_at_budget=True,
-                device=eff_device,
-                seed=eff_seed,
-                num_loops=eff_num_loops,
-                kv_cache_mode=eff_kv_mode,
-            )
-        elif strategy == "ban_escalation":
-            rep = _resolve_search_fn("run_arm_b_ban_escalation", run_arm_b_ban_escalation)(
-                model,
-                [prob],
-                backend=self.backend,
-                wit_policy=eff_wit,
-                budgets=(eff_budget,),
-                attempt_turns=min(12, eff_max_turns),
-                max_cmd_tokens=eff_max_cmd_toks,
-                batch_problems=1,
-                device=eff_device,
-                seed=eff_seed,
-                num_loops=eff_num_loops,
-                num_loops_post_ban=eff_post_ban_loops,
-                kv_cache_mode=eff_kv_mode,
-            )
-        elif strategy == "bfs_tree":
-            rep = _resolve_search_fn("run_arm_c_bfs_tree", run_arm_c_bfs_tree)(
-                model,
-                [prob],
-                backend=self.backend,
-                wit_policy=eff_wit,
-                budgets=(eff_budget,),
-                branch_factor=eff_branch,
-                max_depth=eff_max_turns,
-                max_cmd_tokens=eff_max_cmd_toks,
-                batch_problems=1,
-                device=eff_device,
-                seed=eff_seed,
-                num_loops=eff_num_loops,
-                kv_cache_mode=eff_kv_mode,
-            )
-        elif strategy == "ban_mcts":
+        if strategy == "ban_mcts":
+            assert model is not None
             if not value_head:
                 raise ValueError("Arm D (BAN-PUCT) requires selecting a ProcessValueHead checkpoint.")
             vh = self.value_head_manager.ensure_loaded(value_head, device=eff_device)
@@ -1317,61 +1507,259 @@ class WorkbenchState:
                     f"but active checkpoint has d_model={model.config.d_model}."
                 )
             vh_used_name = Path(self.value_head_manager.loaded_path or value_head).name
-            rep = _resolve_search_fn("run_arm_d_ban_mcts", run_arm_d_ban_mcts)(
-                model,
-                vh,
-                [prob],
-                backend=self.backend,
-                wit_policy=eff_wit,
-                budgets=(eff_budget,),
-                branch_factor=eff_branch,
-                c_puct=eff_c_puct,
-                restart_budget=eff_restart_budget,
-                max_depth=eff_max_turns,
-                max_cmd_tokens=eff_max_cmd_toks,
-                batch_problems=1,
-                device=eff_device,
-                seed=eff_seed,
-                num_loops=eff_num_loops,
-                kv_cache_mode=eff_kv_mode,
-            )
-        elif strategy == "classical_solver":
-            if self.backend == "lean":
-                rep = _resolve_search_fn("run_classical_track_b_bfs", run_classical_track_b_bfs)(
-                    [prob],
+
+        def _dispatch_once(prob_item: dict[str, Any], run_seed: int) -> tuple[dict[str, Any], str | None]:
+            nonlocal model, eff_device, eff_num_loops, eff_post_ban_loops, eff_kv_mode
+            if strategy == "hybrid_router":
+                cl_res = solve_souper_classical_fast(
+                    prob_item,
+                    time_limit_s=0.1,
+                    wit_policy=eff_wit,
+                    smt_timeout_ms=min(self.smt_timeout_ms, 1500),
+                )
+                if cl_res.get("passed"):
+                    w_cmds = list(cl_res.get("winning_cmds") or [])
+                    return (
+                        {
+                            "arm": "hybrid_router_classical_oe",
+                            "e_term_rate": 0.0,
+                            "total_tracked_axioms": 0,
+                            "problem_outcomes": [
+                                {
+                                    "id": prob_item["id"],
+                                    "family": prob_item["family"],
+                                    "passed": True,
+                                    "steps_to_solve": len(w_cmds),
+                                    "total_steps": len(w_cmds),
+                                    "total_gen_tokens": 0,
+                                    "winning_cmds": w_cmds,
+                                    "pure_tracked_axioms": 0,
+                                }
+                            ],
+                        },
+                        "classical_oe",
+                    )
+                if not ckpt_name:
+                    return (
+                        {
+                            "arm": "hybrid_router_classical_miss",
+                            "e_term_rate": 0.0,
+                            "total_tracked_axioms": 0,
+                            "problem_outcomes": [
+                                {
+                                    "id": prob_item["id"],
+                                    "family": prob_item["family"],
+                                    "passed": False,
+                                    "steps_to_solve": None,
+                                    "total_steps": 0,
+                                    "total_gen_tokens": 0,
+                                    "winning_cmds": None,
+                                    "pure_tracked_axioms": 0,
+                                }
+                            ],
+                        },
+                        "classical_oe_miss_no_ckpt",
+                    )
+                model = self.model_manager.ensure_loaded(ckpt_name, device=device)
+                eff_device = self.model_manager.loaded_device
+                if model.is_looped:
+                    if num_loops is None and num_loops_post_ban is None:
+                        eff_num_loops = 2
+                        eff_post_ban_loops = 6
+                    else:
+                        eff_num_loops = (
+                            max(1, min(16, int(num_loops)))
+                            if num_loops is not None
+                            else int(model.config.num_loops)
+                        )
+                        eff_post_ban_loops = (
+                            max(1, min(16, int(num_loops_post_ban)))
+                            if num_loops_post_ban is not None
+                            else None
+                        )
+                    eff_kv_mode = _resolve_kv_cache_mode(
+                        kv_cache_mode,
+                        backend=self.backend,
+                        is_looped=True,
+                    )
+                rep_fb = _resolve_search_fn("run_arm_b_ban_escalation", run_arm_b_ban_escalation)(
+                    model,
+                    [prob_item],
+                    backend=self.backend,
+                    wit_policy=eff_wit,
+                    budgets=(eff_budget,),
+                    attempt_turns=min(12, eff_max_turns),
+                    max_cmd_tokens=eff_max_cmd_toks,
+                    batch_problems=1,
+                    device=eff_device,
+                    seed=run_seed,
+                    num_loops=eff_num_loops,
+                    num_loops_post_ban=eff_post_ban_loops,
+                    kv_cache_mode=eff_kv_mode,
+                )
+                return rep_fb, "neural_arm_b"
+
+            if strategy == "best_of_n":
+                if eff_budget <= 16:
+                    k_ladder: tuple[int, ...] = (1, 4)
+                elif eff_budget <= 64:
+                    k_ladder = (1, 4, 16)
+                else:
+                    k_ladder = (1, 4, 16, 64)
+                return (
+                    _resolve_search_fn("run_arm_a_best_of_n", run_arm_a_best_of_n)(
+                        model,
+                        [prob_item],
+                        backend=self.backend,
+                        wit_policy=eff_wit,
+                        k_ladder=k_ladder,
+                        budgets=(eff_budget,),
+                        max_turns=eff_max_turns,
+                        max_cmd_tokens=eff_max_cmd_toks,
+                        batch_episodes=16,
+                        stop_at_budget=True,
+                        device=eff_device,
+                        seed=run_seed,
+                        num_loops=eff_num_loops,
+                        kv_cache_mode=eff_kv_mode,
+                    ),
+                    None,
+                )
+            if strategy == "ban_escalation":
+                return (
+                    _resolve_search_fn("run_arm_b_ban_escalation", run_arm_b_ban_escalation)(
+                        model,
+                        [prob_item],
+                        backend=self.backend,
+                        wit_policy=eff_wit,
+                        budgets=(eff_budget,),
+                        attempt_turns=min(12, eff_max_turns),
+                        max_cmd_tokens=eff_max_cmd_toks,
+                        batch_problems=1,
+                        device=eff_device,
+                        seed=run_seed,
+                        num_loops=eff_num_loops,
+                        num_loops_post_ban=eff_post_ban_loops,
+                        kv_cache_mode=eff_kv_mode,
+                    ),
+                    None,
+                )
+            if strategy == "bfs_tree":
+                return (
+                    _resolve_search_fn("run_arm_c_bfs_tree", run_arm_c_bfs_tree)(
+                        model,
+                        [prob_item],
+                        backend=self.backend,
+                        wit_policy=eff_wit,
+                        budgets=(eff_budget,),
+                        branch_factor=eff_branch,
+                        max_depth=eff_max_turns,
+                        max_cmd_tokens=eff_max_cmd_toks,
+                        batch_problems=1,
+                        device=eff_device,
+                        seed=run_seed,
+                        num_loops=eff_num_loops,
+                        kv_cache_mode=eff_kv_mode,
+                    ),
+                    None,
+                )
+            if strategy == "ban_mcts":
+                return (
+                    _resolve_search_fn("run_arm_d_ban_mcts", run_arm_d_ban_mcts)(
+                        model,
+                        vh,
+                        [prob_item],
+                        backend=self.backend,
+                        wit_policy=eff_wit,
+                        budgets=(eff_budget,),
+                        branch_factor=eff_branch,
+                        c_puct=eff_c_puct,
+                        restart_budget=eff_restart_budget,
+                        max_depth=eff_max_turns,
+                        max_cmd_tokens=eff_max_cmd_toks,
+                        batch_problems=1,
+                        device=eff_device,
+                        seed=run_seed,
+                        num_loops=eff_num_loops,
+                        kv_cache_mode=eff_kv_mode,
+                    ),
+                    None,
+                )
+            if strategy == "classical_solver":
+                if self.backend == "lean":
+                    return (
+                        _resolve_search_fn("run_classical_track_b_bfs", run_classical_track_b_bfs)(
+                            [prob_item],
+                            budgets=(eff_budget,),
+                            wit_policy=eff_wit,
+                            max_depth=eff_max_turns,
+                            smt_timeout_ms=min(self.smt_timeout_ms, 3000),
+                        ),
+                        None,
+                    )
+                return (
+                    _resolve_search_fn("run_classical_track_a_budgeted", run_classical_track_a_budgeted)(
+                        [prob_item],
+                        budgets=(eff_budget,),
+                        wit_policy=eff_wit,
+                        smt_timeout_ms=min(self.smt_timeout_ms, 3000),
+                    ),
+                    None,
+                )
+            return (
+                _resolve_search_fn("run_random_mask_search", run_random_mask_search)(
+                    [prob_item],
+                    backend=self.backend,
                     budgets=(eff_budget,),
                     wit_policy=eff_wit,
-                    max_depth=eff_max_turns,
-                    smt_timeout_ms=min(self.smt_timeout_ms, 3000),
-                )
-            else:
-                rep = _resolve_search_fn("run_classical_track_a_budgeted", run_classical_track_a_budgeted)(
-                    [prob],
-                    budgets=(eff_budget,),
-                    wit_policy=eff_wit,
-                    smt_timeout_ms=min(self.smt_timeout_ms, 3000),
-                )
-        else:  # random_mask
-            rep = _resolve_search_fn("run_random_mask_search", run_random_mask_search)(
-                [prob],
-                backend=self.backend,
-                budgets=(eff_budget,),
-                wit_policy=eff_wit,
-                max_cmd_tokens=min(eff_max_cmd_toks, 64),
-                max_turns_per_restart=eff_max_turns,
-                smt_timeout_ms=min(self.smt_timeout_ms, 2000),
-                seed=eff_seed,
+                    max_cmd_tokens=min(eff_max_cmd_toks, 64),
+                    max_turns_per_restart=eff_max_turns,
+                    smt_timeout_ms=min(self.smt_timeout_ms, 2000),
+                    seed=run_seed,
+                ),
+                None,
             )
 
-        elapsed_s = round(time.time() - t0, 3)
+        t0 = time.time()
+        # Stage 1: ALWAYS run clean Zone-1 search first (never unconditional Turn-0 lemma injection)
+        rep, routed_stage = _dispatch_once(base_prob, eff_seed)
         outcome = rep["problem_outcomes"][0]
         passed = bool(outcome.get("passed"))
+        fallback_stage = "stage1_clean"
+        injected_lemma_names: list[str] = []
+        winning_setup_cmds: list[str] | None = None
+
+        # Stage 2 (Fallback-Gated): ONLY if Lean + fallback_lemma_bank=True + Stage 1 failed
+        if self.backend == "lean" and fallback_lemma_bank and not passed:
+            bank, _ = self._get_lemma_bank()
+            aug_setup, bindings = bank.inject_lemmas_into_setup(
+                base_prob["setup_cmds"],
+                top_k=4,
+                verify=True,
+            )
+            if bindings:
+                injected_lemma_names = [f"{lname}={lem.name}" for lname, lem, _ in bindings]
+                s2_prob = {**base_prob, "setup_cmds": aug_setup}
+                rep_s2, routed_s2 = _dispatch_once(s2_prob, eff_seed + 1009)
+                out_s2 = rep_s2["problem_outcomes"][0]
+                fallback_stage = "stage2_lemma_bank"
+                if out_s2.get("passed"):
+                    rep = rep_s2
+                    outcome = out_s2
+                    passed = True
+                    routed_stage = routed_s2 or routed_stage
+                    winning_setup_cmds = aug_setup
+
+        elapsed_s = round(time.time() - t0, 3)
         win_toks = outcome.get("winning_cmd_tokens")
         win_cmds = outcome.get("winning_cmds")
         replayed_turns = 0
 
         if passed and (win_toks or win_cmds):
-            self.reset(wit_policy=eff_wit)
+            if winning_setup_cmds is not None:
+                self.load_problem({**self.problem, "setup_cmds": winning_setup_cmds}, backend=self.backend, wit_policy=eff_wit)
+            else:
+                self.reset(wit_policy=eff_wit)
             if win_toks:
                 for cmd_toks in win_toks:
                     self.execute_command(cmd_tokens=cmd_toks)
@@ -1396,6 +1784,9 @@ class WorkbenchState:
         search_summary = {
             "strategy": strategy,
             "arm": rep.get("arm", strategy),
+            "routed_stage": routed_stage,
+            "fallback_stage": fallback_stage,
+            "injected_lemmas": injected_lemma_names,
             "budget": eff_budget,
             "wit_policy": eff_wit,
             "device": eff_device,
@@ -1679,15 +2070,12 @@ class WorkbenchState:
         pure_lean = is_pure_lean_problem(self.problem, self.backend)
         ax_cnt = int(self.session.tracked_axiom_count)
         if self.backend == "lean":
-            if pure_lean:
-                if ax_cnt > 0:
-                    axiom_audit = "pure_violated"
-                elif self.session.succeeded:
-                    axiom_audit = "pure_0ax"
-                else:
-                    axiom_audit = "pure_pending"
+            if ax_cnt > 0:
+                axiom_audit = "pure_violated" if pure_lean else "axiom_violated"
+            elif self.session.succeeded:
+                axiom_audit = "pure_0ax" if pure_lean else "zero_axiom_ok"
             else:
-                axiom_audit = "hybrid_allowed"
+                axiom_audit = "pure_pending" if pure_lean else "zero_axiom_pending"
         else:
             axiom_audit = "track_a"
 

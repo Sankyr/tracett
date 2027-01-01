@@ -14,6 +14,7 @@ from tracett_lm.eval.benchmarks.lean_transfer import (
     LEAN_INIT_TRANSFER_BENCHMARK,
 )
 from tracett_lm.eval.benchmarks.souper import SOUPER_TRANSFER_BENCHMARK
+from tracett_lm.eval.benchmarks.souper_520 import build_llvm_souper_520_benchmark
 from tracett_lm.eval.benchmarks.spec import SPEC_WORKED_EXAMPLES
 from tracett_lm.tokens import TOKEN_STRS, VOCAB_PALETTE_GROUPS
 from tracett_lm.train.curricula import (
@@ -63,6 +64,13 @@ SEARCH_STRATEGIES: list[dict[str, Any]] = [
         "requires_value_head": False,
     },
     {
+        "id": "hybrid_router",
+        "label": "Hybrid Router (<100ms Classical OE → Arm B · Track A)",
+        "description": "Runs <100ms classical OE+CEGIS filter first on Track A, falling back to neural Arm B on miss.",
+        "requires_checkpoint": False,
+        "requires_value_head": False,
+    },
+    {
         "id": "random_mask",
         "label": "Uniform Mask Random Search (Non-Neural)",
         "description": "Uniform sampling over legal syntax/mask.rs tokens (no checkpoint required).",
@@ -86,6 +94,11 @@ WORKBENCH_DATASET_SPECS: dict[str, dict[str, str | None]] = {
     },
     "souper_52": {
         "label": "Track A: LLVM / Souper BV Targets (52)",
+        "backend": "track_a",
+        "rel_path": None,
+    },
+    "souper_520": {
+        "label": "Track A: LLVM / Souper Stratified Peepholes (520)",
         "backend": "track_a",
         "rel_path": None,
     },
@@ -127,6 +140,16 @@ WORKBENCH_PROCEDURAL_SOURCES: dict[str, dict[str, Any]] = {
 
 
 
+_SOUPER_520_CACHE: list[dict[str, Any]] | None = None
+
+
+def _get_souper_520_rows() -> list[dict[str, Any]]:
+    global _SOUPER_520_CACHE
+    if _SOUPER_520_CACHE is None:
+        _SOUPER_520_CACHE = build_llvm_souper_520_benchmark()
+    return [dict(r) for r in _SOUPER_520_CACHE]
+
+
 def load_dataset_source(
     root_dir: Path,
     key: str,
@@ -143,6 +166,8 @@ def load_dataset_source(
         rows = [dict(r) for r in LEAN_EXTENDED_TRANSFER_BENCHMARK]
     elif key == "souper_52":
         rows = [dict(r) for r in SOUPER_TRANSFER_BENCHMARK]
+    elif key == "souper_520":
+        rows = _get_souper_520_rows()
     elif spec is not None and spec["rel_path"]:
         path = root_dir / spec["rel_path"]
         if path.exists():

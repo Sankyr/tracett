@@ -383,6 +383,15 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   color: var(--muted-foreground);
   opacity: 0.72;
 }
+.lemma-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--content);
+  border: 1px solid var(--card-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
 
 .divider { border-top: 1px solid var(--card-border); margin: 10px 0; }
 .banner {

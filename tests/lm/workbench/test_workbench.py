@@ -624,13 +624,13 @@ def test_workbench_expanded_benchmarks_procedural_and_axiom_audit(tmp_path: Path
     assert s_pure_qed["succeeded"] is True
     assert s_pure_qed["axiom_audit"] == "pure_0ax"
 
-    # Load a hybrid StateSpace.Inv theorem from lean_extended_105 -> hybrid_allowed
+    # Load a StateSpace.Inv theorem from lean_extended_105 -> universal 0-axiom O_SMT (Phase 7.4)
     inv_items = st.list_dataset_problems("lean_extended_105", family="StateSpace.Inv", limit=5)
     assert len(inv_items) >= 1
     s_hybrid = st.load_problem_by_ref(source="lean_extended_105", problem_id=inv_items[0]["id"])
     assert s_hybrid["backend"] == "lean"
     assert s_hybrid["pure_lean_problem"] is False
-    assert s_hybrid["axiom_audit"] == "hybrid_allowed"
+    assert s_hybrid["axiom_audit"] == "zero_axiom_pending"
 
     # On-demand procedural problem generation (Track A Rung-1 and Track B Rung-1/2)
     s_gen_a = st.load_problem_by_ref(source="gen_track_a_r1", seed=123)
@@ -1138,6 +1138,220 @@ def test_workbench_stage1_looped_value_head_arm_d_classical_and_ban_blocking(tmp
         )
         assert sr_rand["search"]["strategy"] == "random_mask"
         assert sr_rand["search"]["total_steps"] >= 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=2)
+        wb_state.model_manager.unload()
+        if wb_state.value_head_manager is not None:
+            wb_state.value_head_manager.unload()
+
+
+def test_workbench_stage2_bridges_lemma_bank_certificates_and_hybrid_router(tmp_path: Path) -> None:
+    """Verify Stage 2 upgrades: souper_520, Souper/LLVM/.lean imports, lemma bank, 0-ax certs, and hybrid_router."""
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir()
+    plain_cfg = ModelConfig.preset("tiny_test")
+    plain_cfg.use_mudd = False
+    plain_cfg.use_xsa = False
+    plain_model = TraceTTLM(plain_cfg)
+    torch.save(
+        {
+            "model_config": dataclasses.asdict(plain_cfg),
+            "model_state_dict": plain_model.state_dict(),
+            "backend": "joint_ab",
+            "wit_policy": "latest_1",
+        },
+        ckpt_dir / "grpo_joint_ab_plain_tiny.pt",
+    )
+
+    server, wb_state = create_workbench_server(
+        host="127.0.0.1", port=0, root_dir=tmp_path, checkpoints_dir=ckpt_dir
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _get(path: str) -> dict:
+        with urlopen(f"{base}{path}", timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _post(path: str, payload: dict) -> dict:
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=45) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        # 1. Catalog exposes souper_520 (520 targets, 5 tiers) and hybrid_router
+        cat = _get("/api/catalog")
+        assert cat["datasets"]["souper_520"]["count"] == 520
+        assert cat["datasets"]["souper_520"]["backend"] == "track_a"
+        assert len(cat["datasets"]["souper_520"]["families"]) == 5
+        strat_ids = {s["id"] for s in cat["search_strategies"]}
+        assert "hybrid_router" in strat_ids
+
+        # Verify HTML includes Stage 2 tabs, lemma bank drawer, and fallback toggle
+        with urlopen(f"{base}/", timeout=10) as r:
+            html = r.read().decode("utf-8")
+        assert 'value="souper_520"' in html
+        assert 'value="hybrid_router"' in html
+        assert 'id="tab-import-souper"' in html
+        assert 'id="tab-import-lean"' in html
+        assert 'id="lemma-bank-card"' in html
+        assert 'id="tab-exp-lean"' in html
+        assert 'id="btn-verify-lean-cli"' in html
+        assert 'id="chk-fallback-lemma"' in html
+
+        # List & load a souper_520 problem
+        s520_items = _get("/api/problems?source=souper_520&limit=5")["items"]
+        assert len(s520_items) == 5
+        st_s520 = _post("/api/problem/load", {"source": "souper_520", "id": s520_items[0]["id"]})
+        assert st_s520["backend"] == "track_a"
+        assert st_s520["problem"]["id"] == s520_items[0]["id"]
+
+        # 2. Import Souper `.opt` AND LLVM IR `define` via /api/problem/load
+        souper_opt = (
+            "%0:i32 = var\n"
+            "%1:i1 = slt %0, 0:i32\n"
+            "%2:i32 = select %1, 0:i32, %0\n"
+            "infer %2\n"
+        )
+        st_opt = _post(
+            "/api/problem/load",
+            {"source": "import_souper", "source_text": souper_opt, "cost_bound": 5},
+        )
+        assert st_opt["backend"] == "track_a"
+        assert any("LEARN L0" in e["cmd"] for e in st_opt["snapshot"]["zone1"])
+        assert any("GOAL ?0" in e["cmd"] for e in st_opt["snapshot"]["zone1"])
+
+        llvm_ir = (
+            "define i8 @add_zero(i8 %0) {\n"
+            "  %1 = add i8 %0, 0\n"
+            "  ret i8 %1\n"
+            "}\n"
+        )
+        st_ir = _post(
+            "/api/problem/load",
+            {"source": "import_souper", "source_text": llvm_ir, "cost_bound": 3},
+        )
+        assert st_ir["backend"] == "track_a"
+
+        # Hybrid Router solves shallow imported LLVM IR via fast <100ms classical_oe (no checkpoint needed)
+        hr_fast = _post(
+            "/api/model/search",
+            {"strategy": "hybrid_router", "budget": 16, "wit_policy": "latest_1"},
+        )
+        assert hr_fast["search"]["passed"] is True
+        assert hr_fast["search"]["routed_stage"] == "classical_oe"
+        assert hr_fast["state"]["succeeded"] is True
+
+        # 3. Export Track-A zero-axiom certificates on spec_6_1 after QED
+        _post("/api/problem/load", {"source": "spec", "id": "spec_6_1"})
+        _post(
+            "/api/session/step",
+            {
+                "cmd": "STEP @0 : (Code BV32 BV32) := (c_op band (c_var N0) (c_op bnot (c_op ashr (c_var N0) (c_const (bv BV32 <1F>)))))"
+            },
+        )
+        _post("/api/session/step", {"cmd": "TRY ?0 := (pair @0 (pair ?1 ?2))"})
+        _post("/api/session/step", {"cmd": "CALL ?1 := O_SMT"})
+        _post("/api/session/step", {"cmd": "TRY ?2 := decide"})
+        st_61_qed = _post("/api/session/step", {"cmd": "QED"})
+        assert st_61_qed["succeeded"] is True
+
+        certs_a = _get("/api/session/certificates")
+        assert certs_a["backend"] == "track_a"
+        assert certs_a["tracked_axiom_count"] == 1
+        assert certs_a["zero_untrusted_axioms"] is True
+        assert len(certs_a["smt_scripts"]) == 1
+        assert len(certs_a["bv_certificates"]) == 1
+        assert "bv_decide" in certs_a["lean_proof"]["lean_code"]
+        cli_a = _post("/api/session/verify_lean_cli", {"timeout_s": 30.0})
+        if cli_a["available"]:
+            assert cli_a["certified"] is True
+            assert cli_a["zero_untrusted_axioms"] is True
+
+        # 4. Import raw `.lean` theorem -> /api/lemmas retrieval -> /api/lemmas/inject -> fallback search smoke
+        raw_lean = "theorem add_zero_imp (n : Nat) : n + 0 = n := by\n  sorry\n"
+        st_lean_imp = _post(
+            "/api/problem/load",
+            {"source": "import_lean", "source_text": raw_lean},
+        )
+        assert st_lean_imp["backend"] == "lean"
+        assert any("GOAL ?0" in e["cmd"] for e in st_lean_imp["snapshot"]["zone1"])
+
+        # Load a harder Nat goal (e.g. mul or add_comm-like) so AST retrieval matches core lemmas
+        raw_lean_comm = "theorem add_comm_imp (a b : Nat) : a + b = b + a := by\n  sorry\n"
+        _post("/api/problem/load", {"source": "import_lean", "source_text": raw_lean_comm})
+        lb_info = _get("/api/lemmas?top_k=4")
+        assert lb_info["total_lemmas"] >= 10
+        assert len(lb_info["retrieved"]) >= 1
+        assert all(l["tracked_axiom_count"] == 0 for l in lb_info["retrieved"])
+
+        inj_res = _post("/api/lemmas/inject", {"top_k": 2})
+        assert len(inj_res["injected"]) >= 1
+        assert inj_res["state"]["tracked_axiom_count"] == 0
+        assert len(inj_res["state"]["snapshot"]["zone1"]) >= 2
+
+        # Fallback-gated Lean search smoke (Stage-1 clean -> Stage-2 lemma bank on miss)
+        _post("/api/problem/load", {"source": "import_lean", "source_text": raw_lean_comm})
+        fb_res = _post(
+            "/api/model/search",
+            {
+                "checkpoint": "grpo_joint_ab_plain_tiny.pt",
+                "strategy": "ban_escalation",
+                "budget": 4,
+                "device": "cpu",
+                "max_turns": 2,
+                "max_cmd_tokens": 16,
+                "fallback_lemma_bank": True,
+                "seed": 3,
+            },
+        )
+        assert fb_res["search"]["fallback_stage"] in ("stage1_clean", "stage2_lemma_bank")
+
+        # 5. Track-B zero-axiom certificates + live lean CLI verification on spec_6_6 & spec_6_3 (O_SMT 0-ax!)
+        ex_by_id = {ex["id"]: ex for ex in SPEC_WORKED_EXAMPLES}
+        st_66 = _post("/api/problem/load", {"source": "spec", "id": "spec_6_6"})
+        assert st_66["backend"] == "lean"
+        for w in ex_by_id["spec_6_6"]["walkthrough"]:
+            st_66 = _post("/api/session/step", {"cmd": w["cmd"]})
+        assert st_66["succeeded"] is True
+        assert st_66["tracked_axiom_count"] == 0
+        assert st_66["axiom_audit"] == "pure_0ax"
+
+        certs_66 = _get("/api/session/certificates")
+        assert certs_66["backend"] == "lean"
+        assert certs_66["tracked_axiom_count"] == 0
+        assert certs_66["zero_untrusted_axioms"] is True
+        assert "theorem" in certs_66["lean_proof"]["lean_code"]
+
+        cli_66 = _post("/api/session/verify_lean_cli", {"timeout_s": 30.0})
+        if cli_66["available"]:
+            assert cli_66["certified"] is True
+            assert cli_66["zero_untrusted_axioms"] is True
+
+        # Also verify spec_6_3 (StateSpace.Inv with proof-producing O_SMT -> 0 tracked axioms!)
+        st_63 = _post("/api/problem/load", {"source": "spec", "id": "spec_6_3"})
+        assert st_63["axiom_audit"] == "zero_axiom_pending"
+        for w in ex_by_id["spec_6_3"]["walkthrough"]:
+            st_63 = _post("/api/session/step", {"cmd": w["cmd"]})
+        assert st_63["succeeded"] is True
+        assert st_63["tracked_axiom_count"] == 0
+        assert st_63["axiom_audit"] == "zero_axiom_ok"
+        certs_63 = _get("/api/session/certificates")
+        assert certs_63["zero_untrusted_axioms"] is True
+        assert certs_63["tracked_axiom_count"] == 0
+        cli_63 = _post("/api/session/verify_lean_cli", {"timeout_s": 30.0})
+        if cli_63["available"]:
+            assert cli_63["certified"] is True
+            assert cli_63["zero_untrusted_axioms"] is True
     finally:
         server.shutdown()
         server.server_close()

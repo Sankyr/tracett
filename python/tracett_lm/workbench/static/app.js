@@ -5,6 +5,10 @@ let COMP_TOKENS = [];
 let LEGAL_SET = new Set();
 let NEXT_PROBS = {}; // { "<token_id>": prob }
 let LAST_EXPORT = null;
+let LAST_CERTS = null;
+let EXPORT_TAB = "v11"; // "v11" | "lean" | "smt"
+let IMPORT_TAB = "v11"; // "v11" | "souper" | "lean"
+let LEMMA_BANK = null;
 let AUTO_STOP = false;
 let BUSY = false;
 
@@ -104,19 +108,23 @@ function renderAxiomAudit(s) {
   if (audit === "pure_0ax") {
     tag.textContent = "pure 0-ax ✓";
     tag.className = "badge badge-ok mono";
-    tag.title = "Strict zero-axiom pure Lean theorem verified with 0 tracked oracle axioms.";
-  } else if (audit === "pure_violated") {
-    tag.textContent = "⚠ pure axiom!";
+    tag.title = "Strict zero-axiom pure Lean theorem verified with 0 tracked external axioms.";
+  } else if (audit === "zero_axiom_ok") {
+    tag.textContent = "0-ax verified ✓";
+    tag.className = "badge badge-ok mono";
+    tag.title = "Phase 7.4 universal zero-axiom QED verified with 0 tracked external axioms (proof-producing O_SMT).";
+  } else if (audit === "pure_violated" || audit === "axiom_violated") {
+    tag.textContent = "⚠ axiom violation!";
     tag.className = "badge badge-err mono";
-    tag.title = "Pure Lean theorem used an oracle axiom (violates strict 0-axiom audit).";
+    tag.title = "Tracked external axiom count > 0 (violates universal zero-axiom policy).";
   } else if (audit === "pure_pending") {
     tag.textContent = "pure 0-ax req";
     tag.className = "badge badge-sec mono";
-    tag.title = "Pure Lean theorem family: must finish with 0 tracked oracle axioms.";
+    tag.title = "Pure Lean theorem family: must finish with 0 tracked external axioms.";
   } else {
-    tag.textContent = "hybrid O_SMT";
-    tag.className = "badge badge-warn mono";
-    tag.title = "Hybrid Lean family (StateSpace.Inv / miniF2F.Algebra): oracle axioms permitted.";
+    tag.textContent = "0-ax req";
+    tag.className = "badge badge-sec mono";
+    tag.title = "Universal zero-axiom Lean theorem: O_SMT produces kernel-checked omega/bv_decide proofs (0 external axioms).";
   }
 }
 
@@ -326,6 +334,62 @@ function renderState() {
     $("model-status").textContent = `Loaded: ${s.loaded_model.name} on ${s.loaded_model.device.toUpperCase()}`;
   } else {
     $("model-status").textContent = "No checkpoint loaded (loads lazily on first suggest/step)";
+  }
+
+  // Toggle Verified Lemma Bank card visibility on Lean sessions
+  const lbCard = $("lemma-bank-card");
+  if (lbCard) {
+    lbCard.style.display = isLean ? "block" : "none";
+  }
+}
+
+async function refreshLemmaBank() {
+  if (!STATE || STATE.backend !== "lean") return;
+  try {
+    LEMMA_BANK = await api("/api/lemmas?top_k=4");
+    const badge = $("lemma-bank-badge");
+    if (badge) badge.textContent = `${LEMMA_BANK.total_lemmas} lemmas`;
+    const meta = $("lemma-bank-meta");
+    if (meta) meta.textContent = `source: ${LEMMA_BANK.source} · top-${(LEMMA_BANK.retrieved || []).length} AST matches`;
+
+    const retEl = $("lemma-retrieved-list");
+    const ret = LEMMA_BANK.retrieved || [];
+    if (retEl) {
+      retEl.innerHTML = ret.length
+        ? ret.map(l => `
+            <label class="lemma-row" style="cursor:pointer;">
+              <div class="row between">
+                <span class="row" style="gap:5px;">
+                  <input type="checkbox" class="chk-lemma-item" value="${esc(l.name)}" checked />
+                  <strong class="mono text-xs">${esc(l.name)}</strong>
+                  <span class="badge badge-sec mono">${esc(l.domain)}</span>
+                </span>
+                <span class="mono text-2xs ok-txt">score ${Number(l.score || 0).toFixed(3)}</span>
+              </div>
+              <div class="text-2xs muted">${esc(l.prop_human || l.prop_type)}</div>
+            </label>
+          `).join("")
+        : `<div class="text-2xs muted" style="font-style:italic;">No AST-overlap lemma matches above threshold for this goal.</div>`;
+    }
+
+    const allEl = $("lemma-all-list");
+    const allLemmas = LEMMA_BANK.lemmas || [];
+    if (allEl) {
+      allEl.innerHTML = allLemmas.map(l => `
+        <label class="lemma-row" style="cursor:pointer;">
+          <div class="row between">
+            <span class="row" style="gap:5px;">
+              <input type="checkbox" class="chk-lemma-item" value="${esc(l.name)}" />
+              <span class="mono text-2xs fw-600">${esc(l.name)}</span>
+            </span>
+            <span class="badge badge-sec mono">${esc(l.domain)}</span>
+          </div>
+          <div class="text-2xs muted">${esc(l.prop_human || l.prop_type)}</div>
+        </label>
+      `).join("");
+    }
+  } catch (e) {
+    showError(e.message);
   }
 }
 
@@ -563,6 +627,7 @@ async function loadSelectedProblem(randomPick = false, backendOverride = null) {
     renderState();
     await refreshMaskFromTokens([]);
     await refreshSnapshotValue(false);
+    if (STATE && STATE.backend === "lean") await refreshLemmaBank();
   } catch (e) {
     showError(e.message);
     if (STATE) $("sel-backend").value = STATE.backend;
@@ -789,8 +854,9 @@ async function doModelSearch() {
   showError("");
   const strategy = $("sel-search-strategy").value;
   const isNonNeural = strategy === "classical_solver" || strategy === "random_mask";
+  const isHybrid = strategy === "hybrid_router";
   const ckpt = $("sel-ckpt").value;
-  if (!isNonNeural && !ckpt) {
+  if (!isNonNeural && !isHybrid && !ckpt) {
     showError("Select a checkpoint first");
     return;
   }
@@ -807,13 +873,14 @@ async function doModelSearch() {
   const maxCmdTokens = parseInt($("inp-search-max-cmd").value, 10) || 140;
   const restartBudget = parseInt($("inp-search-restart-budget").value, 10) || 48;
   const cPuct = parseFloat($("inp-search-cpuct").value) || 1.25;
+  const fallbackLemma = $("chk-fallback-lemma") ? $("chk-fallback-lemma").checked : false;
   const seedRaw = $("inp-search-seed").value.trim();
   const sLoopsRaw = $("inp-search-loops") ? $("inp-search-loops").value.trim() : "";
   const pbLoopsRaw = $("inp-search-post-ban-loops") ? $("inp-search-post-ban-loops").value.trim() : "";
   const meta = getSelectedCkptMeta();
 
   const payload = {
-    checkpoint: isNonNeural ? null : ckpt,
+    checkpoint: isNonNeural ? null : (ckpt || null),
     strategy: strategy,
     budget: budget,
     device: device,
@@ -824,6 +891,7 @@ async function doModelSearch() {
     max_cmd_tokens: maxCmdTokens,
     restart_budget: restartBudget,
     c_puct: cPuct,
+    fallback_lemma_bank: fallbackLemma,
   };
   if (vhName) payload.value_head = vhName;
   if (!isNonNeural && meta && meta.is_looped) {
@@ -857,6 +925,12 @@ async function doModelSearch() {
     await refreshSnapshotValue(false);
     const sr = res.search || {};
     const extras = [];
+    if (sr.routed_stage) {
+      extras.push(`route=${sr.routed_stage}`);
+    }
+    if (sr.fallback_stage === "stage2_lemma_bank") {
+      extras.push(`Stage-2 lemmas (${(sr.injected_lemmas || []).length})`);
+    }
     if (sr.attempt_solved !== null && sr.attempt_solved !== undefined) {
       extras.push(`attempt #${sr.attempt_solved}`);
     }
@@ -921,20 +995,68 @@ async function doModelSearch() {
 }
 
 // =========================================================================
-// Export Trace & SFT Loss-Mask Modals
+// Export Trace, Proof-Carrying Certificates, & SFT Loss-Mask Modals
 // =========================================================================
+function renderExportTab() {
+  if (!LAST_EXPORT) return;
+  ["v11", "lean", "smt"].forEach(t => {
+    const btn = $("tab-exp-" + t);
+    if (btn) btn.classList.toggle("active", EXPORT_TAB === t);
+  });
+  const cliBtn = $("btn-verify-lean-cli");
+  const cliBox = $("export-cli-result");
+  if (EXPORT_TAB === "v11") {
+    $("export-textarea").value = LAST_EXPORT.canonical_text || "";
+    if (cliBtn) cliBtn.style.display = "none";
+    if (cliBox) cliBox.style.display = "none";
+  } else if (EXPORT_TAB === "lean") {
+    if (!LAST_CERTS) {
+      $("export-textarea").value = "-- Reach QED (succeeded=True) to export a kernel-checked Lean 4 / bv_decide certificate.";
+      if (cliBtn) cliBtn.style.display = "none";
+    } else {
+      const lp = LAST_CERTS.lean_proof || {};
+      const axList = (lp.axioms || []).join(", ") || "none";
+      const hdr = `-- Exported axioms: [${axList}] | tracked_axiom_count=${LAST_CERTS.tracked_axiom_count} | zero_untrusted=${LAST_CERTS.zero_untrusted_axioms}\n\n`;
+      $("export-textarea").value = hdr + (lp.lean_code || "");
+      if (cliBtn) cliBtn.style.display = "inline-block";
+    }
+  } else {
+    if (!LAST_CERTS) {
+      $("export-textarea").value = "; Reach QED (succeeded=True) to export SMT-LIB2 scripts.";
+    } else {
+      const scripts = LAST_CERTS.smt_scripts || [];
+      $("export-textarea").value = scripts.length
+        ? scripts.join("\n; ==========================================\n")
+        : "; No Track-A O_SMT scripts recorded for this session.";
+    }
+    if (cliBtn) cliBtn.style.display = "none";
+    if (cliBox) cliBox.style.display = "none";
+  }
+}
+
 async function openExportModal() {
   showError("");
   try {
     LAST_EXPORT = await api("/api/session/export");
+    LAST_CERTS = null;
+    if (LAST_EXPORT.succeeded) {
+      try {
+        LAST_CERTS = await api("/api/session/certificates");
+      } catch (_) {
+        LAST_CERTS = null;
+      }
+    }
+    EXPORT_TAB = "v11";
     $("export-meta").innerHTML =
       `<span>id=<strong>${esc(LAST_EXPORT.problem_id)}</strong></span>` +
       `<span>backend=<strong>${esc(LAST_EXPORT.backend)}</strong></span>` +
       `<span>wit=<strong>${esc(LAST_EXPORT.wit_policy)}</strong></span>` +
       `<span>turns=<strong>${LAST_EXPORT.solver_cmds.length}</strong></span>` +
-      `<span>qed=<strong>${LAST_EXPORT.succeeded}</strong></span>`;
-    $("export-textarea").value = LAST_EXPORT.canonical_text;
+      `<span>qed=<strong>${LAST_EXPORT.succeeded}</strong></span>` +
+      (LAST_CERTS ? `<span>0-ax=<strong>${LAST_CERTS.zero_untrusted_axioms}</strong></span>` : "");
     $("export-copy-status").textContent = "";
+    if ($("export-cli-result")) $("export-cli-result").style.display = "none";
+    renderExportTab();
     $("export-modal").classList.add("open");
   } catch (e) {
     showError(e.message);
@@ -1138,6 +1260,83 @@ $("btn-reset").addEventListener("click", async () => {
 });
 $("btn-export-trace").addEventListener("click", openExportModal);
 $("btn-export-close").addEventListener("click", () => $("export-modal").classList.remove("open"));
+["v11", "lean", "smt"].forEach(t => {
+  const btn = $("tab-exp-" + t);
+  if (btn) {
+    btn.addEventListener("click", () => {
+      EXPORT_TAB = t;
+      renderExportTab();
+    });
+  }
+});
+if ($("btn-verify-lean-cli")) {
+  $("btn-verify-lean-cli").addEventListener("click", async () => {
+    const box = $("export-cli-result");
+    if (box) {
+      box.style.display = "block";
+      box.innerHTML = `<span class="muted">Running independent Lean 4 CLI verification…</span>`;
+    }
+    try {
+      const res = await api("/api/session/verify_lean_cli", "POST", { timeout_s: 30.0 });
+      if (box) {
+        if (!res.available) {
+          box.innerHTML = `<span class="warn-txt">⚠ ${esc(res.error || "Lean CLI unavailable")}</span>`;
+        } else if (res.certified) {
+          const axs = (res.axioms || []).join(", ") || "none";
+          box.innerHTML = `<span class="ok-txt fw-600">✓ Lean 4 CLI Certified (exit 0, ${res.elapsed_s}s)</span> · zero_untrusted_axioms=${res.zero_untrusted_axioms} · axioms=[${esc(axs)}]`;
+        } else {
+          box.innerHTML = `<span class="fail-txt fw-600">✕ Lean CLI verification failed</span>: ${esc(res.error || "non-zero exit")}`;
+        }
+      }
+    } catch (e) {
+      if (box) box.innerHTML = `<span class="fail-txt">Error: ${esc(e.message)}</span>`;
+    }
+  });
+}
+
+// Verified Lemma Bank drawer wiring
+if ($("btn-lemma-toggle")) {
+  $("btn-lemma-toggle").addEventListener("click", async () => {
+    const body = $("lemma-bank-body");
+    const open = body.style.display === "none";
+    body.style.display = open ? "flex" : "none";
+    $("btn-lemma-toggle").textContent = open ? "Collapse" : "Expand";
+    if (open) await refreshLemmaBank();
+  });
+}
+if ($("btn-lemma-inject-top")) {
+  $("btn-lemma-inject-top").addEventListener("click", async () => {
+    showError("");
+    try {
+      const res = await api("/api/lemmas/inject", "POST", { top_k: 4 });
+      STATE = res.state;
+      renderState();
+      await refreshMaskFromTokens([]);
+      await refreshLemmaBank();
+    } catch (e) {
+      showError(e.message);
+    }
+  });
+}
+if ($("btn-lemma-inject-sel")) {
+  $("btn-lemma-inject-sel").addEventListener("click", async () => {
+    showError("");
+    const names = Array.from(document.querySelectorAll(".chk-lemma-item:checked")).map(el => el.value);
+    if (!names.length) {
+      showError("Check at least one lemma to inject.");
+      return;
+    }
+    try {
+      const res = await api("/api/lemmas/inject", "POST", { lemmas: Array.from(new Set(names)) });
+      STATE = res.state;
+      renderState();
+      await refreshMaskFromTokens([]);
+      await refreshLemmaBank();
+    } catch (e) {
+      showError(e.message);
+    }
+  });
+}
 $("btn-export-copy").addEventListener("click", async () => {
   const txt = $("export-textarea").value;
   try {
@@ -1176,10 +1375,25 @@ $("btn-run-hint").addEventListener("click", async () => {
   }
 });
 
-// Custom problem modal
+// Custom & Real-World Import modal
+function setImportTab(tab) {
+  IMPORT_TAB = tab;
+  ["v11", "souper", "lean"].forEach(t => {
+    const btn = $("tab-import-" + t);
+    const pane = $("pane-import-" + t);
+    if (btn) btn.classList.toggle("active", t === tab);
+    if (pane) pane.style.display = t === tab ? "flex" : "none";
+  });
+}
+["v11", "souper", "lean"].forEach(t => {
+  const btn = $("tab-import-" + t);
+  if (btn) btn.addEventListener("click", () => setImportTab(t));
+});
+
 const closeModal = () => $("custom-modal").classList.remove("open");
 $("btn-custom").addEventListener("click", () => {
   if (STATE) $("custom-backend").value = STATE.backend || "track_a";
+  setImportTab("v11");
   $("custom-modal").classList.add("open");
 });
 $("btn-custom-close").addEventListener("click", closeModal);
@@ -1196,21 +1410,58 @@ $("btn-tpl-track-b").addEventListener("click", () => {
     "LEARN L0 : (-> Nat Nat) := (lam Nat (add ^0 N0))\n" +
     "GOAL ?0 : (pi Nat (Eq _ (L0 ^0) ^0))";
 });
+if ($("btn-tpl-souper-opt")) {
+  $("btn-tpl-souper-opt").addEventListener("click", () => {
+    $("souper-textarea").value =
+      "%0:i32 = var\n%1:i1 = slt %0, 0:i32\n%2:i32 = select %1, 0:i32, %0\ninfer %2";
+    $("inp-souper-cost").value = "5";
+  });
+}
+if ($("btn-tpl-llvm-ir")) {
+  $("btn-tpl-llvm-ir").addEventListener("click", () => {
+    $("souper-textarea").value =
+      "define i32 @demo_fold(i32 %0) {\n  %1 = add i32 %0, 5\n  %2 = add i32 %1, 3\n  ret i32 %2\n}";
+    $("inp-souper-cost").value = "3";
+  });
+}
+if ($("btn-tpl-raw-lean")) {
+  $("btn-tpl-raw-lean").addEventListener("click", () => {
+    $("lean-textarea").value = "theorem add_zero_demo (n : Nat) : n + 0 = n := by\n  sorry";
+  });
+}
 $("btn-custom-load").addEventListener("click", async () => {
-  const lines = $("custom-textarea").value.split("\n").map(s => s.trim()).filter(Boolean);
-  const chosenBackend = $("custom-backend").value;
   try {
-    STATE = await api("/api/problem/load", "POST", {
-      source: "custom",
-      setup_cmds: lines,
-      title: "Custom Problem",
-      backend: chosenBackend,
-      ...getSessionConfigParams(),
-    });
+    let payload;
+    if (IMPORT_TAB === "souper") {
+      payload = {
+        source: "import_souper",
+        source_text: $("souper-textarea").value,
+        cost_bound: parseInt($("inp-souper-cost").value, 10) || 5,
+        ...getSessionConfigParams(),
+      };
+    } else if (IMPORT_TAB === "lean") {
+      payload = {
+        source: "import_lean",
+        source_text: $("lean-textarea").value,
+        ...getSessionConfigParams(),
+      };
+    } else {
+      const lines = $("custom-textarea").value.split("\n").map(s => s.trim()).filter(Boolean);
+      const chosenBackend = $("custom-backend").value;
+      payload = {
+        source: "custom",
+        setup_cmds: lines,
+        title: "Custom Problem",
+        backend: chosenBackend,
+        ...getSessionConfigParams(),
+      };
+    }
+    STATE = await api("/api/problem/load", "POST", payload);
     closeModal();
     clearSearchBanner();
     renderState();
     await refreshMaskFromTokens([]);
+    if (STATE && STATE.backend === "lean") await refreshLemmaBank();
   } catch (e) {
     showError(e.message);
   }

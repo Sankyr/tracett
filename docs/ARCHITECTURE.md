@@ -111,9 +111,9 @@ TraceTT/
 │       └── workbench/
 │           ├── __main__.py             # CLI entrypoint (`python -m tracett_lm.workbench`)
 │           ├── pretty.py               # General v11 S-expr pretty-printer & 3-zone snapshot parser
-│           ├── catalog.py              # Preset/dataset registry, problem listing, & procedural resolvers
-│           ├── state.py                # `WorkbenchState`, `ModelManager`, WIT shadow eval, & search/undo ops
-│           ├── server.py               # Thin stdlib HTTP handler, JSON API, & CLI entrypoint
+│           ├── catalog.py              # Preset/dataset registry (`souper_520`..`lean_extended_105`), strategies, & procedural resolvers
+│           ├── state.py                # `WorkbenchState`, `ModelManager`, `ValueHeadManager`, lemma bank, certs, & search/undo ops
+│           ├── server.py               # Thin stdlib HTTP handler (`/api/{problem,session,model,lemmas}/*`) & CLI entrypoint
 │           └── static/                 # Extracted HTML/CSS/JS workbench UI (`index.html`, `app.js`, `styles.css`)
 ├── experiments/                        # Runnable experiment drivers (outside library package)
 │   ├── exp05_08_ablations.py           # Core ablations & Exp 07 full-set tight-CI pass
@@ -222,7 +222,7 @@ Python modules enforce a strict **downward-only dependency DAG** (verified by [`
 4. **Test-Time Verifier Search ([`search/types.py`](../python/tracett_lm/search/types.py), [`search/decode.py`](../python/tracett_lm/search/decode.py), [`search/best_of_n.py`](../python/tracett_lm/search/best_of_n.py), [`search/ban_escalation.py`](../python/tracett_lm/search/ban_escalation.py), [`search/bfs_tree.py`](../python/tracett_lm/search/bfs_tree.py)):**
    - Three compute-matched GPU-batched search algorithms (`B ∈ {16, 64, 256}`): **Arm A (`Best-of-N`)**, **Arm B (`BAN` Escalation)** carrying Zone-2 tombstones across attempts under `wit_policy="latest_1"`, and **Arm C (`BFS-Tree`)** verifier-pruned log-prob-guided best-first tree search, with strict surviving Zone-2 `LEARN` accounting (`has_surviving_zone2_learn`).
 5. **Evaluation & Interactive Workbench ([`eval/`](../python/tracett_lm/eval/), [`workbench/`](../python/tracett_lm/workbench/), [`experiments/`](../experiments/)):**
-   - Unified statistical metrics (`wilson_ci`, `mcnemar_exact`), evaluation runners, frozen external benchmarks (`spec.py`, `lean_transfer.py`, `souper.py`), zero-dependency local HTTP workbench (`http://127.0.0.1:8765`, static HTML/CSS/JS assets), and top-level runnable experiment drivers (`experiments/exp05..exp15*.py`, `experiments/make_figures.py`).
+   - Unified statistical metrics (`wilson_ci`, `mcnemar_exact`), failing-trace auditor (`eval/audit.py`), evaluation runners, frozen external benchmarks (`spec.py`, `lean_transfer.py`, `souper.py`, `souper_520.py`), zero-dependency local HTTP workbench (`http://127.0.0.1:8765`, static HTML/CSS/JS assets with looped `R`/KV-cache controls, `ProcessValueHead` + Arm D, classical & hybrid router baselines, Souper/LLVM IR & raw `.lean` import, `VerifiedLemmaBank` drawer, and zero-axiom Lean 4 / `bv_decide` / SMT-LIB2 certificate export + `lean` CLI check), and top-level runnable experiment drivers (`experiments/exp05..exp21*.py`, `experiments/make_figures.py`).
 
 ---
 

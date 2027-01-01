@@ -41,6 +41,7 @@
               <option value="sft_v1">Track A: Frozen ID Eval (sft_v1)</option>
               <option value="sft_v2_ood">Track A: Frozen OOD Eval (sft_v2)</option>
               <option value="souper_52">Track A: LLVM / Souper BV Targets (52)</option>
+              <option value="souper_520">Track A: LLVM / Souper Stratified Peepholes (520)</option>
               <option value="track_b_id">Track B (Lean 4): Frozen ID Eval (500)</option>
               <option value="track_b_ood">Track B (Lean 4): Frozen OOD Eval (180)</option>
               <option value="lean_init_30">Track B (Lean 4): Init.Core / Init.Data (30)</option>
@@ -230,6 +231,7 @@
               <option value="best_of_n">Arm A: Best-of-N (Parallel)</option>
               <option value="ban_mcts">Arm D: Stationary BAN-PUCT</option>
               <option value="classical_solver">Classical Solver (Non-Neural)</option>
+              <option value="hybrid_router">Hybrid Router (&lt;100ms OE → Arm B · Track A)</option>
               <option value="random_mask">Uniform Mask Random Search</option>
             </select>
             <select id="sel-search-budget" title="Maximum verifier kernel steps">
@@ -282,6 +284,9 @@
             <label class="row" style="gap:4px;">
               <span>seed</span>
               <input id="inp-search-seed" type="number" min="0" step="1" placeholder="auto" class="mono mini-num" style="width:78px;" />
+            </label>
+            <label class="check-lbl" title="Lean only: run clean Zone-1 Stage-1 first, retrying with top-4 VerifiedLemmaBank lemmas only on miss">
+              <input type="checkbox" id="chk-fallback-lemma" /> fallback_lemma_bank
             </label>
           </div>
         </div>
@@ -365,6 +370,33 @@
           </div>
           <div id="oracle-panel" class="card-body"></div>
         </div>
+
+        <!-- Persistent 0-Axiom VerifiedLemmaBank Drawer (Lean 4 sessions) -->
+        <div id="lemma-bank-card" class="card" style="display:none;">
+          <div class="card-hdr">
+            <div class="row">
+              <span class="fw-600 text-xs">📚 Verified Lemma Bank (0-Axiom)</span>
+              <span id="lemma-bank-badge" class="badge badge-lean mono">0</span>
+            </div>
+            <div class="row">
+              <button id="btn-lemma-toggle" class="btn-sm">Expand</button>
+            </div>
+          </div>
+          <div id="lemma-bank-body" class="card-body" style="display:none; flex-direction:column; gap:8px;">
+            <div class="row between">
+              <span id="lemma-bank-meta" class="text-2xs muted mono"></span>
+              <div class="row">
+                <button id="btn-lemma-inject-top" class="btn-sm btn-primary" title="Inject top-k AST-overlap retrieved 0-axiom lemmas into Zone 1">Inject Top-4</button>
+                <button id="btn-lemma-inject-sel" class="btn-sm" title="Inject checked lemmas into Zone 1">Inject Selected</button>
+              </div>
+            </div>
+            <div id="lemma-retrieved-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+            <details class="text-xs">
+              <summary class="muted" style="cursor:pointer;">Browse full 0-axiom bank</summary>
+              <div id="lemma-all-list" style="display:flex; flex-direction:column; gap:4px; margin-top:6px; max-height:220px; overflow-y:auto;"></div>
+            </details>
+          </div>
+        </div>
       </aside>
     </div>
 
@@ -401,31 +433,70 @@
 
   </div>
 
-  <!-- Custom Problem Modal -->
+  <!-- Custom / Real-World Import Problem Modal -->
   <div id="custom-modal" class="modal-backdrop">
-    <div class="modal">
+    <div class="modal" style="max-width:740px;">
       <div class="card-hdr">
-        <span class="fw-600 text-xs">Custom Problem Setup (LEARN / GOAL commands, one per line)</span>
+        <div class="row">
+          <span class="fw-600 text-xs">Custom &amp; Real-World Problem Import</span>
+          <div class="seg-group" role="tablist">
+            <button id="tab-import-v11" class="seg-btn active">TraceTT v11</button>
+            <button id="tab-import-souper" class="seg-btn">Souper .opt / LLVM IR</button>
+            <button id="tab-import-lean" class="seg-btn">Raw .lean Theorem</button>
+          </div>
+        </div>
         <button id="btn-custom-close" class="btn-sm">✕</button>
       </div>
       <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
-        <div class="row between">
-          <div class="row">
-            <label class="text-xs muted fw-600">Backend:</label>
-            <select id="custom-backend">
-              <option value="track_a">Track A (Rust Kernel)</option>
-              <option value="lean">Track B (Lean 4 MetaM)</option>
-            </select>
+        <!-- Tab 1: Raw TraceTT v11 -->
+        <div id="pane-import-v11" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="row between">
+            <div class="row">
+              <label class="text-xs muted fw-600">Backend:</label>
+              <select id="custom-backend">
+                <option value="track_a">Track A (Rust Kernel)</option>
+                <option value="lean">Track B (Lean 4 MetaM)</option>
+              </select>
+            </div>
+            <div class="row">
+              <button id="btn-tpl-track-a" class="btn-sm">Track-A BV8 Template</button>
+              <button id="btn-tpl-track-b" class="btn-sm">Track-B Lean 4 Template</button>
+            </div>
           </div>
-          <div class="row">
-            <button id="btn-tpl-track-a" class="btn-sm">Track-A BV8 Template</button>
-            <button id="btn-tpl-track-b" class="btn-sm">Track-B Lean 4 Template</button>
-          </div>
-        </div>
-        <textarea id="custom-textarea" rows="5" class="mono" style="width:100%; resize:vertical;">LEARN L0 : (-> BV8 BV8) := (lam BV8 (add (add ^0 (bv BV8 N5)) (bv BV8 N3)))
+          <textarea id="custom-textarea" rows="5" class="mono" style="width:100%; resize:vertical;">LEARN L0 : (-> BV8 BV8) := (lam BV8 (add (add ^0 (bv BV8 N5)) (bv BV8 N3)))
 GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</textarea>
+        </div>
+
+        <!-- Tab 2: Souper .opt / LLVM IR -->
+        <div id="pane-import-souper" style="display:none; flex-direction:column; gap:10px;">
+          <div class="row between">
+            <label class="row text-xs muted" style="gap:6px;">
+              <span>cost_bound</span>
+              <input id="inp-souper-cost" type="number" min="1" max="12" value="5" class="mono mini-num" />
+            </label>
+            <div class="row">
+              <button id="btn-tpl-souper-opt" class="btn-sm">Souper .opt ReLU</button>
+              <button id="btn-tpl-llvm-ir" class="btn-sm">LLVM IR Snippet</button>
+            </div>
+          </div>
+          <textarea id="souper-textarea" rows="6" class="mono" style="width:100%; resize:vertical;">%0:i32 = var
+%1:i1 = slt %0, 0:i32
+%2:i32 = select %1, 0:i32, %0
+infer %2</textarea>
+        </div>
+
+        <!-- Tab 3: Raw .lean Theorem -->
+        <div id="pane-import-lean" style="display:none; flex-direction:column; gap:10px;">
+          <div class="row between">
+            <span class="text-2xs muted">Mathlib-free Lean 4 `def` + `theorem` translated into clean Zone-1 TraceTT v11.</span>
+            <button id="btn-tpl-raw-lean" class="btn-sm">Nat Example</button>
+          </div>
+          <textarea id="lean-textarea" rows="6" class="mono" style="width:100%; resize:vertical;">theorem add_zero_demo (n : Nat) : n + 0 = n := by
+  sorry</textarea>
+        </div>
+
         <div class="row between">
-          <span id="custom-hint" class="text-2xs muted">Commands are verified immediately by the selected kernel backend.</span>
+          <span id="custom-hint" class="text-2xs muted">Translated &amp; verified immediately by the active kernel backend.</span>
           <div class="row">
             <button id="btn-custom-cancel">Cancel</button>
             <button id="btn-custom-load" class="btn-primary">Load into Kernel</button>
@@ -435,20 +506,29 @@ GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N2)))</te
     </div>
   </div>
 
-  <!-- Export Trace Modal -->
+  <!-- Export Trace & Proof-Carrying Certificates Modal -->
   <div id="export-modal" class="modal-backdrop">
-    <div class="modal" style="max-width:740px;">
+    <div class="modal" style="max-width:820px;">
       <div class="card-hdr">
-        <span class="fw-600 text-xs">Export Canonical TraceTT v11 Transcript</span>
+        <div class="row">
+          <span class="fw-600 text-xs">Export Trace &amp; Zero-Axiom Certificates</span>
+          <div class="seg-group" role="tablist">
+            <button id="tab-exp-v11" class="seg-btn active">TraceTT v11</button>
+            <button id="tab-exp-lean" class="seg-btn">Lean 4 / bv_decide</button>
+            <button id="tab-exp-smt" class="seg-btn">SMT-LIB2</button>
+          </div>
+        </div>
         <button id="btn-export-close" class="btn-sm">✕</button>
       </div>
       <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
         <div id="export-meta" class="row text-2xs muted mono"></div>
-        <textarea id="export-textarea" rows="10" class="mono" style="width:100%; resize:vertical;" readonly></textarea>
+        <textarea id="export-textarea" rows="12" class="mono" style="width:100%; resize:vertical;" readonly></textarea>
+        <div id="export-cli-result" class="sub-panel mono text-2xs" style="display:none;"></div>
         <div class="row between">
           <span id="export-copy-status" class="text-2xs ok-txt"></span>
           <div class="row">
-            <button id="btn-export-copy">📋 Copy v11 Commands</button>
+            <button id="btn-verify-lean-cli" class="btn-success" style="display:none;" title="Run independent ~/.elan/bin/lean CLI verification on exported proof/certificate">✓ Verify with lean CLI</button>
+            <button id="btn-export-copy">📋 Copy Active Tab</button>
             <button id="btn-export-download" class="btn-primary">⬇ Download JSON</button>
           </div>
         </div>
