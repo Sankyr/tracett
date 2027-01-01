@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate publication-quality SVG figures directly from `checkpoints/exp05..exp15*.json`.
+"""Generate publication-quality SVG figures directly from `checkpoints/exp05..exp21c*.json`.
 
 Zero external dependencies (pure Python stdlib SVG generation) so figures are 100%
 reproducible across any Python environment and render crisply at any zoom level.
 
 Usage:
-    .venv/bin/python scripts/make_figures.py
+    .venv/bin/python experiments/make_figures.py
 """
 
 from __future__ import annotations
@@ -762,6 +762,267 @@ def make_fig6_parameter_scaling() -> None:
     svg.save(FIG_DIR / "fig6_parameter_scaling_law.svg")
 
 
+# =============================================================================
+# Figure 7: External Baselines — 10.87M Looped v3_self vs. Classical & LLMs
+# =============================================================================
+
+def make_fig7_external_pareto() -> None:
+    e14b = _load("exp14b_v2_search_and_k4.json")
+    e15b = _load("exp15b_mask_hardening.json")
+    e16 = _load("exp16_classical_baselines.json")
+    e17 = _load("exp17_llm_upper_bound.json")
+    e21c = _load("exp21c_kv_cache_arm_b_audit.json")
+
+    svg = SVGCanvas(
+        1060,
+        445,
+        title="Figure 7: External Baselines — 10.87M Looped v3_self vs. Classical Solvers & 828x-Larger LLMs",
+        subtitle="Matched B=256 kernel-step search (Exp 16, 17, 21c) — 0 external axioms on Lean 105; 0 LLM distillation; 0.44-0.61 GB VRAM for v3_self vs. 7.46 GB for Qwen3.5-9B.",
+    )
+    svg.legend_row(
+        24,
+        70,
+        [
+            ("Uniform Mask Random", C_SLATE, "box"),
+            ("Qwen3.5-4B / 9B (local)", C_RED, "box"),
+            ("Classical OE / Rule BFS", C_ORANGE, "box"),
+            ("v2 Plain GRPO (10M / 28M)", C_PURPLE, "box"),
+            ("10.87M Looped v3_self (Flagship)", C_BLUE, "box"),
+        ],
+    )
+
+    def draw_bars(
+        x0: float,
+        pw: float,
+        title: str,
+        x_label: str,
+        items: list[tuple[str, float, str]],
+        y_label: str = "",
+    ) -> None:
+        labels = [it[0] for it in items]
+        xm, ym = _draw_axes(
+            svg,
+            x0,
+            106,
+            pw,
+            255,
+            y_min=0,
+            y_max=105,
+            y_ticks=[0, 20, 40, 60, 80, 100],
+            y_fmt=lambda v: f"{v:.0f}%",
+            x_labels=labels,
+            title=title,
+            y_label=y_label,
+            x_label=x_label,
+        )
+        bw = min(34.0, (pw / max(1, len(items))) * 0.62)
+        for i, (_, pct, col) in enumerate(items):
+            cx = xm(i)
+            by = ym(pct)
+            bh = ym(0) - by
+            svg.rect(cx - bw / 2.0, by, bw, bh, fill=col, rx=2.5)
+            svg.text(cx, by - 5, f"{pct:.1f}%", cls="val", anchor="middle", fill=col)
+
+    # Panel A: Track-A Frozen OOD (n = 180; Qwen-9B on stratified n = 60)
+    ta_items = [
+        ("Rand", e16["benchmarks"]["track_a_ood_180"]["random_mask"]["at_budget"]["256"]["pass_rate"] * 100.0, C_SLATE),
+        ("Qwen9B*", e17["runs"]["track_a_ood_60"]["qwen35_9b_nothink"]["pass_rate"] * 100.0, C_RED),
+        ("OE B256", e16["benchmarks"]["track_a_ood_180"]["classical_budgeted"]["at_budget"]["256"]["pass_rate"] * 100.0, C_ORANGE),
+        ("OE 10s", e16["benchmarks"]["track_a_ood_180"]["classical_oe_wallclock"]["at_budget"]["256"]["pass_rate"] * 100.0, C_ORANGE),
+        ("v2 10M", e14b["search_benchmarks"]["track_a_ood_180"]["arm_b_ban_escalation"]["at_budget"]["256"]["pass_rate"] * 100.0, C_PURPLE),
+        ("v3 11M", e21c["arm_b_full"]["ta_ood_180"]["per_loop"]["at_budget"]["256"]["pass_rate"] * 100.0, C_BLUE),
+    ]
+    draw_bars(62, 295, "A. Track-A Frozen OOD (n=180)", "Solver (*Qwen9B on n=60)", ta_items, y_label="Solve Rate (%)")
+
+    # Panel B: Real Lean 4 Extended (n = 105, 0 external axioms)
+    lean_items = [
+        ("Rand", e16["benchmarks"]["lean_extended_105"]["random_mask"]["at_budget"]["256"]["pass_rate"] * 100.0, C_SLATE),
+        ("Qwen4B", e17["runs"]["lean_extended_105"]["qwen35_4b_nothink"]["pass_rate"] * 100.0, C_RED),
+        ("Qwen9B", e17["runs"]["lean_extended_105"]["qwen35_9b_nothink"]["pass_rate"] * 100.0, C_RED),
+        ("v2 28M", e15b["search_lean_105"]["grpo_28m_v2"]["arm_b_ban_escalation"]["at_budget"]["256"]["pass_rate"] * 100.0, C_PURPLE),
+        ("RuleBFS", e16["benchmarks"]["lean_extended_105"]["classical_bfs"]["at_budget"]["256"]["pass_rate"] * 100.0, C_ORANGE),
+        ("v3 11M", e21c["arm_b_full"]["lean_105"]["shared_last"]["at_budget"]["256"]["pass_rate"] * 100.0, C_BLUE),
+    ]
+    draw_bars(405, 295, "B. Real Lean 4 Extended (n=105, 0 ax)", "Solver (all 0 external axioms)", lean_items)
+
+    # Panel C: LLVM / Souper BV (n = 52)
+    souper_items = [
+        ("Rand", e16["benchmarks"]["souper_52"]["random_mask"]["at_budget"]["256"]["pass_rate"] * 100.0, C_SLATE),
+        ("Qwen4B", e17["runs"]["souper_52"]["qwen35_4b_nothink"]["pass_rate"] * 100.0, C_RED),
+        ("Qwen9B", e17["runs"]["souper_52"]["qwen35_9b_nothink"]["pass_rate"] * 100.0, C_RED),
+        ("v2 10M", e14b["search_benchmarks"]["souper_52"]["arm_b_ban_escalation"]["at_budget"]["256"]["pass_rate"] * 100.0, C_PURPLE),
+        ("v3 11M", e21c["arm_b_full"]["souper_52"]["per_loop"]["at_budget"]["256"]["pass_rate"] * 100.0, C_BLUE),
+        ("OE B256", e16["benchmarks"]["souper_52"]["classical_budgeted"]["at_budget"]["256"]["pass_rate"] * 100.0, C_ORANGE),
+    ]
+    draw_bars(748, 295, "C. LLVM / Souper BV (n=52)", "Solver (OE 10s = 90.4%)", souper_items)
+
+    svg.text(
+        24,
+        426,
+        "10.87M Looped v3_self dominates Track-A OOD (168/180 vs. 55/180 OE 10s, p<1e-16) and Lean 105 (80/105 vs. 71/105 Rule BFS & 25/105 Qwen3.5-9B); on Souper 52/520, <100ms OE + v3_self hybrid reaches 43/52 & 238/520.",
+        cls="note",
+    )
+    svg.save(FIG_DIR / "fig7_external_pareto_classical_vs_llm.svg")
+
+
+# =============================================================================
+# Figure 8: Looped KV-Cache Asymmetry (Exp 21c) & From-Scratch Flywheel
+# =============================================================================
+
+def make_fig8_kv_and_flywheel() -> None:
+    e14b = _load("exp14b_v2_search_and_k4.json")
+    e15b = _load("exp15b_mask_hardening.json")
+    e18 = _load("exp18_looped_depth.json")
+    e20 = _load("exp20_v3_flywheel_and_lemmas.json")
+    e21c = _load("exp21c_kv_cache_arm_b_audit.json")
+
+    svg = SVGCanvas(
+        1060,
+        445,
+        title="Figure 8: Looped KV-Cache Track Asymmetry (Exp 21c) & Pure From-Scratch Flywheel Progression",
+        subtitle="Left: per_loop vs. shared_last KV caching across Track A & B (10.87M v3_self). Right: B=256 Arm B lift across v2 -> v3_self -> post-Exp 21b/c (zero LLM distillation).",
+    )
+
+    # Panel A: per_loop vs. shared_last KV-Cache Asymmetry
+    svg.legend_row(
+        24,
+        70,
+        [
+            ("per_loop KV (Track-A default)", C_BLUE, "box"),
+            ("shared_last KV (Lean default)", C_TEAL, "box"),
+            ("Track-A OOD 180", C_ORANGE, "line"),
+            ("Lean 105 (0 ax)", C_BLUE, "line"),
+            ("LLVM / Souper 52", C_PURPLE, "dashed"),
+        ],
+    )
+
+    s520_c3 = e21c["souper520_hard"]["per_tier_b64"]["cost_ge3_bithacks_ite"]
+    kv_slices = [
+        (
+            "TA OOD\nB=64",
+            e21c["arm_b_full"]["ta_ood_180"]["per_loop"]["at_budget"]["64"]["pass_rate"] * 100.0,
+            e21c["arm_b_full"]["ta_ood_180"]["shared_last"]["at_budget"]["64"]["pass_rate"] * 100.0,
+            "p=0.035",
+        ),
+        (
+            "TA OOD\nB=256",
+            e21c["arm_b_full"]["ta_ood_180"]["per_loop"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            e21c["arm_b_full"]["ta_ood_180"]["shared_last"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            "0.61/0.39G",
+        ),
+        (
+            "Souper\nc>=3 B=64",
+            (s520_c3["per_loop_b64"] / s520_c3["n"]) * 100.0,
+            (s520_c3["shared_last_b64"] / s520_c3["n"]) * 100.0,
+            "p=5.8e-11!",
+        ),
+        (
+            "Lean 105\nB=256",
+            e21c["arm_b_full"]["lean_105"]["per_loop"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            e21c["arm_b_full"]["lean_105"]["shared_last"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            "1.14/0.44G",
+        ),
+    ]
+    xm1, ym1 = _draw_axes(
+        svg,
+        62,
+        106,
+        435,
+        255,
+        y_min=0,
+        y_max=108,
+        y_ticks=[0, 20, 40, 60, 80, 100],
+        y_fmt=lambda v: f"{v:.0f}%",
+        x_labels=[s[0].replace("\n", " ") for s in kv_slices],
+        title="A. Looped KV-Cache Asymmetry (Exp 21c)",
+        y_label="Solve Rate (%)",
+        x_label="Benchmark & Search Budget",
+    )
+    for i, (_, pl_pct, sl_pct, tag) in enumerate(kv_slices):
+        cx = xm1(i)
+        bw = 26.0
+        svg.rect(cx - bw - 2, ym1(pl_pct), bw, ym1(0) - ym1(pl_pct), fill=C_BLUE, rx=2.0)
+        svg.rect(cx + 2, ym1(sl_pct), bw, ym1(0) - ym1(sl_pct), fill=C_TEAL, rx=2.0)
+        svg.text(cx - bw / 2 - 2, ym1(pl_pct) - 5, f"{pl_pct:.1f}%", cls="val", anchor="middle", fill=C_BLUE)
+        svg.text(cx + bw / 2 + 2, ym1(sl_pct) - 5, f"{sl_pct:.1f}%", cls="val", anchor="middle", fill=C_TEAL)
+        top_y = min(ym1(pl_pct), ym1(sl_pct)) - 19
+        svg.text(cx, max(118.0, top_y), tag, cls="note", anchor="middle", fill=C_RED if "!" in tag else C_MUTED)
+
+    # Panel B: Pure From-Scratch Flywheel Progression (Arm B, B=256)
+    stages = ["v2 Plain\n10M", "v2 Looped\n11M", "v3_self\n11M", "v3_self\n+21b/c"]
+    xm2, ym2 = _draw_axes(
+        svg,
+        565,
+        106,
+        470,
+        255,
+        y_min=15,
+        y_max=104,
+        y_ticks=[20, 40, 60, 80, 100],
+        y_fmt=lambda v: f"{v:.0f}%",
+        x_labels=[s.replace("\n", " ") for s in stages],
+        title="B. Pure From-Scratch Flywheel Trajectory (Arm B, B=256)",
+        y_label="Solve Rate (%)",
+        x_label="Training & Verification Milestone",
+    )
+    e20_s = e20["evals"]["grpo_v3_self_looped_10m"]["search"]
+    fly_curves = [
+        (
+            "TA OOD",
+            C_ORANGE,
+            "",
+            [
+                e14b["search_benchmarks"]["track_a_ood_180"]["arm_b_ban_escalation"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e18["search_looped_arm_b"]["track_a_ood_180__adapt_R2_to_R6"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e20_s["arm_b_ta_ood_180"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e21c["arm_b_full"]["ta_ood_180"]["per_loop"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            ],
+        ),
+        (
+            "Lean 105",
+            C_BLUE,
+            "",
+            [
+                e15b["search_lean_105"]["grpo_10m_v2"]["arm_b_ban_escalation"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e18["search_looped_arm_b"]["lean_extended_105__adapt_R2_to_R6"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e20_s["arm_b_lean_105"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e21c["arm_b_full"]["lean_105"]["shared_last"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            ],
+        ),
+        (
+            "Souper 52",
+            C_PURPLE,
+            "5,3",
+            [
+                e14b["search_benchmarks"]["souper_52"]["arm_b_ban_escalation"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e18["search_looped_arm_b"]["souper_52__R4"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e20_s["arm_b_souper_52"]["at_budget"]["256"]["pass_rate"] * 100.0,
+                e21c["arm_b_full"]["souper_52"]["per_loop"]["at_budget"]["256"]["pass_rate"] * 100.0,
+            ],
+        ),
+    ]
+    for cname, col, dash, vals in fly_curves:
+        pts = [(xm2(i), ym2(v)) for i, v in enumerate(vals)]
+        svg.polyline(pts, stroke=col, dash=dash)
+        for i, (px, py) in enumerate(pts):
+            svg.circle(px, py, 4.2, fill=col)
+            if cname == "TA OOD":
+                dy = 15 if i <= 1 else -9
+            elif cname == "Lean 105":
+                dy = -9 if i <= 1 else 15
+            else:
+                dy = 15
+            svg.text(px, py + dy, f"{vals[i]:.1f}%", cls="val", anchor="middle", fill=col)
+
+    svg.text(
+        24,
+        426,
+        "Operational rule: default per_loop on Track A (+35/-0 on Souper 520 cost>=3, p=5.8e-11) and shared_last on Lean 4 (exact 80/105 parity at 2.6x lower VRAM). Flywheel + Exp 21b/c lifts all 3 OOD suites.",
+        cls="note",
+    )
+    svg.save(FIG_DIR / "fig8_kv_cache_asymmetry_and_flywheel.svg")
+
+
 def main() -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     make_fig1_depth_scaling()
@@ -770,7 +1031,9 @@ def main() -> None:
     make_fig4_joint_transfer_and_controls()
     make_fig5_test_time_search()
     make_fig6_parameter_scaling()
-    print(f"Generated 6 SVG figures in {FIG_DIR}:")
+    make_fig7_external_pareto()
+    make_fig8_kv_and_flywheel()
+    print(f"Generated 8 SVG figures in {FIG_DIR}:")
     for p in sorted(FIG_DIR.glob("*.svg")):
         print(f"  {p.name} ({p.stat().st_size:,} bytes)")
 

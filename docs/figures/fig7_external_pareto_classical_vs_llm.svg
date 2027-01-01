@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 445" width="1060" height="445">
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.title { font-size: 17px; font-weight: 700; fill: #0F172A; }
+.subtitle { font-size: 12px; fill: #475569; }
+.panel-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+.axis-label { font-size: 11.5px; font-weight: 600; fill: #334155; }
+.tick { font-size: 10.5px; fill: #475569; }
+.val { font-size: 10px; font-weight: 600; fill: #0F172A; }
+.legend { font-size: 11px; fill: #1E293B; }
+.note { font-size: 10px; fill: #64748B; }
+</style>
+<rect x="0" y="0" width="1060" height="445" fill="#FFFFFF" rx="6"/>
+<text x="24" y="28" class="title">Figure 7: External Baselines — 10.87M Looped v3_self vs. Classical Solvers &amp; 828x-Larger LLMs</text>
+<text x="24" y="46" class="subtitle">Matched B=256 kernel-step search (Exp 16, 17, 21c) — 0 external axioms on Lean 105; 0 LLM distillation; 0.44-0.61 GB VRAM for v3_self vs. 7.46 GB for Qwen3.5-9B.</text>
+<rect x="24.0" y="61.0" width="12.0" height="10.0" fill="#475569" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="45.0" y="70.0" class="legend" text-anchor="start">Uniform Mask Random</text>
+<rect x="173.6" y="61.0" width="12.0" height="10.0" fill="#DC2626" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="194.6" y="70.0" class="legend" text-anchor="start">Qwen3.5-4B / 9B (local)</text>
+<rect x="348.8" y="61.0" width="12.0" height="10.0" fill="#EA580C" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="369.8" y="70.0" class="legend" text-anchor="start">Classical OE / Rule BFS</text>
+<rect x="524.0" y="61.0" width="12.0" height="10.0" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="545.0" y="70.0" class="legend" text-anchor="start">v2 Plain GRPO (10M / 28M)</text>
+<rect x="712.0" y="61.0" width="12.0" height="10.0" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="733.0" y="70.0" class="legend" text-anchor="start">10.87M Looped v3_self (Flagship)</text>
+<rect x="62.0" y="106.0" width="295.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="62.0" y="96.0" class="panel-title" text-anchor="start">A. Track-A Frozen OOD (n=180)</text>
+<line x1="62.0" y1="361.0" x2="357.0" y2="361.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="364.5" class="tick" text-anchor="end">0%</text>
+<line x1="62.0" y1="312.4" x2="357.0" y2="312.4" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="315.9" class="tick" text-anchor="end">20%</text>
+<line x1="62.0" y1="263.9" x2="357.0" y2="263.9" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="267.4" class="tick" text-anchor="end">40%</text>
+<line x1="62.0" y1="215.3" x2="357.0" y2="215.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="218.8" class="tick" text-anchor="end">60%</text>
+<line x1="62.0" y1="166.7" x2="357.0" y2="166.7" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="170.2" class="tick" text-anchor="end">80%</text>
+<line x1="62.0" y1="118.1" x2="357.0" y2="118.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="121.6" class="tick" text-anchor="end">100%</text>
+<line x1="62.0" y1="361.0" x2="357.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="62.0" y1="106.0" x2="62.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="86.6" y1="361.0" x2="86.6" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="86.6" y="377.0" class="tick" text-anchor="middle">Rand</text>
+<line x1="135.8" y1="361.0" x2="135.8" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="135.8" y="377.0" class="tick" text-anchor="middle">Qwen9B*</text>
+<line x1="184.9" y1="361.0" x2="184.9" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="184.9" y="377.0" class="tick" text-anchor="middle">OE B256</text>
+<line x1="234.1" y1="361.0" x2="234.1" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="234.1" y="377.0" class="tick" text-anchor="middle">OE 10s</text>
+<line x1="283.2" y1="361.0" x2="283.2" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="283.2" y="377.0" class="tick" text-anchor="middle">v2 10M</text>
+<line x1="332.4" y1="361.0" x2="332.4" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="332.4" y="377.0" class="tick" text-anchor="middle">v3 11M</text>
+<text x="22.0" y="233.5" class="axis-label" text-anchor="middle" transform="rotate(-90.0 22.0 233.5)">Solve Rate (%)</text>
+<text x="209.5" y="395.0" class="axis-label" text-anchor="middle">Solver (*Qwen9B on n=60)</text>
+<rect x="71.3" y="361.0" width="30.5" height="0.0" fill="#475569" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="86.6" y="356.0" class="val" text-anchor="middle" fill="#475569">0.0%</text>
+<rect x="120.5" y="361.0" width="30.5" height="0.0" fill="#DC2626" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="135.8" y="356.0" class="val" text-anchor="middle" fill="#DC2626">0.0%</text>
+<rect x="169.7" y="334.0" width="30.5" height="27.0" fill="#EA580C" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="184.9" y="329.0" class="val" text-anchor="middle" fill="#EA580C">11.1%</text>
+<rect x="218.8" y="286.8" width="30.5" height="74.2" fill="#EA580C" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="234.1" y="281.8" class="val" text-anchor="middle" fill="#EA580C">30.6%</text>
+<rect x="268.0" y="238.2" width="30.5" height="122.8" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="283.2" y="233.2" class="val" text-anchor="middle" fill="#7C3AED">50.6%</text>
+<rect x="317.2" y="134.3" width="30.5" height="226.7" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="332.4" y="129.3" class="val" text-anchor="middle" fill="#2563EB">93.3%</text>
+<rect x="405.0" y="106.0" width="295.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="405.0" y="96.0" class="panel-title" text-anchor="start">B. Real Lean 4 Extended (n=105, 0 ax)</text>
+<line x1="405.0" y1="361.0" x2="700.0" y2="361.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="364.5" class="tick" text-anchor="end">0%</text>
+<line x1="405.0" y1="312.4" x2="700.0" y2="312.4" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="315.9" class="tick" text-anchor="end">20%</text>
+<line x1="405.0" y1="263.9" x2="700.0" y2="263.9" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="267.4" class="tick" text-anchor="end">40%</text>
+<line x1="405.0" y1="215.3" x2="700.0" y2="215.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="218.8" class="tick" text-anchor="end">60%</text>
+<line x1="405.0" y1="166.7" x2="700.0" y2="166.7" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="170.2" class="tick" text-anchor="end">80%</text>
+<line x1="405.0" y1="118.1" x2="700.0" y2="118.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="398.0" y="121.6" class="tick" text-anchor="end">100%</text>
+<line x1="405.0" y1="361.0" x2="700.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="405.0" y1="106.0" x2="405.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="429.6" y1="361.0" x2="429.6" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="429.6" y="377.0" class="tick" text-anchor="middle">Rand</text>
+<line x1="478.8" y1="361.0" x2="478.8" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="478.8" y="377.0" class="tick" text-anchor="middle">Qwen4B</text>
+<line x1="527.9" y1="361.0" x2="527.9" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="527.9" y="377.0" class="tick" text-anchor="middle">Qwen9B</text>
+<line x1="577.1" y1="361.0" x2="577.1" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="577.1" y="377.0" class="tick" text-anchor="middle">v2 28M</text>
+<line x1="626.2" y1="361.0" x2="626.2" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="626.2" y="377.0" class="tick" text-anchor="middle">RuleBFS</text>
+<line x1="675.4" y1="361.0" x2="675.4" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="675.4" y="377.0" class="tick" text-anchor="middle">v3 11M</text>
+<text x="552.5" y="395.0" class="axis-label" text-anchor="middle">Solver (all 0 external axioms)</text>
+<rect x="414.3" y="344.8" width="30.5" height="16.2" fill="#475569" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="429.6" y="339.8" class="val" text-anchor="middle" fill="#475569">6.7%</text>
+<rect x="463.5" y="312.4" width="30.5" height="48.6" fill="#DC2626" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="478.8" y="307.4" class="val" text-anchor="middle" fill="#DC2626">20.0%</text>
+<rect x="512.7" y="303.2" width="30.5" height="57.8" fill="#DC2626" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="527.9" y="298.2" class="val" text-anchor="middle" fill="#DC2626">23.8%</text>
+<rect x="561.8" y="231.5" width="30.5" height="129.5" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="577.1" y="226.5" class="val" text-anchor="middle" fill="#7C3AED">53.3%</text>
+<rect x="611.0" y="196.8" width="30.5" height="164.2" fill="#EA580C" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="626.2" y="191.8" class="val" text-anchor="middle" fill="#EA580C">67.6%</text>
+<rect x="660.2" y="176.0" width="30.5" height="185.0" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="675.4" y="171.0" class="val" text-anchor="middle" fill="#2563EB">76.2%</text>
+<rect x="748.0" y="106.0" width="295.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="748.0" y="96.0" class="panel-title" text-anchor="start">C. LLVM / Souper BV (n=52)</text>
+<line x1="748.0" y1="361.0" x2="1043.0" y2="361.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="741.0" y="364.5" class="tick" text-anchor="end">0%</text>
+<line x1="748.0" y1="312.4" x2="1043.0" y2="312.4" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="741.0" y="315.9" class="tick" text-anchor="end">20%</text>
+<line x1="748.0" y1="263.9" x2="1043.0" y2="263.9" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="741.0" y="267.4" class="tick" text-anchor="end">40%</text>
+<line x1="748.0" y1="215.3" x2="1043.0" y2="215.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="741.0" y="218.8" class="tick" text-anchor="end">60%</text>
+<line x1="748.0" y1="166.7" x2="1043.0" y2="166.7" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="741.0" y="170.2" class="tick" text-anchor="end">80%</text>
+<line x1="748.0" y1="118.1" x2="1043.0" y2="118.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="741.0" y="121.6" class="tick" text-anchor="end">100%</text>
+<line x1="748.0" y1="361.0" x2="1043.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="748.0" y1="106.0" x2="748.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="772.6" y1="361.0" x2="772.6" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="772.6" y="377.0" class="tick" text-anchor="middle">Rand</text>
+<line x1="821.8" y1="361.0" x2="821.8" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="821.8" y="377.0" class="tick" text-anchor="middle">Qwen4B</text>
+<line x1="870.9" y1="361.0" x2="870.9" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="870.9" y="377.0" class="tick" text-anchor="middle">Qwen9B</text>
+<line x1="920.1" y1="361.0" x2="920.1" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="920.1" y="377.0" class="tick" text-anchor="middle">v2 10M</text>
+<line x1="969.2" y1="361.0" x2="969.2" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="969.2" y="377.0" class="tick" text-anchor="middle">v3 11M</text>
+<line x1="1018.4" y1="361.0" x2="1018.4" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="1018.4" y="377.0" class="tick" text-anchor="middle">OE B256</text>
+<text x="895.5" y="395.0" class="axis-label" text-anchor="middle">Solver (OE 10s = 90.4%)</text>
+<rect x="757.3" y="361.0" width="30.5" height="0.0" fill="#475569" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="772.6" y="356.0" class="val" text-anchor="middle" fill="#475569">0.0%</text>
+<rect x="806.5" y="356.3" width="30.5" height="4.7" fill="#DC2626" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="821.8" y="351.3" class="val" text-anchor="middle" fill="#DC2626">1.9%</text>
+<rect x="855.7" y="342.3" width="30.5" height="18.7" fill="#DC2626" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="870.9" y="337.3" class="val" text-anchor="middle" fill="#DC2626">7.7%</text>
+<rect x="904.8" y="305.0" width="30.5" height="56.0" fill="#7C3AED" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="920.1" y="300.0" class="val" text-anchor="middle" fill="#7C3AED">23.1%</text>
+<rect x="954.0" y="225.6" width="30.5" height="135.4" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="969.2" y="220.6" class="val" text-anchor="middle" fill="#2563EB">55.8%</text>
+<rect x="1003.2" y="169.5" width="30.5" height="191.5" fill="#EA580C" stroke="none" stroke-width="0.0" rx="2.5"/>
+<text x="1018.4" y="164.5" class="val" text-anchor="middle" fill="#EA580C">78.8%</text>
+<text x="24.0" y="426.0" class="note" text-anchor="start">10.87M Looped v3_self dominates Track-A OOD (168/180 vs. 55/180 OE 10s, p&lt;1e-16) and Lean 105 (80/105 vs. 71/105 Rule BFS &amp; 25/105 Qwen3.5-9B); on Souper 52/520, &lt;100ms OE + v3_self hybrid reaches 43/52 &amp; 238/520.</text>
+</svg>

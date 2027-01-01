@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 445" width="1060" height="445">
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.title { font-size: 17px; font-weight: 700; fill: #0F172A; }
+.subtitle { font-size: 12px; fill: #475569; }
+.panel-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+.axis-label { font-size: 11.5px; font-weight: 600; fill: #334155; }
+.tick { font-size: 10.5px; fill: #475569; }
+.val { font-size: 10px; font-weight: 600; fill: #0F172A; }
+.legend { font-size: 11px; fill: #1E293B; }
+.note { font-size: 10px; fill: #64748B; }
+</style>
+<rect x="0" y="0" width="1060" height="445" fill="#FFFFFF" rx="6"/>
+<text x="24" y="28" class="title">Figure 8: Looped KV-Cache Track Asymmetry (Exp 21c) &amp; Pure From-Scratch Flywheel Progression</text>
+<text x="24" y="46" class="subtitle">Left: per_loop vs. shared_last KV caching across Track A &amp; B (10.87M v3_self). Right: B=256 Arm B lift across v2 -&gt; v3_self -&gt; post-Exp 21b/c (zero LLM distillation).</text>
+<rect x="24.0" y="61.0" width="12.0" height="10.0" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="45.0" y="70.0" class="legend" text-anchor="start">per_loop KV (Track-A default)</text>
+<rect x="237.6" y="61.0" width="12.0" height="10.0" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2"/>
+<text x="258.6" y="70.0" class="legend" text-anchor="start">shared_last KV (Lean default)</text>
+<line x1="451.2" y1="66.0" x2="467.2" y2="66.0" stroke="#EA580C" stroke-width="2.6"/>
+<circle cx="459.2" cy="66.0" r="3.2" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="472.2" y="70.0" class="legend" text-anchor="start">Track-A OOD 180</text>
+<line x1="575.2" y1="66.0" x2="591.2" y2="66.0" stroke="#2563EB" stroke-width="2.6"/>
+<circle cx="583.2" cy="66.0" r="3.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="596.2" y="70.0" class="legend" text-anchor="start">Lean 105 (0 ax)</text>
+<line x1="699.2" y1="66.0" x2="715.2" y2="66.0" stroke="#7C3AED" stroke-width="2.4" stroke-dasharray="4,3"/>
+<text x="720.2" y="70.0" class="legend" text-anchor="start">LLVM / Souper 52</text>
+<rect x="62.0" y="106.0" width="435.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="62.0" y="96.0" class="panel-title" text-anchor="start">A. Looped KV-Cache Asymmetry (Exp 21c)</text>
+<line x1="62.0" y1="361.0" x2="497.0" y2="361.0" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="364.5" class="tick" text-anchor="end">0%</text>
+<line x1="62.0" y1="313.8" x2="497.0" y2="313.8" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="317.3" class="tick" text-anchor="end">20%</text>
+<line x1="62.0" y1="266.6" x2="497.0" y2="266.6" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="270.1" class="tick" text-anchor="end">40%</text>
+<line x1="62.0" y1="219.3" x2="497.0" y2="219.3" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="222.8" class="tick" text-anchor="end">60%</text>
+<line x1="62.0" y1="172.1" x2="497.0" y2="172.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="175.6" class="tick" text-anchor="end">80%</text>
+<line x1="62.0" y1="124.9" x2="497.0" y2="124.9" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="55.0" y="128.4" class="tick" text-anchor="end">100%</text>
+<line x1="62.0" y1="361.0" x2="497.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="62.0" y1="106.0" x2="62.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="116.4" y1="361.0" x2="116.4" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="116.4" y="377.0" class="tick" text-anchor="middle">TA OOD B=64</text>
+<line x1="225.1" y1="361.0" x2="225.1" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="225.1" y="377.0" class="tick" text-anchor="middle">TA OOD B=256</text>
+<line x1="333.9" y1="361.0" x2="333.9" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="333.9" y="377.0" class="tick" text-anchor="middle">Souper c&gt;=3 B=64</text>
+<line x1="442.6" y1="361.0" x2="442.6" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="442.6" y="377.0" class="tick" text-anchor="middle">Lean 105 B=256</text>
+<text x="22.0" y="233.5" class="axis-label" text-anchor="middle" transform="rotate(-90.0 22.0 233.5)">Solve Rate (%)</text>
+<text x="279.5" y="395.0" class="axis-label" text-anchor="middle">Benchmark &amp; Search Budget</text>
+<rect x="88.4" y="149.8" width="26.0" height="211.2" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="118.4" y="164.2" width="26.0" height="196.8" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="101.4" y="144.8" class="val" text-anchor="middle" fill="#2563EB">89.4%</text>
+<text x="131.4" y="159.2" class="val" text-anchor="middle" fill="#0D9488">83.3%</text>
+<text x="116.4" y="130.8" class="note" text-anchor="middle" fill="#64748B">p=0.035</text>
+<rect x="197.1" y="140.6" width="26.0" height="220.4" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="227.1" y="145.9" width="26.0" height="215.1" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="210.1" y="135.6" class="val" text-anchor="middle" fill="#2563EB">93.3%</text>
+<text x="240.1" y="140.9" class="val" text-anchor="middle" fill="#0D9488">91.1%</text>
+<text x="225.1" y="121.6" class="note" text-anchor="middle" fill="#64748B">0.61/0.39G</text>
+<rect x="305.9" y="209.5" width="26.0" height="151.5" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="335.9" y="278.4" width="26.0" height="82.6" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="318.9" y="204.5" class="val" text-anchor="middle" fill="#2563EB">64.2%</text>
+<text x="348.9" y="273.4" class="val" text-anchor="middle" fill="#0D9488">35.0%</text>
+<text x="333.9" y="190.5" class="note" text-anchor="middle" fill="#DC2626">p=5.8e-11!</text>
+<rect x="414.6" y="181.1" width="26.0" height="179.9" fill="#2563EB" stroke="none" stroke-width="0.0" rx="2.0"/>
+<rect x="444.6" y="181.1" width="26.0" height="179.9" fill="#0D9488" stroke="none" stroke-width="0.0" rx="2.0"/>
+<text x="427.6" y="176.1" class="val" text-anchor="middle" fill="#2563EB">76.2%</text>
+<text x="457.6" y="176.1" class="val" text-anchor="middle" fill="#0D9488">76.2%</text>
+<text x="442.6" y="162.1" class="note" text-anchor="middle" fill="#64748B">1.14/0.44G</text>
+<rect x="565.0" y="106.0" width="470.0" height="255.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.0" rx="3"/>
+<text x="565.0" y="96.0" class="panel-title" text-anchor="start">B. Pure From-Scratch Flywheel Trajectory (Arm B, B=256)</text>
+<line x1="565.0" y1="346.7" x2="1035.0" y2="346.7" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="558.0" y="350.2" class="tick" text-anchor="end">20%</text>
+<line x1="565.0" y1="289.4" x2="1035.0" y2="289.4" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="558.0" y="292.9" class="tick" text-anchor="end">40%</text>
+<line x1="565.0" y1="232.1" x2="1035.0" y2="232.1" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="558.0" y="235.6" class="tick" text-anchor="end">60%</text>
+<line x1="565.0" y1="174.8" x2="1035.0" y2="174.8" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="558.0" y="178.3" class="tick" text-anchor="end">80%</text>
+<line x1="565.0" y1="117.5" x2="1035.0" y2="117.5" stroke="#E2E8F0" stroke-width="1.0"/>
+<text x="558.0" y="121.0" class="tick" text-anchor="end">100%</text>
+<line x1="565.0" y1="361.0" x2="1035.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="565.0" y1="106.0" x2="565.0" y2="361.0" stroke="#334155" stroke-width="1.2"/>
+<line x1="623.8" y1="361.0" x2="623.8" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="623.8" y="377.0" class="tick" text-anchor="middle">v2 Plain 10M</text>
+<line x1="741.2" y1="361.0" x2="741.2" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="741.2" y="377.0" class="tick" text-anchor="middle">v2 Looped 11M</text>
+<line x1="858.8" y1="361.0" x2="858.8" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="858.8" y="377.0" class="tick" text-anchor="middle">v3_self 11M</text>
+<line x1="976.2" y1="361.0" x2="976.2" y2="365.0" stroke="#334155" stroke-width="1.0"/>
+<text x="976.2" y="377.0" class="tick" text-anchor="middle">v3_self +21b/c</text>
+<text x="525.0" y="233.5" class="axis-label" text-anchor="middle" transform="rotate(-90.0 525.0 233.5)">Solve Rate (%)</text>
+<text x="800.0" y="395.0" class="axis-label" text-anchor="middle">Training &amp; Verification Milestone</text>
+<polyline fill="none" stroke="#EA580C" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="623.8,259.1 741.2,268.7 858.8,146.1 976.2,136.6"/>
+<circle cx="623.8" cy="259.1" r="4.2" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="623.8" y="274.1" class="val" text-anchor="middle" fill="#EA580C">50.6%</text>
+<circle cx="741.2" cy="268.7" r="4.2" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="741.2" y="283.7" class="val" text-anchor="middle" fill="#EA580C">47.2%</text>
+<circle cx="858.8" cy="146.1" r="4.2" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="858.8" y="137.1" class="val" text-anchor="middle" fill="#EA580C">90.0%</text>
+<circle cx="976.2" cy="136.6" r="4.2" fill="#EA580C" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="976.2" y="127.6" class="val" text-anchor="middle" fill="#EA580C">93.3%</text>
+<polyline fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="623.8,253.9 741.2,245.7 858.8,215.7 976.2,185.7"/>
+<circle cx="623.8" cy="253.9" r="4.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="623.8" y="244.9" class="val" text-anchor="middle" fill="#2563EB">52.4%</text>
+<circle cx="741.2" cy="245.7" r="4.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="741.2" y="236.7" class="val" text-anchor="middle" fill="#2563EB">55.2%</text>
+<circle cx="858.8" cy="215.7" r="4.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="858.8" y="230.7" class="val" text-anchor="middle" fill="#2563EB">65.7%</text>
+<circle cx="976.2" cy="185.7" r="4.2" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="976.2" y="200.7" class="val" text-anchor="middle" fill="#2563EB">76.2%</text>
+<polyline fill="none" stroke="#7C3AED" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="623.8,337.9 741.2,337.9 858.8,249.7 976.2,244.2"/>
+<circle cx="623.8" cy="337.9" r="4.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="623.8" y="352.9" class="val" text-anchor="middle" fill="#7C3AED">23.1%</text>
+<circle cx="741.2" cy="337.9" r="4.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="741.2" y="352.9" class="val" text-anchor="middle" fill="#7C3AED">23.1%</text>
+<circle cx="858.8" cy="249.7" r="4.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="858.8" y="264.7" class="val" text-anchor="middle" fill="#7C3AED">53.8%</text>
+<circle cx="976.2" cy="244.2" r="4.2" fill="#7C3AED" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="976.2" y="259.2" class="val" text-anchor="middle" fill="#7C3AED">55.8%</text>
+<text x="24.0" y="426.0" class="note" text-anchor="start">Operational rule: default per_loop on Track A (+35/-0 on Souper 520 cost&gt;=3, p=5.8e-11) and shared_last on Lean 4 (exact 80/105 parity at 2.6x lower VRAM). Flywheel + Exp 21b/c lifts all 3 OOD suites.</text>
+</svg>

@@ -41,9 +41,11 @@
 
 ![Compute-Matched Test-Time Search Scaling](docs/figures/fig5_test_time_search_scaling.svg)
 
-![Matched Plain Parameter Scaling Law](docs/figures/fig6_parameter_scaling_law.svg)
+![External Baselines: 10.87M Looped v3_self vs. Classical Solvers & LLMs](docs/figures/fig7_external_pareto_classical_vs_llm.svg)
 
-*(Additional figures in [`docs/figures/`](docs/figures/): [`fig2_wit_pareto_frontier.svg`](docs/figures/fig2_wit_pareto_frontier.svg), [`fig3_mudd_xsa_factorial.svg`](docs/figures/fig3_mudd_xsa_factorial.svg), [`fig4_joint_transfer_and_controls.svg`](docs/figures/fig4_joint_transfer_and_controls.svg).)*
+![Looped KV-Cache Asymmetry & Pure From-Scratch Flywheel](docs/figures/fig8_kv_cache_asymmetry_and_flywheel.svg)
+
+*(Additional figures in [`docs/figures/`](docs/figures/): [`fig2_wit_pareto_frontier.svg`](docs/figures/fig2_wit_pareto_frontier.svg), [`fig3_mudd_xsa_factorial.svg`](docs/figures/fig3_mudd_xsa_factorial.svg), [`fig4_joint_transfer_and_controls.svg`](docs/figures/fig4_joint_transfer_and_controls.svg), [`fig6_parameter_scaling_law.svg`](docs/figures/fig6_parameter_scaling_law.svg).)*
 
 ---
 
@@ -54,8 +56,8 @@
 3. **`Plain` RoPE + QK-Norm + SwiGLU beats `MUDD + XSA` ([Exp 08](docs/experiments/08_mudd_xsa_ablation.md)):** Higher Rung-1 OOD (`+6.5 pp`, `p = 0.023`), `1.62×` faster training, and `2.7×` lower training VRAM (`2.33 GB` vs. `6.28 GB`).
 4. **Sign-Aware Rollback GRPO + Witness `EVAL` + Native `BAN` Escalation compound ([Exp 02](docs/experiments/02_milestone4_core_ablations.md), [Exp 14](docs/experiments/14_phase63_learn_eval_and_external_transfer.md), [Exp 14b](docs/experiments/14b_v2_search_and_k4.md)):** Prevents naive-RL `BACK` collapse, more than doubles Track-A OOD greedy accuracy (`17.8% → 43.3%`, `p = 3.54e-9`), and lets `BAN` Escalation statistically beat `Best-of-N` (`p = 0.0391`) and `BFS-Tree` (`p = 0.0215`) at matched `B = 256` compute.
 5. **Verified symbolic mastery without mask dependency ([Exp 13b](docs/experiments/13b_reviewer_controls.md)):** Raw 256-way unmasked decoding yields **`0/1,149` discordant pairs** across Spec 9 + ID + Rung-1 (`10/52` identical on Souper), while step-matched `v2` Joint SFT beats a `3,920`-step Track-B specialist on Lean `105` (`52/105` vs. `42/105`, `p = 0.0213`, `0` pure axioms).
-6. **Pure from-scratch verified flywheel + weight-tied recurrent depth (`looped_1p_4r_1c_384d`) delivers a step-change at `10.87M` ([Exp 18](docs/experiments/18_looped_depth_ablation.md), [Exp 20](docs/experiments/20_v3_flywheel_and_lemmas.md)):** Scaling `data/joint_ab_v3_self/` to `60.53M` verified tokens (`0` external LLM distillation) + `180`-step Multi-`BAN` GRPO with explicit `dup_ban_penalty = 0.12` jumps a single `10.87M` checkpoint (`0.35–0.48 GB` eval VRAM) to **99.0% Track-A ID**, **90.0% Track-A OOD (`162/180`)**, **53.8% LLVM/Souper (`28/52`)**, and **65.7% Lean `105` (`69/105`, `70/105` fallback bank, `0` pure axioms — tying Classical Rule BFS `71/105` and beating `828×`-larger `Qwen3.5-9B` `25/105`)**.
-7. **Zero trusted external axioms + real-world compiler/Lean bridges ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md)):** Upgrading Track-B `O_SMT` (`lean/TraceTT/OracleBridge.lean`) to Lean 4's native `omega`/`grind`/`bv_decide` certifies all `105/105` `Lean Extended` theorems (including `StateSpace.Inv` and `miniF2F.Algebra`) with **`0` external axioms**, while Track-A exports checkable Lean 4 `bv_decide` LRAT certificates (`21/21` verified). On `520` stratified Souper `.opt` / LLVM IR peepholes, a `<100ms` classical-first hybrid router (`OE 0.1s → v3_self Arm B`) reaches **`218/520` (`41.9%`, `p = 5.9e-6` vs. `0.5s` classical, `218/218` Z3 verified)**, and `14/16` (`87.5%`) live Mathlib-free `.lean` files round-trip cleanly through `lean` CLI with `0` untrusted axioms.
+6. **Pure from-scratch verified flywheel + weight-tied recurrent depth (`looped_1p_4r_1c_384d`) delivers a step-change at `10.87M` ([Exp 18](docs/experiments/18_looped_depth_ablation.md), [Exp 20](docs/experiments/20_v3_flywheel_and_lemmas.md), [Exp 21b/21c](docs/REPORT.md#46-post-exp-21-kernelmask-hardening--paired-kv-cache-audit-exp-21b--exp-21c-zero-retraining)):** Scaling `data/joint_ab_v3_self/` to `60.53M` verified tokens (`0` external LLM distillation) + `180`-step Multi-`BAN` GRPO + post-audit sound `TRY` elaboration and Exact-`BAN` trie blocking lifts a single `10.87M` checkpoint (`0.44–0.61 GB` eval VRAM) to **99.0% Track-A ID (`495/500`)**, **93.3% Track-A OOD (`168/180` Arm B `per_loop`, `0 dup_ban`)**, **55.8%–57.7% LLVM/Souper (`29–30/52` Arm B)**, and **76.2% Lean `105` (`80/105`, `0` external axioms across all solves — `+9` above Classical Rule BFS `71/105` and beating `828×`-larger `Qwen3.5-9B` `25/105`)**.
+7. **Zero trusted external axioms + real-world compiler/Lean bridges ([Exp 21](docs/experiments/21_v1_systems_and_zero_axiom.md), [Exp 21c](docs/REPORT.md#46-post-exp-21-kernelmask-hardening--paired-kv-cache-audit-exp-21b--exp-21c-zero-retraining)):** Upgrading Track-B `O_SMT` (`lean/TraceTT/OracleBridge.lean`) to Lean 4's native `omega`/`grind`/`bv_decide` certifies all `105/105` `Lean Extended` theorems (including `StateSpace.Inv` and `miniF2F.Algebra`) with **`0` external axioms**, while Track-A exports checkable Lean 4 `bv_decide` LRAT certificates (`21/21` verified). On `520` stratified Souper `.opt` / LLVM IR peepholes, a `<100ms` classical-first hybrid router (`OE 0.1s → v3_self Arm B`) reaches **`218/520` (`41.9%` `shared_last`, `p = 5.9e-6` vs. `0.5s` classical, `218/218` Z3 verified)** and **`238/520` (`45.8%` `per_loop`, `cost_ge3_bithacks_ite` `77/120`, `p = 5.8e-11`)**, and `14/16` (`87.5%`) live Mathlib-free `.lean` files round-trip cleanly through `lean` CLI with `0` untrusted axioms.
 
 ---
 
@@ -66,7 +68,7 @@
 (cd lean && lake build)
 .venv/bin/maturin develop --offline --manifest-path crates/tracett-py/Cargo.toml
 
-# 2. Run the full verification suites (36 Rust kernel/soundness/Lean tests + 169 CPU Python tests)
+# 2. Run the full verification suites (37 Rust kernel/soundness/Lean tests + 169 CPU Python tests)
 cargo test --offline -p tracett-core
 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -v
 
@@ -76,7 +78,7 @@ cargo run --release --offline -p tracett-core --bin diff_fuzz -- --ground 100000
 # 4. Launch the Interactive Local TraceTT Language Workbench (Rust Track-A + Lean 4 MetaM)
 .venv/bin/python -m tracett_lm.workbench --host 127.0.0.1 --port 8765
 
-# 5. Regenerate all 6 publication SVG figures from checkpoints/exp05..exp15*.json
+# 5. Regenerate all 8 publication SVG figures from checkpoints/exp05..exp21c*.json
 .venv/bin/python experiments/make_figures.py
 ```
 
