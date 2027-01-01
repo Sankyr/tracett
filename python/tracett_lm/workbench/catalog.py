@@ -26,21 +26,48 @@ from tracett_lm.train.curricula import (
 )
 from tracett_lm.workbench.pretty import pretty_print_cmd
 
-SEARCH_STRATEGIES: list[dict[str, str]] = [
+SEARCH_STRATEGIES: list[dict[str, Any]] = [
     {
         "id": "best_of_n",
         "label": "Arm A: Best-of-N (Parallel)",
         "description": "Independent attempts (greedy + mixed temperatures), short-circuiting on QED.",
+        "requires_checkpoint": True,
+        "requires_value_head": False,
     },
     {
         "id": "ban_escalation",
         "label": "Arm B: BAN Escalation",
         "description": "Single session that rolls back stalled attempts into Zone-2 BAN tombstones.",
+        "requires_checkpoint": True,
+        "requires_value_head": False,
     },
     {
         "id": "bfs_tree",
         "label": "Arm C: BFS-Tree (Verifier-Pruned)",
         "description": "Log-prob best-first tree search expanding multiple candidates and pruning dead FAILs.",
+        "requires_checkpoint": True,
+        "requires_value_head": False,
+    },
+    {
+        "id": "ban_mcts",
+        "label": "Arm D: Stationary BAN-PUCT (Value-Guided)",
+        "description": "Stationary multi-restart PUCT guided by ProcessValueHead V(snapshot) + Zone-2 BAN promotion.",
+        "requires_checkpoint": True,
+        "requires_value_head": True,
+    },
+    {
+        "id": "classical_solver",
+        "label": "Classical Solver (OE / Rule BFS · Non-Neural)",
+        "description": "Track-A cost-ordered bottom-up AST enumerator or Track-B deterministic rule BFS (no checkpoint required).",
+        "requires_checkpoint": False,
+        "requires_value_head": False,
+    },
+    {
+        "id": "random_mask",
+        "label": "Uniform Mask Random Search (Non-Neural)",
+        "description": "Uniform sampling over legal syntax/mask.rs tokens (no checkpoint required).",
+        "requires_checkpoint": False,
+        "requires_value_head": False,
     },
 ]
 
@@ -166,6 +193,7 @@ def build_catalog_payload(
     root_dir: Path,
     *,
     checkpoints: list[dict[str, Any]],
+    value_heads: list[dict[str, Any]] | None = None,
     cache: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Assemble the full `/api/catalog` JSON payload."""
@@ -197,6 +225,7 @@ def build_catalog_payload(
         "datasets": datasets_payload,
         "procedural_sources": WORKBENCH_PROCEDURAL_SOURCES,
         "checkpoints": checkpoints,
+        "value_heads": list(value_heads) if value_heads is not None else [],
         "search_strategies": SEARCH_STRATEGIES,
         "default_search_strategy": "ban_escalation",
         "default_max_cmd_tokens": 140,

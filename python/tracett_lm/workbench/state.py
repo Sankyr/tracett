@@ -17,6 +17,11 @@ import torch
 import torch.nn.functional as F
 import tracett_core
 
+from tracett_lm.baselines.classical import (
+    run_classical_track_a_budgeted,
+    run_classical_track_b_bfs,
+    run_random_mask_search,
+)
 from tracett_lm.data.segmenter import extract_sft_segments, strip_wit_from_tokens
 from tracett_lm.data.track_b import build_track_b_forced_recovery_problems
 from tracett_lm.eval.forced_recovery import build_forced_recovery_problems
@@ -27,12 +32,14 @@ from tracett_lm.model.decode import (
     batched_decode_one_turn,
     default_kv_cache_mode,
 )
+from tracett_lm.model.value_head import load_value_head
 from tracett_lm.search import (
     has_surviving_zone2_learn,
     is_pure_lean_problem,
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
+    run_arm_d_ban_mcts,
 )
 from tracett_lm.session import make_session, replay_session
 from tracett_lm.tokens import (
@@ -167,31 +174,60 @@ def evaluate_wit_counterexample(
 # Checkpoint Auto-Discovery & Live Model Assistant
 # ============================================================================
 
+def _format_param_count(n_params: int, *, preset: str = "") -> str:
+    if n_params >= 1_000_000:
+        m = n_params / 1_000_000.0
+        if preset == "8l_160d" and 2.8 <= m <= 3.2:
+            return "3M"
+        if m >= 10.0:
+            return f"{m:.1f}M"
+        return f"{m:.2f}M"
+    if n_params >= 1_000:
+        return f"{n_params / 1_000.0:.0f}K"
+    return str(n_params)
+
+
 def _format_arch_preset_badge(n_params: int | None, mcfg: dict[str, Any]) -> str | None:
-    """Format a compact architecture & parameter-count badge (e.g. `9.71M 12l_256d`)."""
-    nl = mcfg.get("n_layers")
+    """Format a compact architecture & parameter-count badge (e.g. `10.9M looped_1p_4r_1c_384d (R=4)`)."""
     dm = mcfg.get("d_model")
+    n_core = int(mcfg.get("n_core_layers") or 0)
+    if n_core > 0 and dm is not None:
+        n_p = int(mcfg.get("n_prelude_layers") or 0)
+        n_c = int(mcfg.get("n_coda_layers") or 0)
+        r_val = int(mcfg.get("num_loops") or 1)
+        preset = f"looped_{n_p}p_{n_core}r_{n_c}c_{int(dm)}d (R={r_val})"
+        if n_params is None:
+            return preset
+        return f"{_format_param_count(n_params, preset=preset)} {preset}"
+
+    nl = mcfg.get("n_layers")
     if nl is None or dm is None:
         return None
     preset = f"{int(nl)}l_{int(dm)}d"
     if n_params is None:
         return preset
-    if n_params >= 1_000_000:
-        m = n_params / 1_000_000.0
-        if preset == "8l_160d" and 2.8 <= m <= 3.2:
-            p_str = "3M"
-        elif m >= 10.0:
-            p_str = f"{m:.1f}M"
-        else:
-            p_str = f"{m:.2f}M"
-        return f"{p_str} {preset}"
-    if n_params >= 1_000:
-        return f"{n_params / 1_000.0:.0f}K {preset}"
-    return f"{n_params} {preset}"
+    return f"{_format_param_count(n_params, preset=preset)} {preset}"
+
+
+def _resolve_kv_cache_mode(
+    kv_cache_mode: str | None,
+    *,
+    backend: str,
+    is_looped: bool,
+) -> str | None:
+    if not is_looped:
+        return None
+    if kv_cache_mode is None or kv_cache_mode in ("", "auto"):
+        return default_kv_cache_mode(backend, is_looped=True)
+    if kv_cache_mode not in ("per_loop", "shared_last"):
+        raise ValueError(
+            f"Unsupported kv_cache_mode {kv_cache_mode!r} (expected 'auto', 'per_loop', or 'shared_last')."
+        )
+    return kv_cache_mode
 
 
 def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
-    """Inspect a `.pt` checkpoint on CPU to detect architecture, params, stage, and native flags."""
+    """Inspect a `.pt` checkpoint on CPU to detect architecture, params, stage, looped/value-head info, and flags."""
     name = ckpt_path.stem
     lower = name.lower()
     is_grpo = "grpo" in lower
@@ -209,10 +245,16 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
         "name": ckpt_path.name,
         "path": str(ckpt_path),
         "size_mb": round(ckpt_path.stat().st_size / (1024 * 1024), 1),
+        "is_value_head": False,
+        "has_model_state_dict": False,
         "stage": "GRPO" if is_grpo else "SFT",
         "backend": inferred_backend,
+        "d_model": None,
         "n_params": None,
         "arch_label": None,
+        "is_looped": False,
+        "num_loops": None,
+        "default_kv_cache_mode": None,
         "use_mudd": True,
         "use_xsa": True,
         "default_strip_wit": default_strip_wit,
@@ -224,7 +266,56 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
     }
     try:
         raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if not isinstance(raw, dict):
+            return meta
+        has_vh = "value_head_state_dict" in raw or "value_head_config" in raw
+        has_lm = isinstance(raw.get("model_state_dict"), dict)
+        meta["has_model_state_dict"] = has_lm
+
+        if has_vh and not has_lm:
+            vh_cfg = raw.get("value_head_config") or {}
+            vh_sd = raw.get("value_head_state_dict") or {}
+            has_jepa = isinstance(raw.get("jepa_state_dict"), dict)
+            d_model = int(vh_cfg["d_model"]) if vh_cfg.get("d_model") is not None else None
+            n_params = (
+                int(sum(int(t.numel()) for t in vh_sd.values() if isinstance(t, torch.Tensor)))
+                if isinstance(vh_sd, dict)
+                else None
+            )
+            stats = raw.get("stats") or {}
+            best_auroc = stats.get("best_val_auroc")
+            arm = str(raw.get("arm") or ("bce_plus_jepa" if has_jepa else "bce_only"))
+            backbone_ckpt = raw.get("backbone_checkpoint")
+            vh_tags: list[str] = ["ValueHead"]
+            if d_model is not None:
+                vh_tags.append(f"{d_model}d")
+            vh_tags.append("BCE+JEPA" if has_jepa else "BCE")
+            if best_auroc is not None:
+                vh_tags.append(f"AUROC {float(best_auroc):.3f}")
+            del raw
+            return {
+                "name": ckpt_path.name,
+                "path": str(ckpt_path),
+                "size_mb": meta["size_mb"],
+                "is_value_head": True,
+                "has_model_state_dict": False,
+                "has_jepa": has_jepa,
+                "d_model": d_model,
+                "n_params": n_params,
+                "arm": arm,
+                "backbone_checkpoint": str(backbone_ckpt) if backbone_ckpt else None,
+                "best_val_auroc": round(float(best_auroc), 4) if best_auroc is not None else None,
+                "tags": vh_tags,
+            }
+
         mcfg = raw.get("model_config") or {}
+        if mcfg.get("d_model") is not None:
+            meta["d_model"] = int(mcfg["d_model"])
+        n_core = int(mcfg.get("n_core_layers") or 0)
+        if n_core > 0:
+            meta["is_looped"] = True
+            meta["num_loops"] = int(mcfg.get("num_loops") or 4)
+            meta["default_kv_cache_mode"] = str(mcfg.get("kv_cache_mode") or "per_loop")
         if "use_mudd" in mcfg:
             meta["use_mudd"] = bool(mcfg["use_mudd"])
         if "use_xsa" in mcfg:
@@ -283,12 +374,29 @@ def infer_checkpoint_metadata(ckpt_path: Path) -> dict[str, Any]:
     return meta
 
 
-def discover_checkpoints(checkpoints_dir: str | Path) -> list[dict[str, Any]]:
+def _scan_checkpoint_dir(checkpoints_dir: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     p = Path(checkpoints_dir)
     if not p.exists():
-        return []
-    files = sorted(p.glob("*.pt"), key=lambda x: x.name)
-    return [infer_checkpoint_metadata(f) for f in files]
+        return [], []
+    policy_ckpts: list[dict[str, Any]] = []
+    value_heads: list[dict[str, Any]] = []
+    for f in sorted(p.glob("*.pt"), key=lambda x: x.name):
+        meta = infer_checkpoint_metadata(f)
+        if meta.get("is_value_head"):
+            value_heads.append(meta)
+        elif meta.get("has_model_state_dict"):
+            policy_ckpts.append(meta)
+    return policy_ckpts, value_heads
+
+
+def discover_checkpoints(checkpoints_dir: str | Path) -> list[dict[str, Any]]:
+    policy_ckpts, _ = _scan_checkpoint_dir(checkpoints_dir)
+    return policy_ckpts
+
+
+def discover_value_heads(checkpoints_dir: str | Path) -> list[dict[str, Any]]:
+    _, value_heads = _scan_checkpoint_dir(checkpoints_dir)
+    return value_heads
 
 
 def _safe_detokenize(tokens: list[int]) -> str:
@@ -314,11 +422,22 @@ class ModelManager:
     model: Any = None
     ckpt_meta: dict[str, Any] | None = None
     _catalog_cache: list[dict[str, Any]] | None = None
+    _value_heads_cache: list[dict[str, Any]] | None = None
+
+    def _refresh_scan(self) -> None:
+        self._catalog_cache, self._value_heads_cache = _scan_checkpoint_dir(self.checkpoints_dir)
 
     def list_checkpoints(self, *, refresh: bool = False) -> list[dict[str, Any]]:
         if self._catalog_cache is None or refresh:
-            self._catalog_cache = discover_checkpoints(self.checkpoints_dir)
+            self._refresh_scan()
+        assert self._catalog_cache is not None
         return self._catalog_cache
+
+    def list_value_heads(self, *, refresh: bool = False) -> list[dict[str, Any]]:
+        if self._value_heads_cache is None or refresh:
+            self._refresh_scan()
+        assert self._value_heads_cache is not None
+        return self._value_heads_cache
 
     def unload(self) -> None:
         if self.model is not None:
@@ -371,6 +490,7 @@ class ModelManager:
         max_cmd_tokens: int = 140,
         seed: int | None = None,
         backend: str = "track_a",
+        num_loops: int | None = None,
         kv_cache_mode: str | None = None,
     ) -> dict[str, Any]:
         """Generate one command from the active checkpoint without mutating `session`."""
@@ -397,10 +517,15 @@ class ModelManager:
         gen = torch.Generator(device="cpu")
         gen.manual_seed(int(seed) if seed is not None else random.randint(1, 2**31 - 1))
 
-        eff_kv_cache_mode = (
-            kv_cache_mode
-            if kv_cache_mode is not None
-            else default_kv_cache_mode(backend, is_looped=model.is_looped)
+        eff_loops = (
+            max(1, min(16, int(num_loops)))
+            if (model.is_looped and num_loops is not None)
+            else (int(model.config.num_loops) if model.is_looped else None)
+        )
+        eff_kv_cache_mode = _resolve_kv_cache_mode(
+            kv_cache_mode,
+            backend=backend,
+            is_looped=model.is_looped,
         )
         cmds, _, _ = batched_decode_one_turn(
             model,
@@ -414,6 +539,7 @@ class ModelManager:
             use_mask=use_mask,
             zone3_empties=[zone3_empty],
             already_trimmed=True,
+            num_loops=eff_loops if model.is_looped else None,
             kv_cache_mode=eff_kv_cache_mode,
         )
         cmd_tokens = cmds[0]
@@ -431,6 +557,8 @@ class ModelManager:
             "top_p": float(top_p),
             "strip_wit": strip_wit,
             "flat_cot": flat_cot,
+            "num_loops": eff_loops,
+            "kv_cache_mode": eff_kv_cache_mode,
         }
 
     @torch.inference_mode()
@@ -447,6 +575,7 @@ class ModelManager:
         strip_wit: bool = False,
         flat_cot: bool = False,
         top_k: int = 12,
+        num_loops: int | None = None,
     ) -> dict[str, Any]:
         """Compute next-token probabilities & Shannon entropy at `prefix_tokens`."""
         if self.model is None:
@@ -471,9 +600,14 @@ class ModelManager:
         if len(full_seq) > max_seq_len:
             full_seq = [BOS_ID] + full_seq[-(max_seq_len - 1) :]
 
+        eff_loops = (
+            max(1, min(16, int(num_loops)))
+            if (model.is_looped and num_loops is not None)
+            else (int(model.config.num_loops) if model.is_looped else None)
+        )
         inp = torch.tensor([full_seq], dtype=torch.long, device=dev_obj)
         with amp_context(dev_obj):
-            logits = model(inp, use_cache=False)
+            logits = model(inp, use_cache=False, num_loops=eff_loops if model.is_looped else None)
         next_logits = logits[0, -1, :].float().cpu()
 
         if use_mask:
@@ -523,10 +657,108 @@ class ModelManager:
             "device": self.loaded_device,
             "use_mask": use_mask,
             "temperature": float(temperature),
+            "num_loops": eff_loops,
             "entropy_nats": round(entropy_nats, 4),
             "entropy_bits": round(entropy_bits, 4),
             "top_k": top_entries,
             "probs": probs_map,
+        }
+
+
+@dataclass
+class ValueHeadManager:
+    """Manages loading/unloading a `ProcessValueHead` checkpoint alongside the active `TraceTTLM`."""
+
+    checkpoints_dir: Path
+    loaded_path: str | None = None
+    loaded_device: str = "cpu"
+    value_head: Any = None
+    ckpt_meta: dict[str, Any] | None = None
+
+    def unload(self) -> None:
+        if self.value_head is not None:
+            del self.value_head
+            self.value_head = None
+        self.loaded_path = None
+        self.ckpt_meta = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def ensure_loaded(self, vh_name_or_path: str, device: str = "cpu") -> Any:
+        if device == "cuda" and not torch.cuda.is_available():
+            device = "cpu"
+        target = Path(vh_name_or_path)
+        if not target.is_absolute():
+            cand = self.checkpoints_dir / target
+            if cand.exists():
+                target = cand
+        target_str = str(target.resolve())
+        if not target.exists():
+            raise FileNotFoundError(f"ValueHead checkpoint not found: {vh_name_or_path}")
+
+        if self.value_head is not None and self.loaded_path == target_str and self.loaded_device == device:
+            return self.value_head
+
+        self.unload()
+        vh, raw_meta = load_value_head(target, device=device)
+        vh.eval()
+        self.value_head = vh
+        self.loaded_path = target_str
+        self.loaded_device = device
+        self.ckpt_meta = raw_meta
+        return self.value_head
+
+    @torch.inference_mode()
+    def score_snapshot(
+        self,
+        backbone: Any,
+        session: Any,
+        *,
+        flat_history: list[int],
+        vh_name: str,
+        device: str = "cpu",
+        strip_wit: bool = False,
+        flat_cot: bool = False,
+        num_loops: int | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.time()
+        vh = self.ensure_loaded(vh_name, device=device)
+        raw_backbone = getattr(backbone, "_orig_mod", backbone)
+        if int(vh.config.d_model) != int(raw_backbone.config.d_model):
+            raise ValueError(
+                f"ValueHead `{Path(vh_name).name}` expects d_model={vh.config.d_model}, "
+                f"but active checkpoint has d_model={raw_backbone.config.d_model}."
+            )
+        raw_snap = list(session.snapshot_tokens())
+        prompt = list(flat_history) if flat_cot else list(raw_snap)
+        if strip_wit:
+            prompt = strip_wit_from_tokens(prompt)
+        eff_loops = (
+            max(1, min(16, int(num_loops)))
+            if (raw_backbone.is_looped and num_loops is not None)
+            else (int(raw_backbone.config.num_loops) if raw_backbone.is_looped else None)
+        )
+        probs = vh.score_snapshots(
+            raw_backbone,
+            [prompt],
+            device=self.loaded_device,
+            batch_size=1,
+            num_loops=eff_loops if raw_backbone.is_looped else None,
+        )
+        assert isinstance(probs, list)
+        val = float(probs[0]) if probs else 0.0
+        has_jepa = bool(self.ckpt_meta and isinstance(self.ckpt_meta.get("jepa_state_dict"), dict))
+        return {
+            "loaded": True,
+            "value": round(val, 4),
+            "value_head": Path(self.loaded_path).name if self.loaded_path else Path(vh_name).name,
+            "d_model": int(vh.config.d_model),
+            "has_jepa": has_jepa,
+            "device": self.loaded_device,
+            "num_loops": eff_loops,
+            "prompt_tokens": len(prompt),
+            "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
         }
 
 
@@ -546,6 +778,7 @@ class WorkbenchState:
     max_turns: int = 128
     smt_timeout_ms: int = 5000
     non_mutating_cap: int = 8
+    ban_blocking: bool = True
     session: Any = None
     problem: dict[str, Any] = field(default_factory=dict)
     flat_history: list[int] = field(default_factory=list)
@@ -553,6 +786,7 @@ class WorkbenchState:
     last_event: dict[str, Any] = field(default_factory=dict)
     known_holes: dict[str, dict[str, Any]] = field(default_factory=dict)
     model_manager: ModelManager | None = None
+    value_head_manager: ValueHeadManager | None = None
     _datasets_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     _gen_counter: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -560,6 +794,7 @@ class WorkbenchState:
     def __post_init__(self) -> None:
         ckpt_dir = self.checkpoints_dir or (self.root_dir / "checkpoints")
         self.model_manager = ModelManager(checkpoints_dir=ckpt_dir)
+        self.value_head_manager = ValueHeadManager(checkpoints_dir=ckpt_dir)
         self.load_problem(SPEC_WORKED_EXAMPLES[0])
 
     def _load_dataset_source(self, key: str) -> list[dict[str, Any]]:
@@ -570,6 +805,7 @@ class WorkbenchState:
         return build_catalog_payload(
             self.root_dir,
             checkpoints=self.model_manager.list_checkpoints(),
+            value_heads=self.model_manager.list_value_heads(),
             cache=self._datasets_cache,
         )
 
@@ -604,6 +840,7 @@ class WorkbenchState:
         max_turns: int | None = None,
         smt_timeout_ms: int | None = None,
         non_mutating_cap: int | None = None,
+        ban_blocking: bool | None = None,
         seed: int | None = None,
     ) -> dict[str, Any]:
         sess_kwargs = {
@@ -611,6 +848,7 @@ class WorkbenchState:
             "max_turns": max_turns,
             "smt_timeout_ms": smt_timeout_ms,
             "non_mutating_cap": non_mutating_cap,
+            "ban_blocking": ban_blocking,
         }
         if source == "spec":
             match = next((ex for ex in SPEC_WORKED_EXAMPLES if ex["id"] == problem_id), SPEC_WORKED_EXAMPLES[0])
@@ -678,6 +916,7 @@ class WorkbenchState:
         max_turns: int | None = None,
         smt_timeout_ms: int | None = None,
         non_mutating_cap: int | None = None,
+        ban_blocking: bool | None = None,
     ) -> dict[str, Any]:
         eff_backend = backend or prob.get("backend") or "track_a"
         if eff_backend not in ("track_a", "lean"):
@@ -688,6 +927,7 @@ class WorkbenchState:
         eff_max_turns = max(8, min(1024, int(max_turns if max_turns is not None else self.max_turns)))
         eff_smt_ms = max(250, min(60000, int(smt_timeout_ms if smt_timeout_ms is not None else self.smt_timeout_ms)))
         eff_non_mut = max(1, min(64, int(non_mutating_cap if non_mutating_cap is not None else self.non_mutating_cap)))
+        eff_ban_blocking = bool(self.ban_blocking if ban_blocking is None else ban_blocking)
         try:
             sess = make_session(
                 max_turns=eff_max_turns,
@@ -695,6 +935,7 @@ class WorkbenchState:
                 non_mutating_cap=eff_non_mut,
                 backend=eff_backend,
                 wit_policy=eff_wit,
+                ban_blocking=eff_ban_blocking,
             )
         except Exception as exc:
             if eff_backend == "lean":
@@ -724,6 +965,7 @@ class WorkbenchState:
         self.max_turns = eff_max_turns
         self.smt_timeout_ms = eff_smt_ms
         self.non_mutating_cap = eff_non_mut
+        self.ban_blocking = eff_ban_blocking
         self.session = sess
         self.problem = {**prob, "backend": eff_backend}
         self.flat_history = list(sess.snapshot_tokens())
@@ -747,6 +989,7 @@ class WorkbenchState:
         max_turns: int | None = None,
         smt_timeout_ms: int | None = None,
         non_mutating_cap: int | None = None,
+        ban_blocking: bool | None = None,
     ) -> dict[str, Any]:
         return self.load_problem(
             self.problem,
@@ -755,6 +998,7 @@ class WorkbenchState:
             max_turns=max_turns,
             smt_timeout_ms=smt_timeout_ms,
             non_mutating_cap=non_mutating_cap,
+            ban_blocking=ban_blocking,
         )
 
     def undo_turn(self) -> dict[str, Any]:
@@ -772,6 +1016,7 @@ class WorkbenchState:
             max_turns=self.max_turns,
             smt_timeout_ms=self.smt_timeout_ms,
             non_mutating_cap=self.non_mutating_cap,
+            ban_blocking=self.ban_blocking,
         )
         self.reset()
         for cmd in prev_cmds:
@@ -923,7 +1168,7 @@ class WorkbenchState:
     def run_model_search(
         self,
         *,
-        ckpt_name: str,
+        ckpt_name: str | None = None,
         strategy: str = "ban_escalation",
         budget: int = 64,
         device: str = "cpu",
@@ -933,12 +1178,27 @@ class WorkbenchState:
         max_turns: int = 16,
         max_cmd_tokens: int = 140,
         seed: int | None = None,
+        num_loops: int | None = None,
+        num_loops_post_ban: int | None = None,
+        kv_cache_mode: str | None = None,
+        value_head: str | None = None,
+        restart_budget: int = 48,
+        c_puct: float = 1.25,
     ) -> dict[str, Any]:
-        """Run one of the Phase 6.2 test-time search arms on the loaded problem and replay if solved."""
+        """Run a neural (Arms A/B/C/D) or non-neural (classical / random_mask) search and replay if solved."""
         assert self.model_manager is not None
-        if strategy not in ("best_of_n", "ban_escalation", "bfs_tree"):
+        assert self.value_head_manager is not None
+        valid_strategies = (
+            "best_of_n",
+            "ban_escalation",
+            "bfs_tree",
+            "ban_mcts",
+            "classical_solver",
+            "random_mask",
+        )
+        if strategy not in valid_strategies:
             raise ValueError(
-                f"Unknown search strategy {strategy!r} (expected 'best_of_n', 'ban_escalation', or 'bfs_tree')."
+                f"Unknown search strategy {strategy!r} (expected one of {', '.join(valid_strategies)})."
             )
         eff_budget = max(4, min(512, int(budget)))
         eff_branch = max(2, min(8, int(branch_factor)))
@@ -946,9 +1206,8 @@ class WorkbenchState:
         eff_max_cmd_toks = max(16, min(160, int(max_cmd_tokens)))
         eff_wit = wit_policy if wit_policy in ("all", "latest_1", "none") else ("none" if strip_wit else self.wit_policy)
         eff_seed = int(seed) if seed is not None else random.randint(1, 2**31 - 1)
-
-        model = self.model_manager.ensure_loaded(ckpt_name, device=device)
-        eff_device = self.model_manager.loaded_device
+        eff_restart_budget = max(4, min(256, int(restart_budget)))
+        eff_c_puct = max(0.05, min(10.0, float(c_puct)))
 
         prob = {
             "id": str(self.problem.get("id") or "workbench"),
@@ -957,6 +1216,40 @@ class WorkbenchState:
         }
         if not prob["setup_cmds"]:
             raise ValueError("No problem loaded to search.")
+
+        is_non_neural = strategy in ("classical_solver", "random_mask")
+        model = None
+        eff_device = "cpu"
+        eff_num_loops: int | None = None
+        eff_post_ban_loops: int | None = None
+        eff_kv_mode: str | None = None
+        vh_used_name: str | None = None
+
+        if not is_non_neural:
+            if not ckpt_name:
+                raise ValueError("Select a checkpoint first")
+            model = self.model_manager.ensure_loaded(ckpt_name, device=device)
+            eff_device = self.model_manager.loaded_device
+            if model.is_looped:
+                if strategy == "ban_escalation" and num_loops is None and num_loops_post_ban is None:
+                    eff_num_loops = 2
+                    eff_post_ban_loops = 6
+                else:
+                    eff_num_loops = (
+                        max(1, min(16, int(num_loops)))
+                        if num_loops is not None
+                        else int(model.config.num_loops)
+                    )
+                    eff_post_ban_loops = (
+                        max(1, min(16, int(num_loops_post_ban)))
+                        if num_loops_post_ban is not None
+                        else None
+                    )
+                eff_kv_mode = _resolve_kv_cache_mode(
+                    kv_cache_mode,
+                    backend=self.backend,
+                    is_looped=True,
+                )
 
         t0 = time.time()
         if strategy == "best_of_n":
@@ -979,6 +1272,8 @@ class WorkbenchState:
                 stop_at_budget=True,
                 device=eff_device,
                 seed=eff_seed,
+                num_loops=eff_num_loops,
+                kv_cache_mode=eff_kv_mode,
             )
         elif strategy == "ban_escalation":
             rep = _resolve_search_fn("run_arm_b_ban_escalation", run_arm_b_ban_escalation)(
@@ -992,8 +1287,11 @@ class WorkbenchState:
                 batch_problems=1,
                 device=eff_device,
                 seed=eff_seed,
+                num_loops=eff_num_loops,
+                num_loops_post_ban=eff_post_ban_loops,
+                kv_cache_mode=eff_kv_mode,
             )
-        else:
+        elif strategy == "bfs_tree":
             rep = _resolve_search_fn("run_arm_c_bfs_tree", run_arm_c_bfs_tree)(
                 model,
                 [prob],
@@ -1006,19 +1304,82 @@ class WorkbenchState:
                 batch_problems=1,
                 device=eff_device,
                 seed=eff_seed,
+                num_loops=eff_num_loops,
+                kv_cache_mode=eff_kv_mode,
+            )
+        elif strategy == "ban_mcts":
+            if not value_head:
+                raise ValueError("Arm D (BAN-PUCT) requires selecting a ProcessValueHead checkpoint.")
+            vh = self.value_head_manager.ensure_loaded(value_head, device=eff_device)
+            if int(vh.config.d_model) != int(model.config.d_model):
+                raise ValueError(
+                    f"ValueHead `{Path(value_head).name}` expects d_model={vh.config.d_model}, "
+                    f"but active checkpoint has d_model={model.config.d_model}."
+                )
+            vh_used_name = Path(self.value_head_manager.loaded_path or value_head).name
+            rep = _resolve_search_fn("run_arm_d_ban_mcts", run_arm_d_ban_mcts)(
+                model,
+                vh,
+                [prob],
+                backend=self.backend,
+                wit_policy=eff_wit,
+                budgets=(eff_budget,),
+                branch_factor=eff_branch,
+                c_puct=eff_c_puct,
+                restart_budget=eff_restart_budget,
+                max_depth=eff_max_turns,
+                max_cmd_tokens=eff_max_cmd_toks,
+                batch_problems=1,
+                device=eff_device,
+                seed=eff_seed,
+                num_loops=eff_num_loops,
+                kv_cache_mode=eff_kv_mode,
+            )
+        elif strategy == "classical_solver":
+            if self.backend == "lean":
+                rep = _resolve_search_fn("run_classical_track_b_bfs", run_classical_track_b_bfs)(
+                    [prob],
+                    budgets=(eff_budget,),
+                    wit_policy=eff_wit,
+                    max_depth=eff_max_turns,
+                    smt_timeout_ms=min(self.smt_timeout_ms, 3000),
+                )
+            else:
+                rep = _resolve_search_fn("run_classical_track_a_budgeted", run_classical_track_a_budgeted)(
+                    [prob],
+                    budgets=(eff_budget,),
+                    wit_policy=eff_wit,
+                    smt_timeout_ms=min(self.smt_timeout_ms, 3000),
+                )
+        else:  # random_mask
+            rep = _resolve_search_fn("run_random_mask_search", run_random_mask_search)(
+                [prob],
+                backend=self.backend,
+                budgets=(eff_budget,),
+                wit_policy=eff_wit,
+                max_cmd_tokens=min(eff_max_cmd_toks, 64),
+                max_turns_per_restart=eff_max_turns,
+                smt_timeout_ms=min(self.smt_timeout_ms, 2000),
+                seed=eff_seed,
             )
 
         elapsed_s = round(time.time() - t0, 3)
         outcome = rep["problem_outcomes"][0]
         passed = bool(outcome.get("passed"))
         win_toks = outcome.get("winning_cmd_tokens")
+        win_cmds = outcome.get("winning_cmds")
         replayed_turns = 0
 
-        if passed and win_toks:
+        if passed and (win_toks or win_cmds):
             self.reset(wit_policy=eff_wit)
-            for cmd_toks in win_toks:
-                self.execute_command(cmd_tokens=cmd_toks)
-                replayed_turns += 1
+            if win_toks:
+                for cmd_toks in win_toks:
+                    self.execute_command(cmd_tokens=cmd_toks)
+                    replayed_turns += 1
+            elif win_cmds:
+                for cmd_str in win_cmds:
+                    self.execute_command(cmd_str=cmd_str)
+                    replayed_turns += 1
             if self.last_event:
                 self.last_event["detail"] = (
                     f"{self.last_event.get('detail', '')} "
@@ -1034,6 +1395,7 @@ class WorkbenchState:
 
         search_summary = {
             "strategy": strategy,
+            "arm": rep.get("arm", strategy),
             "budget": eff_budget,
             "wit_policy": eff_wit,
             "device": eff_device,
@@ -1046,14 +1408,22 @@ class WorkbenchState:
             "ban_escalations": outcome.get("ban_escalations"),
             "nodes_expanded": outcome.get("nodes_expanded"),
             "pruned_fails": outcome.get("pruned_fails"),
+            "restarts": outcome.get("restarts"),
+            "bans_promoted": outcome.get("bans_promoted"),
             "pure_tracked_axioms": int(outcome.get("pure_tracked_axioms", 0)),
+            "total_tracked_axioms": int(rep.get("total_tracked_axioms", outcome.get("tracked_axiom_count", outcome.get("pure_tracked_axioms", 0)))),
+            "e_term_rate": float(rep.get("e_term_rate", 0.0)),
             "solved_used_learn": bool(solved_used_learn),
             "solved_used_eval": bool(outcome.get("solved_used_eval", False)),
             "solved_used_wit_probe": bool(outcome.get("solved_used_wit_probe", False)),
             "dup_ban_count": int(outcome.get("dup_ban_count", 0)),
             "eval_calls": int(outcome.get("eval_calls", 0)),
             "learn_calls": int(outcome.get("learn_calls", 0)),
-            "winning_cmds": outcome.get("winning_cmds"),
+            "num_loops": eff_num_loops,
+            "num_loops_post_ban": eff_post_ban_loops,
+            "kv_cache_mode": eff_kv_mode,
+            "value_head": vh_used_name,
+            "winning_cmds": win_cmds,
             "replayed_turns": replayed_turns,
         }
         return {"search": search_summary, "state": self.get_state()}
@@ -1329,6 +1699,7 @@ class WorkbenchState:
                 "max_turns": self.max_turns,
                 "smt_timeout_ms": self.smt_timeout_ms,
                 "non_mutating_cap": self.non_mutating_cap,
+                "ban_blocking": self.ban_blocking,
             },
             "problem": {
                 "id": self.problem.get("id", ""),
@@ -1359,6 +1730,17 @@ class WorkbenchState:
                 "path": self.model_manager.loaded_path,
                 "name": Path(self.model_manager.loaded_path).name if self.model_manager.loaded_path else None,
                 "device": self.model_manager.loaded_device,
+                "is_looped": bool(self.model_manager.model.is_looped) if self.model_manager.model is not None else False,
+                "d_model": int(self.model_manager.model.config.d_model) if self.model_manager.model is not None else None,
+            },
+            "loaded_value_head": {
+                "path": self.value_head_manager.loaded_path if self.value_head_manager else None,
+                "name": (
+                    Path(self.value_head_manager.loaded_path).name
+                    if (self.value_head_manager and self.value_head_manager.loaded_path)
+                    else None
+                ),
+                "device": self.value_head_manager.loaded_device if self.value_head_manager else "cpu",
             },
         }
 

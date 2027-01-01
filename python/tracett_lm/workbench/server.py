@@ -14,10 +14,16 @@ from urllib.parse import parse_qs, urlparse
 import torch
 import tracett_core
 
+from tracett_lm.baselines.classical import (  # noqa: F401
+    run_classical_track_a_budgeted,
+    run_classical_track_b_bfs,
+    run_random_mask_search,
+)
 from tracett_lm.search import (  # noqa: F401
     run_arm_a_best_of_n,
     run_arm_b_ban_escalation,
     run_arm_c_bfs_tree,
+    run_arm_d_ban_mcts,
 )
 from tracett_lm.workbench.catalog import (  # noqa: F401
     SEARCH_STRATEGIES,
@@ -31,11 +37,13 @@ from tracett_lm.workbench.catalog import (  # noqa: F401
 from tracett_lm.workbench.pretty import pretty_print_cmd
 from tracett_lm.workbench.state import (  # noqa: F401
     ModelManager,
+    ValueHeadManager,
     WorkbenchState,
     _extract_first_wit_val,
     _format_arch_preset_badge,
     _safe_detokenize,
     discover_checkpoints,
+    discover_value_heads,
     evaluate_wit_counterexample,
     infer_checkpoint_metadata,
 )
@@ -160,6 +168,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             max_turns=body.get("max_turns"),
                             smt_timeout_ms=body.get("smt_timeout_ms"),
                             non_mutating_cap=body.get("non_mutating_cap"),
+                            ban_blocking=body.get("ban_blocking"),
                             seed=body.get("seed"),
                         )
                         self._send_json(res)
@@ -180,6 +189,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                                 max_turns=body.get("max_turns"),
                                 smt_timeout_ms=body.get("smt_timeout_ms"),
                                 non_mutating_cap=body.get("non_mutating_cap"),
+                                ban_blocking=body.get("ban_blocking"),
                             )
                         )
                         return
@@ -207,7 +217,38 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                     if path == "/api/model/unload":
                         assert state.model_manager is not None
                         state.model_manager.unload()
+                        if state.value_head_manager is not None:
+                            state.value_head_manager.unload()
                         self._send_json(state.get_state())
+                        return
+
+                    if path == "/api/model/value":
+                        assert state.model_manager is not None
+                        assert state.value_head_manager is not None
+                        vh_name = body.get("value_head")
+                        if not vh_name:
+                            self._send_json({"loaded": False, "value": None})
+                            return
+                        ckpt = body.get("checkpoint") or None
+                        device = str(body.get("device", "cpu"))
+                        if ckpt:
+                            backbone = state.model_manager.ensure_loaded(ckpt, device=device)
+                        elif state.model_manager.model is not None:
+                            backbone = state.model_manager.model
+                        else:
+                            raise ValueError("Select a policy checkpoint to score V(snapshot).")
+                        nl_raw = body.get("num_loops")
+                        res = state.value_head_manager.score_snapshot(
+                            backbone,
+                            state.session,
+                            flat_history=state.flat_history,
+                            vh_name=str(vh_name),
+                            device=state.model_manager.loaded_device,
+                            strip_wit=bool(body.get("strip_wit", False)),
+                            flat_cot=bool(body.get("flat_cot", False)),
+                            num_loops=int(nl_raw) if nl_raw not in (None, "") else None,
+                        )
+                        self._send_json(res)
                         return
 
                     if path == "/api/model/next_probs":
@@ -216,6 +257,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         if pref is None:
                             txt = str(body.get("text") or "")
                             pref = list(tracett_core.py_tokenize(txt)) if txt.strip() else []
+                        nl_raw = body.get("num_loops")
                         res = state.model_manager.predict_next_token_probs(
                             state.session,
                             flat_history=state.flat_history,
@@ -227,6 +269,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             strip_wit=bool(body.get("strip_wit", False)),
                             flat_cot=bool(body.get("flat_cot", False)),
                             top_k=int(body.get("top_k", 12)),
+                            num_loops=int(nl_raw) if nl_raw not in (None, "") else None,
                         )
                         self._send_json(res)
                         return
@@ -237,6 +280,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         if not ckpt:
                             raise ValueError("Select a checkpoint first")
                         pbt = body.get("post_ban_temperature")
+                        nl_raw = body.get("num_loops")
                         pred = state.model_manager.predict_next_command(
                             state.session,
                             flat_history=state.flat_history,
@@ -251,6 +295,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
                             backend=state.backend,
+                            num_loops=int(nl_raw) if nl_raw not in (None, "") else None,
                             kv_cache_mode=body.get("kv_cache_mode"),
                         )
                         self._send_json({"suggestion": pred, "state": state.get_state()})
@@ -265,6 +310,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             self._send_json({"suggestion": None, "state": state.get_state()})
                             return
                         pbt = body.get("post_ban_temperature")
+                        nl_raw = body.get("num_loops")
                         pred = state.model_manager.predict_next_command(
                             state.session,
                             flat_history=state.flat_history,
@@ -279,6 +325,7 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
                             backend=state.backend,
+                            num_loops=int(nl_raw) if nl_raw not in (None, "") else None,
                             kv_cache_mode=body.get("kv_cache_mode"),
                         )
                         new_state = state.execute_command(cmd_tokens=pred["tokens"])
@@ -286,12 +333,15 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                         return
 
                     if path == "/api/model/search":
-                        ckpt = body.get("checkpoint")
-                        if not ckpt:
+                        strategy = str(body.get("strategy", "ban_escalation"))
+                        ckpt = body.get("checkpoint") or None
+                        if strategy not in ("classical_solver", "random_mask") and not ckpt:
                             raise ValueError("Select a checkpoint first")
+                        nl_raw = body.get("num_loops")
+                        pbl_raw = body.get("num_loops_post_ban")
                         res = state.run_model_search(
                             ckpt_name=ckpt,
-                            strategy=str(body.get("strategy", "ban_escalation")),
+                            strategy=strategy,
                             budget=int(body.get("budget", 64)),
                             device=str(body.get("device", "cpu")),
                             wit_policy=body.get("wit_policy") or None,
@@ -300,6 +350,12 @@ def make_workbench_handler(state: WorkbenchState) -> type[BaseHTTPRequestHandler
                             max_turns=int(body.get("max_turns", 16)),
                             max_cmd_tokens=int(body.get("max_cmd_tokens", 140)),
                             seed=body.get("seed"),
+                            num_loops=int(nl_raw) if nl_raw not in (None, "") else None,
+                            num_loops_post_ban=int(pbl_raw) if pbl_raw not in (None, "") else None,
+                            kv_cache_mode=body.get("kv_cache_mode"),
+                            value_head=body.get("value_head") or None,
+                            restart_budget=int(body.get("restart_budget", 48)),
+                            c_puct=float(body.get("c_puct", 1.25)),
                         )
                         self._send_json(res)
                         return
@@ -360,6 +416,8 @@ def main() -> None:
     finally:
         server.server_close()
         state.model_manager.unload()
+        if state.value_head_manager is not None:
+            state.value_head_manager.unload()
 
 
 if __name__ == "__main__":

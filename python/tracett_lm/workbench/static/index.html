@@ -114,6 +114,9 @@
                 <span>non_mutating_cap</span>
                 <input id="inp-nonmut-cap" type="number" min="1" max="64" value="8" class="mono mini-num" />
               </label>
+              <label class="check-lbl" title="Exact-BAN prefix-trie duplicate blocking in syntax/mask.rs (disable for ablation comparison)">
+                <input type="checkbox" id="chk-ban-blocking" checked /> ban_blocking
+              </label>
             </div>
             <button id="btn-apply-kernel-cfg" class="btn-sm btn-primary">Apply &amp; Reset Session</button>
           </div>
@@ -186,18 +189,48 @@
               <span>seed</span>
               <input id="inp-model-seed" type="number" min="0" step="1" placeholder="auto" class="mono mini-num" style="width:74px;" />
             </label>
+            <span id="looped-controls" class="row" style="display:none; gap:6px; padding-left:6px; border-left:1px solid var(--card-border);">
+              <label class="row" style="gap:4px;" title="Recurrent-depth loop iterations R for looped checkpoints">
+                <span>R</span>
+                <select id="sel-num-loops" class="mono" style="padding:2px 6px; font-size:11px;">
+                  <option value="2">2</option>
+                  <option value="4" selected>4</option>
+                  <option value="6">6</option>
+                  <option value="8">8</option>
+                </select>
+              </label>
+              <label class="row" style="gap:4px;" title="Looped KV-cache mode (Auto = Exp 21c rule: per_loop on Track A, shared_last on Lean)">
+                <span>kv_cache</span>
+                <select id="sel-kv-cache" class="mono" style="padding:2px 6px; font-size:11px;">
+                  <option value="auto" selected>Auto (Exp 21c)</option>
+                  <option value="per_loop">per_loop</option>
+                  <option value="shared_last">shared_last</option>
+                </select>
+              </label>
+            </span>
           </div>
-          <span class="text-2xs muted">Model prompt flags override session snapshot view only; session kernel retains its active WIT policy.</span>
+          <div class="row text-xs muted">
+            <label class="row" style="gap:4px;" title="Optional ProcessValueHead checkpoint for live V(snapshot) scoring and Arm D BAN-PUCT">
+              <span>ValueHead</span>
+              <select id="sel-value-head" style="min-width:165px; max-width:250px; padding:2px 6px; font-size:11px;">
+                <option value="">None (off)</option>
+              </select>
+            </label>
+            <button id="btn-score-value" class="btn-sm" title="Score P(QED | snapshot) using the selected ProcessValueHead" style="display:none;">V(s)</button>
+          </div>
         </div>
 
         <!-- Test-Time Search Bar -->
         <div class="row between" style="margin-top:9px; padding-top:9px; border-top:1px solid var(--card-border);">
           <div class="row">
             <span class="text-xs muted fw-600">Search:</span>
-            <select id="sel-search-strategy" style="min-width:225px;" title="Test-time compute search strategy (Phase 6.2)">
+            <select id="sel-search-strategy" style="min-width:240px;" title="Test-time compute search strategy (Arms A-D + Classical / Random baselines)">
               <option value="ban_escalation" selected>Arm B: BAN Escalation</option>
               <option value="bfs_tree">Arm C: BFS-Tree (Verifier-Pruned)</option>
               <option value="best_of_n">Arm A: Best-of-N (Parallel)</option>
+              <option value="ban_mcts">Arm D: Stationary BAN-PUCT</option>
+              <option value="classical_solver">Classical Solver (Non-Neural)</option>
+              <option value="random_mask">Uniform Mask Random Search</option>
             </select>
             <select id="sel-search-budget" title="Maximum verifier kernel steps">
               <option value="16">Budget: 16 steps</option>
@@ -209,7 +242,7 @@
               <option value="all">WIT: all</option>
               <option value="none">WIT: none</option>
             </select>
-            <button id="btn-search-cfg" class="btn-sm" title="Configure branch_factor, max_turns, max_cmd_tokens, and seed">⚙ Tuning</button>
+            <button id="btn-search-cfg" class="btn-sm" title="Configure branch_factor, max_turns, max_cmd_tokens, looped R, Arm D knobs, and seed">⚙ Tuning</button>
             <button id="btn-run-search" class="btn-primary" title="Run multi-step search and replay winning proof into the live session">🔍 Run Search</button>
           </div>
           <div id="search-result-bar" class="row mono text-2xs muted" style="display:none;"></div>
@@ -229,6 +262,22 @@
             <label class="row" style="gap:4px;">
               <span>max_cmd_tokens</span>
               <input id="inp-search-max-cmd" type="number" min="16" max="160" value="140" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;" title="Initial looped depth R during search (Arm B default: 2)">
+              <span>search_R</span>
+              <input id="inp-search-loops" type="number" min="1" max="16" placeholder="auto" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;" title="Adaptive post-BAN looped depth R for Arm B (default: 6 when looped)">
+              <span>post_ban_R</span>
+              <input id="inp-search-post-ban-loops" type="number" min="1" max="16" placeholder="auto" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;" title="Arm D stationary tree step budget before promoting a root BAN and restarting">
+              <span>restart_budget</span>
+              <input id="inp-search-restart-budget" type="number" min="4" max="256" value="48" class="mono mini-num" />
+            </label>
+            <label class="row" style="gap:4px;" title="Arm D PUCT exploration constant">
+              <span>c_puct</span>
+              <input id="inp-search-cpuct" type="number" min="0.05" max="10" step="0.05" value="1.25" class="mono mini-num" />
             </label>
             <label class="row" style="gap:4px;">
               <span>seed</span>
@@ -293,7 +342,10 @@
         <div class="card">
           <div class="card-hdr">
             <span class="fw-600 text-xs">Proof Tree &amp; Active Focus</span>
-            <span class="mono text-2xs muted">DFS pre-order</span>
+            <div class="row">
+              <span id="value-meter-pill" class="value-meter mono" style="display:none;" title="ProcessValueHead P(QED | current snapshot)"></span>
+              <span class="mono text-2xs muted">DFS pre-order</span>
+            </div>
           </div>
           <div id="proof-tree" class="card-body"></div>
         </div>

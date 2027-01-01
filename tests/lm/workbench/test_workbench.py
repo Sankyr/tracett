@@ -492,7 +492,7 @@ def test_workbench_search_strategies_api_and_winning_replay(tmp_path: Path, monk
 
         cat = json.loads(_get("/api/catalog").decode("utf-8"))
         strat_ids = {s["id"] for s in cat["search_strategies"]}
-        assert strat_ids == {"best_of_n", "ban_escalation", "bfs_tree"}
+        assert {"best_of_n", "ban_escalation", "bfs_tree"}.issubset(strat_ids)
 
         # Load a fast Track-A problem
         _post(
@@ -729,6 +729,7 @@ def test_workbench_m56_apis_wit_policy_next_probs_undo_sft_and_seed_failures(tmp
             "max_turns": 64,
             "smt_timeout_ms": 2500,
             "non_mutating_cap": 6,
+            "ban_blocking": True,
         }
         s_reset_all = _post("/api/session/reset", {"wit_policy": "all"})
         assert s_reset_all["wit_policy"] == "all"
@@ -843,4 +844,305 @@ def test_workbench_m56_apis_wit_policy_next_probs_undo_sft_and_seed_failures(tmp
         server.server_close()
         th.join(timeout=2)
         wb_state.model_manager.unload()
+
+
+def test_workbench_stage1_looped_value_head_arm_d_classical_and_ban_blocking(tmp_path: Path) -> None:
+    """Verify Stage 1 upgrades: value_head filtering, looped metadata/R/kv_cache, ban_blocking, Arm D, and classical."""
+    from tracett_lm.model.value_head import ProcessValueHead, ValueHeadConfig, save_value_head
+    from tracett_lm.workbench.server import discover_value_heads
+
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir()
+
+    # 1. Create a tiny plain checkpoint, a tiny looped checkpoint, and 2 ProcessValueHead checkpoints (BCE & JEPA)
+    plain_cfg = ModelConfig.preset("tiny_test")
+    plain_cfg.use_mudd = False
+    plain_cfg.use_xsa = False
+    plain_model = TraceTTLM(plain_cfg)
+    torch.save(
+        {
+            "model_config": dataclasses.asdict(plain_cfg),
+            "model_state_dict": plain_model.state_dict(),
+            "backend": "joint_ab",
+            "wit_policy": "latest_1",
+        },
+        ckpt_dir / "grpo_joint_ab_plain_tiny.pt",
+    )
+
+    looped_cfg = ModelConfig.preset("looped_tiny_test")
+    looped_model = TraceTTLM(looped_cfg)
+    torch.save(
+        {
+            "model_config": dataclasses.asdict(looped_cfg),
+            "model_state_dict": looped_model.state_dict(),
+            "backend": "joint_ab",
+            "wit_policy": "latest_1",
+            "grpo_step": 180,
+        },
+        ckpt_dir / "grpo_joint_ab_v3_self_looped_tiny.pt",
+    )
+
+    vh_cfg = ValueHeadConfig(d_model=plain_cfg.d_model, adapter_hidden=32, predict_steps=True)
+    vh = ProcessValueHead(vh_cfg)
+    save_value_head(
+        ckpt_dir / "value_head_bce_only.pt",
+        vh,
+        extra={"arm": "bce_only", "stats": {"best_val_auroc": 0.961}},
+    )
+    save_value_head(
+        ckpt_dir / "value_head_jepa.pt",
+        vh,
+        jepa_state_dict={"dummy": torch.zeros(4)},
+        extra={"arm": "bce_plus_jepa", "stats": {"best_val_auroc": 0.965}},
+    )
+
+    # Verify auxiliary value_head_*.pt files are filtered out of policy checkpoints and surfaced separately
+    ckpts = {c["name"]: c for c in discover_checkpoints(ckpt_dir)}
+    vhs = {v["name"]: v for v in discover_value_heads(ckpt_dir)}
+    assert set(ckpts.keys()) == {
+        "grpo_joint_ab_plain_tiny.pt",
+        "grpo_joint_ab_v3_self_looped_tiny.pt",
+    }
+    assert set(vhs.keys()) == {"value_head_bce_only.pt", "value_head_jepa.pt"}
+    assert vhs["value_head_bce_only.pt"]["has_jepa"] is False
+    assert vhs["value_head_bce_only.pt"]["d_model"] == plain_cfg.d_model
+    assert vhs["value_head_jepa.pt"]["has_jepa"] is True
+
+    loop_meta = ckpts["grpo_joint_ab_v3_self_looped_tiny.pt"]
+    assert loop_meta["is_looped"] is True
+    assert loop_meta["num_loops"] == looped_cfg.num_loops
+    assert f"looped_{looped_cfg.n_prelude_layers}p_{looped_cfg.n_core_layers}r_{looped_cfg.n_coda_layers}c_{looped_cfg.d_model}d (R={looped_cfg.num_loops})" in (
+        loop_meta["arch_label"] or ""
+    )
+
+    server, wb_state = create_workbench_server(
+        host="127.0.0.1", port=0, root_dir=tmp_path, checkpoints_dir=ckpt_dir
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _get(path: str) -> dict:
+        with urlopen(f"{base}{path}", timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _post(path: str, payload: dict) -> dict:
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        # 2. Catalog includes value_heads and all 6 strategies (Arms A-D + classical + random)
+        cat = _get("/api/catalog")
+        assert len(cat["checkpoints"]) == 2
+        assert len(cat["value_heads"]) == 2
+        strat_ids = [s["id"] for s in cat["search_strategies"]]
+        assert {"best_of_n", "ban_escalation", "bfs_tree", "ban_mcts", "classical_solver", "random_mask"}.issubset(
+            set(strat_ids)
+        )
+
+        # Verify HTML includes Stage 1 controls
+        with urlopen(f"{base}/", timeout=10) as r:
+            html = r.read().decode("utf-8")
+        assert 'id="chk-ban-blocking"' in html
+        assert 'id="sel-num-loops"' in html
+        assert 'id="sel-kv-cache"' in html
+        assert 'id="sel-value-head"' in html
+        assert 'value="ban_mcts"' in html
+        assert 'value="classical_solver"' in html
+        assert 'value="random_mask"' in html
+
+        # 3. Live ban_blocking=True vs ban_blocking=False mask difference
+        setup_bb = [
+            "LEARN L0 : (-> BV32 BV32) := (lam BV32 (add ^0 (bv BV32 N1)))",
+            "GOAL ?0 : (sig (Code BV32 BV32) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))",
+        ]
+        bad_cmd = "STEP @0 : (Code BV32 BV32) := (c_var N0)"
+        pref_txt = "STEP @0 : (Code BV32 BV32) := ("
+        cvar_id = tracett_core.py_tokenize("c_var")[0]
+
+        for bb_flag in (True, False):
+            st_bb = _post(
+                "/api/problem/load",
+                {
+                    "source": "custom",
+                    "title": f"BAN blocking={bb_flag}",
+                    "backend": "track_a",
+                    "setup_cmds": setup_bb,
+                    "ban_blocking": bb_flag,
+                },
+            )
+            assert st_bb["session_config"]["ban_blocking"] is bb_flag
+            _post("/api/session/step", {"cmd": bad_cmd})
+            _post("/api/session/step", {"cmd": "TRY ?0 := (pair @0 (pair ?1 ?2))"})
+            _post("/api/session/step", {"cmd": "CALL ?1 := O_SMT"})
+            _post("/api/session/step", {"cmd": "BACK @0"})
+            m_res = _post("/api/session/mask", {"text": pref_txt})
+            if bb_flag:
+                assert cvar_id not in m_res["legal_ids"]
+            else:
+                assert cvar_id in m_res["legal_ids"]
+
+        # 4. Looped num_loops & kv_cache_mode pass-through (auto -> per_loop on Track A, shared_last on Lean)
+        sug_ta = _post(
+            "/api/model/suggest",
+            {
+                "checkpoint": "grpo_joint_ab_v3_self_looped_tiny.pt",
+                "device": "cpu",
+                "num_loops": 6,
+                "kv_cache_mode": "auto",
+                "max_cmd_tokens": 20,
+                "seed": 7,
+            },
+        )
+        assert sug_ta["suggestion"]["num_loops"] == 6
+        assert sug_ta["suggestion"]["kv_cache_mode"] == "per_loop"
+
+        probs_loop = _post(
+            "/api/model/next_probs",
+            {
+                "tokens": [],
+                "num_loops": 2,
+                "top_k": 5,
+            },
+        )
+        assert probs_loop["loaded"] is True
+        assert probs_loop["num_loops"] == 2
+
+        sr_loop_b = _post(
+            "/api/model/search",
+            {
+                "checkpoint": "grpo_joint_ab_v3_self_looped_tiny.pt",
+                "strategy": "ban_escalation",
+                "budget": 6,
+                "device": "cpu",
+                "kv_cache_mode": "auto",
+                "max_turns": 3,
+                "max_cmd_tokens": 20,
+                "seed": 13,
+            },
+        )
+        assert sr_loop_b["search"]["num_loops"] == 2
+        assert sr_loop_b["search"]["num_loops_post_ban"] == 6
+        assert sr_loop_b["search"]["kv_cache_mode"] == "per_loop"
+        assert "e_term_rate" in sr_loop_b["search"]
+        assert "total_tracked_axioms" in sr_loop_b["search"]
+
+        # 5. Live /api/model/value + Arm D (ban_mcts) smoke with plain tiny_test + matching ProcessValueHead
+        val_res = _post(
+            "/api/model/value",
+            {
+                "checkpoint": "grpo_joint_ab_plain_tiny.pt",
+                "value_head": "value_head_jepa.pt",
+                "device": "cpu",
+            },
+        )
+        assert val_res["loaded"] is True
+        assert 0.0 <= val_res["value"] <= 1.0
+        assert val_res["has_jepa"] is True
+        assert val_res["d_model"] == plain_cfg.d_model
+
+        sr_d = _post(
+            "/api/model/search",
+            {
+                "checkpoint": "grpo_joint_ab_plain_tiny.pt",
+                "value_head": "value_head_bce_only.pt",
+                "strategy": "ban_mcts",
+                "budget": 6,
+                "device": "cpu",
+                "branch_factor": 2,
+                "restart_budget": 4,
+                "c_puct": 1.1,
+                "max_turns": 3,
+                "max_cmd_tokens": 20,
+                "seed": 5,
+            },
+        )
+        assert sr_d["search"]["strategy"] == "ban_mcts"
+        assert sr_d["search"]["value_head"] == "value_head_bce_only.pt"
+        assert sr_d["search"]["total_steps"] >= 1
+        assert "e_term_rate" in sr_d["search"]
+
+        # 6. Non-neural classical_solver (no checkpoint required) solves Track A AND Lean end-to-end
+        _post(
+            "/api/problem/load",
+            {
+                "source": "custom",
+                "title": "Classical Track-A Identity",
+                "backend": "track_a",
+                "setup_cmds": [
+                    "LEARN L0 : (-> BV8 BV8) := (lam BV8 (add ^0 (bv BV8 N0)))",
+                    "GOAL ?0 : (sig (Code BV8 BV8) (And (Eqv _ _ (run ^0) L0) (Lt (cost ^0) N3)))",
+                ],
+            },
+        )
+        sr_cl_a = _post(
+            "/api/model/search",
+            {
+                "strategy": "classical_solver",
+                "budget": 16,
+                "wit_policy": "latest_1",
+            },
+        )
+        assert sr_cl_a["search"]["passed"] is True
+        assert sr_cl_a["search"]["replayed_turns"] >= 4
+        assert sr_cl_a["state"]["succeeded"] is True
+
+        # Switch to Lean 4 and verify classical_solver solves Init.Data.Nat.zero_add with 0 axioms + shared_last auto KV
+        _post(
+            "/api/problem/load",
+            {
+                "source": "lean_extended_105",
+                "id": "Init.Data.Nat.zero_add",
+            },
+        )
+        sug_lean = _post(
+            "/api/model/suggest",
+            {
+                "checkpoint": "grpo_joint_ab_v3_self_looped_tiny.pt",
+                "device": "cpu",
+                "kv_cache_mode": "auto",
+                "max_cmd_tokens": 16,
+                "seed": 9,
+            },
+        )
+        assert sug_lean["suggestion"]["kv_cache_mode"] == "shared_last"
+
+        sr_cl_b = _post(
+            "/api/model/search",
+            {
+                "strategy": "classical_solver",
+                "budget": 16,
+                "wit_policy": "latest_1",
+            },
+        )
+        assert sr_cl_b["search"]["passed"] is True
+        assert sr_cl_b["search"]["total_tracked_axioms"] == 0
+        assert sr_cl_b["state"]["succeeded"] is True
+        assert sr_cl_b["state"]["axiom_audit"] == "pure_0ax"
+
+        # Non-neural random_mask smoke without checkpoint
+        sr_rand = _post(
+            "/api/model/search",
+            {
+                "strategy": "random_mask",
+                "budget": 6,
+                "seed": 17,
+            },
+        )
+        assert sr_rand["search"]["strategy"] == "random_mask"
+        assert sr_rand["search"]["total_steps"] >= 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=2)
+        wb_state.model_manager.unload()
+        if wb_state.value_head_manager is not None:
+            wb_state.value_head_manager.unload()
 

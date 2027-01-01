@@ -63,11 +63,13 @@ function getSessionConfigParams() {
   const maxTurns = parseInt($("inp-max-turns").value, 10);
   const smtMs = parseInt($("inp-smt-ms").value, 10);
   const nonMut = parseInt($("inp-nonmut-cap").value, 10);
+  const banBlocking = $("chk-ban-blocking") ? $("chk-ban-blocking").checked : true;
   return {
     wit_policy: $("sel-wit-policy").value || "latest_1",
     max_turns: Number.isFinite(maxTurns) ? maxTurns : 128,
     smt_timeout_ms: Number.isFinite(smtMs) ? smtMs : 5000,
     non_mutating_cap: Number.isFinite(nonMut) ? nonMut : 8,
+    ban_blocking: banBlocking,
   };
 }
 
@@ -135,6 +137,9 @@ function renderState() {
     $("inp-max-turns").value = s.session_config.max_turns ?? 128;
     $("inp-smt-ms").value = s.session_config.smt_timeout_ms ?? 5000;
     $("inp-nonmut-cap").value = s.session_config.non_mutating_cap ?? 8;
+    if ($("chk-ban-blocking") && s.session_config.ban_blocking !== undefined) {
+      $("chk-ban-blocking").checked = Boolean(s.session_config.ban_blocking);
+    }
   }
   $("oracle-hdr-sub").textContent = isLean ? "Lean 4 MetaM · decide · O_SMT" : "EVAL · O_FUZZ · O_SMT";
   $("comp-input").placeholder = isLean
@@ -336,14 +341,19 @@ async function refreshNextProbs(tokens) {
     return;
   }
   try {
-    const res = await api("/api/model/next_probs", "POST", {
+    const meta = getSelectedCkptMeta();
+    const probBody = {
       tokens: tokens,
       temperature: parseFloat($("rng-temp").value) || 0.0,
       use_mask: $("chk-use-mask").checked,
       strip_wit: $("chk-strip-wit").checked,
       flat_cot: $("chk-flat-cot").checked,
       top_k: 8,
-    });
+    };
+    if (meta && meta.is_looped && $("sel-num-loops")) {
+      probBody.num_loops = parseInt($("sel-num-loops").value, 10);
+    }
+    const res = await api("/api/model/next_probs", "POST", probBody);
     if (!res.loaded) {
       NEXT_PROBS = {};
       strip.style.display = "none";
@@ -472,6 +482,7 @@ async function executeComposer() {
     COMP_TOKENS = [];
     $("comp-input").value = "";
     await refreshMaskFromTokens([]);
+    await refreshSnapshotValue(false);
   } catch (e) {
     showError(e.message);
   }
@@ -551,6 +562,7 @@ async function loadSelectedProblem(randomPick = false, backendOverride = null) {
     }
     renderState();
     await refreshMaskFromTokens([]);
+    await refreshSnapshotValue(false);
   } catch (e) {
     showError(e.message);
     if (STATE) $("sel-backend").value = STATE.backend;
@@ -578,14 +590,73 @@ function updateModelBackendWarning() {
 }
 
 // =========================================================================
-// Model Assistant Wiring
+// Model Assistant & Value Head Wiring
 // =========================================================================
-function syncCheckpointDefaults() {
+function getSelectedCkptMeta() {
+  if (!CATALOG) return null;
   const ckptName = $("sel-ckpt").value;
-  const meta = (CATALOG.checkpoints || []).find(c => c.name === ckptName);
+  return (CATALOG.checkpoints || []).find(c => c.name === ckptName) || null;
+}
+
+function renderValueMeter(valData) {
+  const pill = $("value-meter-pill");
+  if (!pill) return;
+  if (!valData || !valData.loaded || valData.value === null || valData.value === undefined) {
+    pill.style.display = "none";
+    pill.innerHTML = "";
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, valData.value * 100));
+  const barColor = pct >= 65 ? "var(--success)" : pct >= 35 ? "var(--warning)" : "var(--error)";
+  pill.style.display = "inline-flex";
+  pill.innerHTML =
+    `<span>V(s)=${valData.value.toFixed(3)}</span>` +
+    `<span class="value-bar"><span class="value-bar-fill" style="width:${pct.toFixed(1)}%; background:${barColor};"></span></span>`;
+  pill.title = `P(QED | snapshot) = ${pct.toFixed(1)}% (${valData.value_head}${valData.has_jepa ? ", JEPA" : ""}, ${valData.elapsed_ms} ms)`;
+}
+
+async function refreshSnapshotValue(forceLoad = false) {
+  const vhSel = $("sel-value-head");
+  const vhName = vhSel ? vhSel.value : "";
+  if (!vhName) {
+    renderValueMeter(null);
+    return;
+  }
+  const ckpt = $("sel-ckpt").value;
+  if (!ckpt) {
+    renderValueMeter(null);
+    return;
+  }
+  if (!forceLoad && (!STATE || !STATE.loaded_model || !STATE.loaded_model.name)) {
+    return;
+  }
+  try {
+    const meta = getSelectedCkptMeta();
+    const payload = {
+      checkpoint: ckpt,
+      value_head: vhName,
+      device: $("sel-device").value,
+      strip_wit: $("chk-strip-wit").checked,
+      flat_cot: $("chk-flat-cot").checked,
+    };
+    if (meta && meta.is_looped && $("sel-num-loops")) {
+      payload.num_loops = parseInt($("sel-num-loops").value, 10);
+    }
+    const res = await api("/api/model/value", "POST", payload);
+    renderValueMeter(res);
+  } catch (e) {
+    renderValueMeter(null);
+    if (forceLoad) showError(e.message);
+  }
+}
+
+function syncCheckpointDefaults() {
+  const meta = getSelectedCkptMeta();
   const tagsEl = $("model-tags");
+  const loopedEl = $("looped-controls");
   if (!meta) {
     tagsEl.innerHTML = "";
+    if (loopedEl) loopedEl.style.display = "none";
     return;
   }
   $("chk-strip-wit").checked = Boolean(meta.default_strip_wit);
@@ -593,12 +664,28 @@ function syncCheckpointDefaults() {
   if ($("sel-search-wit")) {
     $("sel-search-wit").value = meta.default_wit_policy || (meta.default_strip_wit ? "none" : "latest_1");
   }
+  if (loopedEl) {
+    if (meta.is_looped) {
+      loopedEl.style.display = "inline-flex";
+      const defR = String(meta.num_loops || 4);
+      if (Array.from($("sel-num-loops").options).some(o => o.value === defR)) {
+        $("sel-num-loops").value = defR;
+      }
+      if ($("inp-search-loops")) $("inp-search-loops").placeholder = "2 (auto)";
+      if ($("inp-search-post-ban-loops")) $("inp-search-post-ban-loops").placeholder = "6 (auto)";
+    } else {
+      loopedEl.style.display = "none";
+      if ($("inp-search-loops")) $("inp-search-loops").placeholder = "off";
+      if ($("inp-search-post-ban-loops")) $("inp-search-post-ban-loops").placeholder = "off";
+    }
+  }
   const extra = meta.val_loss !== null ? [`val ${meta.val_loss}`] : meta.grpo_step !== null ? [`step ${meta.grpo_step}`] : [];
   tagsEl.innerHTML = [...meta.tags, ...extra].map(t => `<span class="badge badge-sec mono">${esc(t)}</span>`).join("");
   updateModelBackendWarning();
 }
 
 function getModelParams() {
+  const meta = getSelectedCkptMeta();
   const topP = parseFloat($("inp-top-p").value);
   const pbtRaw = $("inp-post-ban-temp").value.trim();
   const seedRaw = $("inp-model-seed").value.trim();
@@ -613,6 +700,10 @@ function getModelParams() {
     flat_cot: $("chk-flat-cot").checked,
     max_cmd_tokens: Number.isFinite(maxCmd) ? maxCmd : 140,
   };
+  if (meta && meta.is_looped) {
+    if ($("sel-num-loops")) out.num_loops = parseInt($("sel-num-loops").value, 10);
+    if ($("sel-kv-cache")) out.kv_cache_mode = $("sel-kv-cache").value || "auto";
+  }
   if (pbtRaw !== "" && Number.isFinite(parseFloat(pbtRaw))) {
     out.post_ban_temperature = parseFloat(pbtRaw);
   }
@@ -650,6 +741,7 @@ async function doModelStep() {
     STATE = res.state;
     renderState();
     await refreshMaskFromTokens([]);
+    await refreshSnapshotValue(false);
     if (res.suggestion) {
       $("model-status").textContent = `Stepped (${res.suggestion.elapsed_ms} ms on ${res.suggestion.device.toUpperCase()}, ${res.suggestion.use_mask ? "masked" : "unmasked"})`;
     }
@@ -695,21 +787,33 @@ function clearSearchBanner() {
 
 async function doModelSearch() {
   showError("");
+  const strategy = $("sel-search-strategy").value;
+  const isNonNeural = strategy === "classical_solver" || strategy === "random_mask";
   const ckpt = $("sel-ckpt").value;
-  if (!ckpt) {
+  if (!isNonNeural && !ckpt) {
     showError("Select a checkpoint first");
     return;
   }
-  const strategy = $("sel-search-strategy").value;
+  const vhName = $("sel-value-head") ? $("sel-value-head").value : "";
+  if (strategy === "ban_mcts" && !vhName) {
+    showError("Arm D (BAN-PUCT) requires selecting a ProcessValueHead checkpoint.");
+    return;
+  }
   const budget = parseInt($("sel-search-budget").value, 10) || 64;
   const witPolicy = $("sel-search-wit").value || "latest_1";
   const device = $("sel-device").value;
   const branchFactor = parseInt($("inp-search-bf").value, 10) || 4;
   const maxTurns = parseInt($("inp-search-max-turns").value, 10) || 16;
   const maxCmdTokens = parseInt($("inp-search-max-cmd").value, 10) || 140;
+  const restartBudget = parseInt($("inp-search-restart-budget").value, 10) || 48;
+  const cPuct = parseFloat($("inp-search-cpuct").value) || 1.25;
   const seedRaw = $("inp-search-seed").value.trim();
+  const sLoopsRaw = $("inp-search-loops") ? $("inp-search-loops").value.trim() : "";
+  const pbLoopsRaw = $("inp-search-post-ban-loops") ? $("inp-search-post-ban-loops").value.trim() : "";
+  const meta = getSelectedCkptMeta();
+
   const payload = {
-    checkpoint: ckpt,
+    checkpoint: isNonNeural ? null : ckpt,
     strategy: strategy,
     budget: budget,
     device: device,
@@ -718,13 +822,28 @@ async function doModelSearch() {
     branch_factor: branchFactor,
     max_turns: maxTurns,
     max_cmd_tokens: maxCmdTokens,
+    restart_budget: restartBudget,
+    c_puct: cPuct,
   };
+  if (vhName) payload.value_head = vhName;
+  if (!isNonNeural && meta && meta.is_looped) {
+    if (sLoopsRaw !== "" && Number.isFinite(parseInt(sLoopsRaw, 10))) {
+      payload.num_loops = parseInt(sLoopsRaw, 10);
+    }
+    if (pbLoopsRaw !== "" && Number.isFinite(parseInt(pbLoopsRaw, 10))) {
+      payload.num_loops_post_ban = parseInt(pbLoopsRaw, 10);
+    }
+    if ($("sel-kv-cache")) {
+      payload.kv_cache_mode = $("sel-kv-cache").value || "auto";
+    }
+  }
   if (seedRaw !== "" && Number.isFinite(parseInt(seedRaw, 10))) {
     payload.seed = parseInt(seedRaw, 10);
   }
 
   setBusy(true);
-  $("model-status").textContent = `Running ${strategy} (budget=${budget} on ${device.toUpperCase()})…`;
+  const runTarget = isNonNeural ? "CPU" : device.toUpperCase();
+  $("model-status").textContent = `Running ${strategy} (budget=${budget} on ${runTarget})…`;
   const bar = $("search-result-bar");
   if (bar) {
     bar.style.display = "flex";
@@ -735,6 +854,7 @@ async function doModelSearch() {
     STATE = res.state;
     renderState();
     await refreshMaskFromTokens([]);
+    await refreshSnapshotValue(false);
     const sr = res.search || {};
     const extras = [];
     if (sr.attempt_solved !== null && sr.attempt_solved !== undefined) {
@@ -743,11 +863,24 @@ async function doModelSearch() {
     if (sr.ban_escalations !== null && sr.ban_escalations !== undefined) {
       extras.push(`BANs ${sr.ban_escalations}`);
     }
+    if (sr.restarts !== null && sr.restarts !== undefined) {
+      extras.push(`restarts ${sr.restarts}`);
+    }
     if (sr.nodes_expanded !== null && sr.nodes_expanded !== undefined) {
       extras.push(`expanded ${sr.nodes_expanded}, pruned ${sr.pruned_fails || 0}`);
     }
+    if (sr.num_loops) {
+      const rStr = sr.num_loops_post_ban ? `R=${sr.num_loops}→${sr.num_loops_post_ban}` : `R=${sr.num_loops}`;
+      extras.push(sr.kv_cache_mode ? `${rStr} (${sr.kv_cache_mode})` : rStr);
+    }
     if (sr.dup_ban_count) {
       extras.push(`dup_ban ${sr.dup_ban_count}`);
+    }
+    if (sr.e_term_rate !== undefined && sr.e_term_rate > 0) {
+      extras.push(`E_TERM ${(sr.e_term_rate * 100).toFixed(1)}%`);
+    }
+    if (sr.total_tracked_axioms !== undefined && sr.total_tracked_axioms > 0) {
+      extras.push(`axioms ${sr.total_tracked_axioms}`);
     }
 
     const telemBadges = [];
@@ -866,8 +999,9 @@ async function init() {
       $("sel-ckpt").innerHTML = ckpts.map(c =>
         `<option value="${esc(c.name)}">${esc(c.name)} [${esc(c.tags.join(", "))}]</option>`
       ).join("");
-      // Prefer newest v2 joint flagship if present, else v1 joint / Track-A flagship
+      // Prefer newest v3 looped flagship, then v2 joint / Track-A flagships
       const pref =
+        ckpts.find(c => c.name === "grpo_joint_ab_v3_self_looped_10m.pt") ||
         ckpts.find(c => c.name === "grpo_joint_ab_v2_plain_16l_384d.pt") ||
         ckpts.find(c => c.name === "grpo_joint_ab_v2_plain_12l_256d.pt") ||
         ckpts.find(c => c.name === "grpo_joint_ab_plain_12l_256d.pt") ||
@@ -878,6 +1012,14 @@ async function init() {
       syncCheckpointDefaults();
     } else {
       $("sel-ckpt").innerHTML = `<option value="">No checkpoints found in checkpoints/</option>`;
+    }
+
+    // Value Heads dropdown
+    const vhs = CATALOG.value_heads || [];
+    if ($("sel-value-head")) {
+      $("sel-value-head").innerHTML =
+        `<option value="">None (off)</option>` +
+        vhs.map(v => `<option value="${esc(v.name)}">${esc(v.name)} [${esc((v.tags || []).join(", "))}]</option>`).join("");
     }
 
     await populateProblemList();
@@ -1075,7 +1217,30 @@ $("btn-custom-load").addEventListener("click", async () => {
 });
 
 // Model Assistant controls
-$("sel-ckpt").addEventListener("change", syncCheckpointDefaults);
+$("sel-ckpt").addEventListener("change", () => {
+  syncCheckpointDefaults();
+  renderValueMeter(null);
+});
+if ($("sel-num-loops")) {
+  $("sel-num-loops").addEventListener("change", () => {
+    refreshMaskFromTokens(COMP_TOKENS);
+    refreshSnapshotValue(false);
+  });
+}
+if ($("sel-value-head")) {
+  $("sel-value-head").addEventListener("change", () => {
+    const hasVh = Boolean($("sel-value-head").value);
+    if ($("btn-score-value")) $("btn-score-value").style.display = hasVh ? "inline-block" : "none";
+    if (!hasVh) {
+      renderValueMeter(null);
+    } else {
+      refreshSnapshotValue(false);
+    }
+  });
+}
+if ($("btn-score-value")) {
+  $("btn-score-value").addEventListener("click", () => refreshSnapshotValue(true));
+}
 $("rng-temp").addEventListener("input", () => {
   $("temp-val").textContent = parseFloat($("rng-temp").value).toFixed(2);
   refreshMaskFromTokens(COMP_TOKENS);
@@ -1095,6 +1260,7 @@ $("btn-stop-auto").addEventListener("click", () => { AUTO_STOP = true; });
 $("btn-unload").addEventListener("click", async () => {
   STATE = await api("/api/model/unload", "POST", {});
   NEXT_PROBS = {};
+  renderValueMeter(null);
   if ($("comp-prob-strip")) $("comp-prob-strip").style.display = "none";
   renderState();
   renderPalette();
